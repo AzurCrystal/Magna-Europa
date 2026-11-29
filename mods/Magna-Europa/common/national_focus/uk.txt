@@ -3228,6 +3228,118 @@ focus_tree = {
 		}
 	}
 
+	focus = {
+		id = uk_cyprus_focus 
+		prerequisite = { focus = uk_mediterranean_focus }
+		available = {
+			1964 = {
+				CONTROLLER = {
+					OR = {
+						tag = ENG
+						is_subject_of = ENG
+					}
+				}
+			}
+			1965 = {
+				CONTROLLER = {
+					OR = {
+						tag = ENG
+						is_subject_of = ENG
+					}
+				}
+			}
+			1968 = {
+				CONTROLLER = {
+					OR = {
+						tag = ENG
+						is_subject_of = ENG
+					}
+				}
+			}
+		}		
+		icon = GFX_goal_generic_construct_military
+		x = 1
+		y = 1
+		relative_position_id = uk_mediterranean_focus
+		cost = 10
+
+		available_if_capitulated = yes
+
+		# Needs province based trigger to work properly
+		#bypass = {
+		#	116 = {
+		#		free_building_slots = {
+		#			building = coastal_bunker
+		#			size < 2
+		#		}
+		#		free_building_slots = {
+		#			building = air_base
+		#			size < 1
+		#		}
+		#	}
+		#}
+
+		completion_reward = {
+			1964 = {
+				add_extra_state_shared_building_slots = 1
+				add_building_construction = {
+					type = coastal_bunker
+					level = 2
+					province = 2824
+					instant_build = yes
+				}
+				add_building_construction = {
+					type = air_base
+					level = 3
+					instant_build = yes
+				}
+				add_building_construction = {
+					type = anti_air_building
+					level = 2
+					instant_build = yes
+				}
+			}
+			1965 = {
+				add_extra_state_shared_building_slots = 1
+				add_building_construction = {
+					type = coastal_bunker
+					level = 2
+					province = 20745
+					instant_build = yes
+				}
+				add_building_construction = {
+					type = air_base
+					level = 3
+					instant_build = yes
+				}
+				add_building_construction = {
+					type = anti_air_building
+					level = 2
+					instant_build = yes
+				}
+			}
+			1968 = {
+				add_extra_state_shared_building_slots = 1
+				add_building_construction = {
+					type = coastal_bunker
+					level = 2
+					province = 10616
+					instant_build = yes
+				}
+				add_building_construction = {
+					type = air_base
+					level = 3
+					instant_build = yes
+				}
+				add_building_construction = {
+					type = anti_air_building
+					level = 2
+					instant_build = yes
+				}
+			}
+		}
+	}
+
 	### DECOLONIZATION ###
 
 	focus = {
@@ -3423,18 +3535,14 @@ focus_tree = {
 			is_subject = no
 			OR = {
 				CAN = { is_subject_of = ENG }
-				#SAF = { is_subject_of = ENG }   # 1.19-migration: dead tag SAF
-				#AST = { is_subject_of = ENG }   # 1.19-migration: dead tag AST
-				#NZL = { is_subject_of = ENG }   # 1.19-migration: dead tag NZL
+				EGY = { is_subject_of = ENG }
 			}
 		}
 		bypass = {
 			OR = {
 				AND = {
 					CAN = { is_subject = no }
-					#SAF = { is_subject = no }   # 1.19-migration: dead tag SAF
-					#AST = { is_subject = no }   # 1.19-migration: dead tag AST
-					#NZL = { is_subject = no }   # 1.19-migration: dead tag NZL
+					EGY = { is_subject = no }
 				}
 				has_completed_focus = ENG_bring_the_dominions_back_into_the_fold
 			}
@@ -3467,45 +3575,45 @@ focus_tree = {
 					hidden_effect = { country_event = { id =  mtg_britain.18 hours = 6 } }
 				}
 			}
-			#SAF = {   # 1.19-migration: dead tag SAF
-				#if = {
-					#limit = {
-						#is_subject_of = ENG
-						#has_idea = ENG_guided_by_britain_1
-					#}
-					#swap_ideas = {
-						#remove_idea = ENG_guided_by_britain_1
-						#add_idea = ENG_guided_by_britain_2
-					#}
-					#hidden_effect = { country_event = { id =  mtg_britain.18 hours = 6 } }
-				#}
-			#}
-			#AST = {   # 1.19-migration: dead tag AST
-				#if = {
-					#limit = {
-						#is_subject_of = ENG
-						#has_idea = ENG_guided_by_britain_1
-					#}
-					#swap_ideas = {
-						#remove_idea = ENG_guided_by_britain_1
-						#add_idea = ENG_guided_by_britain_2
-					#}
-					#hidden_effect = { country_event = { id =  mtg_britain.18 hours = 6 } }
-				#}
-			#}
-			#NZL = {   # 1.19-migration: dead tag NZL
-				#if = {
-					#limit = {
-						#is_subject_of = ENG
-						#has_idea = ENG_guided_by_britain_1
-					#}
-					#swap_ideas = {
-						#remove_idea = ENG_guided_by_britain_1
-						#add_idea = ENG_guided_by_britain_2
-					#}
-					#hidden_effect = { country_event = { id =  mtg_britain.18 hours = 6 } }
-				#}
-			#}
+			EGY = {
+				if = {
+					limit = {
+						is_subject_of = ENG
+						has_idea = ENG_guided_by_britain_1
+					}
+					swap_ideas = {
+						remove_idea = ENG_guided_by_britain_1
+						add_idea = ENG_guided_by_britain_2
+					}
+					hidden_effect = { country_event = { id =  mtg_britain.18 hours = 6 } }
+				}
+			}
+			PAL = {
+				if = {
+					limit = {
+						is_subject_of = ENG
+						has_idea = ENG_guided_by_britain_1
+					}
+					swap_ideas = {
+						remove_idea = ENG_guided_by_britain_1
+						add_idea = ENG_guided_by_britain_2
+					}
+					hidden_effect = { country_event = { id =  mtg_britain.18 hours = 6 } }
+				}
+			}
+			JOR = {
+				if = {
+					limit = {
+						is_subject_of = ENG
+						has_idea = ENG_guided_by_britain_1
+					}
+					swap_ideas = {
+						remove_idea = ENG_guided_by_britain_1
+						add_idea = ENG_guided_by_britain_2
+					}
+					hidden_effect = { country_event = { id =  mtg_britain.18 hours = 6 } }
+				}
+			}
 		}
 	}
 
@@ -4618,57 +4726,27 @@ focus_tree = {
 		available = {
 			any_country_with_original_tag_of = {
 				exists = yes
-				target = {CAN PAL JOR KUW}   # 1.19-migration: was {NZL SAF RAJ AST CAN MAL PAL JOR KUW BRM}; AST/BRM/MAL/NZL/RAJ/SAF are off-map in ME
+				target = { CAN EGY QAT KUW JOR PAL }
 				is_in_faction_with = ROOT
 			}
 		}
 
 		bypass = {
-			CAN = {
-				exists = no
-			}
-			#SAF = {   # 1.19-migration: dead tag SAF
-				#exists = no
-			#}
-			#RAJ = {   # 1.19-migration: dead tag RAJ
-				#exists = no
-			#}
-			#AST = {   # 1.19-migration: dead tag AST
-				#exists = no
-			#}
-			#NZL = {   # 1.19-migration: dead tag NZL
-				#exists = no
-			#}
-			#MAL = {   # 1.19-migration: dead tag MAL
-				#exists = no
-			#}
-			PAL = {
-				exists = no
-			}
-			JOR = {
-				exists = no
-			}
-			KUW = {
-				exists = no
-			}
-			#BRM = {   # 1.19-migration: dead tag BRM
-				#exists = no
-			#}
-			always = no
+			CAN = { exists = no }
+			EGY = { exists = no }
+			QAT = { exists = no }
+			PAL = { exists = no }
+			JOR = { exists = no }
+			KUW = { exists = no }
 			NOT = {
 				any_state = {
 					OR = {
 						is_core_of = ENG
 						is_core_of = CAN
-						#is_core_of = SAF   # 1.19-migration: dead tag SAF
-						#is_core_of = AST   # 1.19-migration: dead tag AST
-						#is_core_of = NZL   # 1.19-migration: dead tag NZL
-						#is_core_of = RAJ   # 1.19-migration: dead tag RAJ
-						#is_core_of = MAL   # 1.19-migration: dead tag MAL
-						#is_core_of = BRM   # 1.19-migration: dead tag BRM
+						is_core_of = EGY
+						is_core_of = QAT
+						is_core_of = KUW
 					}
-					#NOT = { state = 320 } # 1.19-migration: off-map French India
-					#NOT = { state = 321 } # 1.19-migration: off-map Goa
 					OWNER = {
 						NOT = { tag = ENG }
 					}
@@ -4698,7 +4776,7 @@ focus_tree = {
 			}
 			random_country = {
 				limit = {
-					#original_tag = AST   # 1.19-migration: dead tag AST
+					original_tag = EGY
 					exists = yes
 					is_in_faction_with = ROOT
 				}
@@ -4707,34 +4785,7 @@ focus_tree = {
 			}
 			random_country = {
 				limit = {
-					#original_tag = RAJ   # 1.19-migration: dead tag RAJ
-					exists = yes
-					is_in_faction_with = ROOT
-				}
-				add_political_power = 50
-				add_opinion_modifier = { target = ENG modifier = ENG_commonwealth_ties }
-			}
-			random_country = {
-				limit = {
-					#original_tag = NZL   # 1.19-migration: dead tag NZL
-					exists = yes
-					is_in_faction_with = ROOT
-				}
-				add_political_power = 50
-				add_opinion_modifier = { target = ENG modifier = ENG_commonwealth_ties }
-			}
-			random_country = {
-				limit = {
-					#original_tag = SAF   # 1.19-migration: dead tag SAF
-					exists = yes
-					is_in_faction_with = ROOT
-				}
-				add_political_power = 50
-				add_opinion_modifier = { target = ENG modifier = ENG_commonwealth_ties }
-			}
-			random_country = {
-				limit = {
-					#original_tag = MAL   # 1.19-migration: dead tag MAL
+					original_tag = QAT
 					exists = yes
 					is_in_faction_with = ROOT
 				}
@@ -4768,15 +4819,6 @@ focus_tree = {
 				add_political_power = 50
 				add_opinion_modifier = { target = ENG modifier = ENG_commonwealth_ties }
 			}
-			random_country = {
-				limit = {
-					#original_tag = BRM   # 1.19-migration: dead tag BRM
-					exists = yes
-					is_in_faction_with = ROOT
-				}
-				add_political_power = 50
-				add_opinion_modifier = { target = ENG modifier = ENG_commonwealth_ties }
-			}
 		}
 	}
 
@@ -4795,10 +4837,11 @@ focus_tree = {
 		available = {
 			OR = {
 				CAN = { is_in_faction_with = ENG }
-				#SAF = { is_in_faction_with = ENG }   # 1.19-migration: dead tag SAF
-				#RAJ = { is_in_faction_with = ENG }   # 1.19-migration: dead tag RAJ
-				#AST = { is_in_faction_with = ENG }   # 1.19-migration: dead tag AST
-				#NZL = { is_in_faction_with = ENG }   # 1.19-migration: dead tag NZL
+				EGY = { is_in_faction_with = ENG }
+				QAT = { is_in_faction_with = ENG }
+				KUW = { is_in_faction_with = ENG }
+				JOR = { is_in_faction_with = ENG }
+				PAL = { is_in_faction_with = ENG }
 			}
 		}
 
@@ -4807,35 +4850,51 @@ focus_tree = {
 
 		completion_reward = {
 			add_ideas = ENG_british_commonwealth_air_training_plan
-			custom_effect_tooltip = generic_skip_one_line_tt
 			every_country = {
 				limit = {
 					is_subject_of = ROOT
-					#NOT = { original_tag = SAF }   # 1.19-migration: dead tag SAF
 				}
 				add_ideas = ENG_british_commonwealth_air_training_plan
 			}
-			#SAF = {   # 1.19-migration: dead tag SAF
-				#if = {
-					#limit = {
-						#is_subject_of = ROOT
-					#}
-					#add_ideas = ENG_joint_air_training_scheme
-				#}
-			#}
 		}
 	}
 
 	focus = {
-		id = uk_india_focus 
+		id = uk_jordan_focus 
 		prerequisite = { focus = uk_commonwealth_focus }
 		available = {
-			any_country_with_original_tag = {
-				exists = yes
-				#original_tag_to_check = RAJ   # 1.19-migration: dead tag RAJ
+			any_country = {
+				original_tag = JOR
 				is_in_faction_with = ROOT
 			}
-		} 
+		}
+		bypass = {
+			OR = {
+				JOR = { exists = no }
+				JOR = {
+					custom_trigger_tooltip = {
+						tooltip = construction_effort_tt
+						all_owned_state = {
+							free_building_slots = {
+								building = industrial_complex
+								size < 1
+						include_locked = yes
+							}
+						}
+					}
+					custom_trigger_tooltip = {
+						tooltip = naval_effort_tt
+						all_owned_state = {
+							free_building_slots = {
+								building = dockyard
+								size < 1
+						include_locked = yes
+							}
+						}
+					}
+				}
+			}
+		}
 		icon = GFX_goal_generic_construct_civ_factory
 		x = -3
 		y = 1
@@ -4844,30 +4903,14 @@ focus_tree = {
 
 		available_if_capitulated = yes
 
-		bypass = {
-			#RAJ = {   # 1.19-migration: dead tag RAJ
-				#custom_trigger_tooltip = {
-					#tooltip = construction_effort_tt
-					#all_owned_state = {
-						#free_building_slots = {
-							#building = industrial_complex
-							#size < 1
-							#include_locked = yes
-						#}
-					#}
-				#}
-			#}
-			always = no
-		}
-
 		complete_tooltip = {
 			random_country = {
 				limit = {
-					#original_tag = RAJ   # 1.19-migration: dead tag RAJ
+					original_tag = JOR
 					is_in_faction_with = ROOT
 				}
 				add_opinion_modifier = { target = ENG modifier = aided_industry }
-				every_state = { limit = { has_state_flag = ENG_uk_india_focus_2IC }
+				every_state = { limit = { has_state_flag = ENG_uk_jordan_focus_2IC }
 					add_extra_state_shared_building_slots = 2
 					add_building_construction = {
 						type = industrial_complex
@@ -4875,349 +4918,104 @@ focus_tree = {
 						instant_build = yes
 					}
 				}
-				every_state = { limit = { has_state_flag = ENG_uk_india_focus_1IC }
+				every_state = { limit = { has_state_flag = ENG_uk_jordan_focus_1IC }
 					add_extra_state_shared_building_slots = 1
 					add_building_construction = {
 						type = industrial_complex
-						level = 1
-						instant_build = yes
-					}
-				}
-				ENG_viceroy_reduce_autonomy_effect = yes
-			}
-		}
-		search_filters = {FOCUS_FILTER_INDUSTRY}
-		completion_reward = {
-			#RAJ = {   # 1.19-migration: dead tag RAJ
-				#add_opinion_modifier = { target = ENG modifier = aided_industry }
-				#random_owned_controlled_state = {
-					#limit = {
-						#free_building_slots = {
-							#building = industrial_complex
-							#size > 1
-							#include_locked = yes
-						#}
-					#}
-					#add_extra_state_shared_building_slots = 2
-					#add_building_construction = {
-						#type = industrial_complex
-						#level = 2
-						#instant_build = yes
-					#}
-					#set_state_flag = ENG_uk_india_focus_2IC
-				#}
-				#random_owned_controlled_state = {
-					#limit = {
-						#free_building_slots = {
-							#building = industrial_complex
-							#size > 1
-							#include_locked = yes
-						#}
-					#}
-					#add_extra_state_shared_building_slots = 2
-					#add_building_construction = {
-						#type = industrial_complex
-						#level = 2
-						#instant_build = yes
-					#}
-					#set_state_flag = ENG_uk_india_focus_2IC
-				#}
-				#random_owned_controlled_state = {
-					#limit = {
-						#free_building_slots = {
-							#building = industrial_complex
-							#size > 0
-							#include_locked = yes
-						#}
-					#}
-					#add_extra_state_shared_building_slots = 1
-					#add_building_construction = {
-						#type = industrial_complex
-						#level = 1
-						#instant_build = yes
-					#}
-					#set_state_flag = ENG_uk_india_focus_1IC
-				#}
-				#ENG_viceroy_reduce_autonomy_effect = yes
-			#}
-		}
-	}
-	
-	focus = {
-		id = uk_free_india_focus 
-		prerequisite = { focus = uk_india_focus }
-		mutually_exclusive = { focus = ENG_indian_autonomy }
-		available = {
-			if = {
-				limit = { has_dlc = "Together for Victory" }
-				OR = {
-					AND = {
-						date > 1943.10.01
-						#RAJ = {   # 1.19-migration: dead tag RAJ
-							#is_subject_of = ENG
-							#has_war = no
-						#}
-						always = no
-					}
-					AND = {
-						NOT = { has_government = democratic }
-						#RAJ = {   # 1.19-migration: dead tag RAJ
-							#is_subject_of = ENG
-							#has_war = no
-						#}
-						always = no
-					}
-				}
-				else = {				
-					has_global_flag = indian_national_army_setup
-					has_government = democratic
-					#RAJ = {   # 1.19-migration: dead tag RAJ
-						#is_puppet_of = ENG
-					#}
-				}
-			}
-		} #counters JAP's indian army focus
-		icon = GFX_goal_generic_improve_relations
-		x = -1
-		y = 1
-		offset = {
-			x = 1
-			y = 0
-			trigger = {
-				NOT = { has_dlc = "Man the Guns" }
-			}
-		}
-		relative_position_id = uk_india_focus
-		cost = 10
-
-		available_if_capitulated = yes
-
-		completion_reward = {
-			if = {
-				limit = { has_dlc = "Together for Victory" }
-				ROOT = {
-					set_autonomy = {
-						#target = RAJ   # 1.19-migration: dead tag RAJ
-						autonomy_state = autonomy_free
-					}
-				}
-				else = {					
-					set_global_flag = indian_independence_promised
-					add_timed_idea = { idea = indian_independence_promised_idea days = 1460 }
-					#RAJ = {   # 1.19-migration: dead tag RAJ
-						#remove_ideas = RAJ_azad_hind   # 1.19-migration: dead tag RAJ
-					#}				
-				}
-			}
-		}
-	}
-	
-	
-	focus = {
-		id = uk_australia_focus 
-		prerequisite = { focus = uk_commonwealth_focus }
-		available = {
-			any_country_with_original_tag = {
-				exists = yes
-				#original_tag_to_check = AST   # 1.19-migration: dead tag AST
-				is_in_faction_with = ROOT
-			}
-		}
-
-		bypass = {
-			OR = {
-				#AST = { exists = no }   # 1.19-migration: dead tag AST
-				#AST = {   # 1.19-migration: dead tag AST
-					#custom_trigger_tooltip = {
-						#tooltip = construction_effort_tt
-						#all_owned_state = {
-							#free_building_slots = {
-								#building = industrial_complex
-								#size < 1
-								#include_locked = yes
-							#}
-						#}
-					#}
-					#custom_trigger_tooltip = {
-						#tooltip = naval_effort_tt
-						#all_owned_state = {
-							#free_building_slots = {
-								#building = dockyard
-								#size < 1
-								#include_locked = yes
-							#}
-						#}
-					#}
-				#}
-				always = no
-			}
-		}
-		icon = GFX_goal_generic_construct_civilian
-		x = 1
-		y = 1
-		relative_position_id = uk_commonwealth_focus
-		cost = 10
-
-		available_if_capitulated = yes
-
-		complete_tooltip = {
-			random_country = {
-				limit = {
-					#original_tag = AST   # 1.19-migration: dead tag AST
-					is_in_faction_with = ROOT
-				}
-				add_opinion_modifier = { target = ENG modifier = aided_industry }
-				every_state = { limit = { has_state_flag = ENG_uk_australia_focus_1IC }
-					add_extra_state_shared_building_slots = 1
-					add_building_construction = {
-						type = industrial_complex
-						level = 1
-						instant_build = yes
-					}
-				}
-				every_state = { limit = { has_state_flag = ENG_uk_australia_focus_2dockyards }
-					add_extra_state_shared_building_slots = 2
-					add_building_construction = {
-						type = dockyard
-						level = 2
-						instant_build = yes
-					}
-				}
-				every_state = { limit = { has_state_flag = ENG_uk_australia_focus_1dockyard }
-					add_extra_state_shared_building_slots = 1
-					add_building_construction = {
-						type = dockyard
 						level = 1
 						instant_build = yes
 					}
 				}
 				add_autonomy_ratio = {
 					value = -0.05
-					localization = uk_australia_focus
+					localization = uk_jordan_focus
 				}
 			}
 		}
 		search_filters = {FOCUS_FILTER_INDUSTRY}
 		completion_reward = {
-			#AST = {   # 1.19-migration: dead tag AST
-				#add_opinion_modifier = { target = ENG modifier = aided_industry }
-				#random_owned_controlled_state = {
-					#limit = {
-						#free_building_slots = {
-							#building = industrial_complex
-							#size > 0
-							#include_locked = yes
-						#}
-					#}
-					#add_extra_state_shared_building_slots = 1
-					#add_building_construction = {
-						#type = industrial_complex
-						#level = 1
-						#instant_build = yes
-					#}
-					#set_state_flag = ENG_uk_australia_focus_1IC
-				#}
-				#random_owned_controlled_state = {
-					#limit = {
-						#free_building_slots = {
-							#building = industrial_complex
-							#size > 0
-							#include_locked = yes
-						#}
-					#}
-					#add_extra_state_shared_building_slots = 1
-					#add_building_construction = {
-						#type = industrial_complex
-						#level = 1
-						#instant_build = yes
-					#}
-					#set_state_flag = ENG_uk_australia_focus_1IC
-				#}
-				#random_owned_controlled_state = {
-					#limit = {
-						#is_coastal = yes
-						#free_building_slots = {
-							#building = dockyard
-							#size > 1
-							#include_locked = yes
-						#}
-					#}
-					#add_extra_state_shared_building_slots = 2
-					#add_building_construction = {
-						#type = dockyard
-						#level = 2
-						#instant_build = yes
-					#}
-					#set_state_flag = ENG_uk_australia_focus_2dockyards
-				#}
-				#random_owned_controlled_state = {
-					#limit = {
-						#is_coastal = yes
-						#free_building_slots = {
-							#building = dockyard
-							#size > 0
-							#include_locked = yes
-						#}
-					#}
-					#add_extra_state_shared_building_slots = 1
-					#add_building_construction = {
-						#type = dockyard
-						#level = 1
-						#instant_build = yes
-					#}
-					#set_state_flag = ENG_uk_australia_focus_1dockyard
-				#}
-				#add_autonomy_ratio = {
-					#value = -0.05
-					#localization = uk_australia_focus
-				#}
-			#}
+			JOR = {
+				add_opinion_modifier = { target = ENG modifier = aided_industry }
+				random_owned_controlled_state = {
+					limit = {
+						free_building_slots = {
+							building = industrial_complex
+							size > 1
+							include_locked = yes
+						}
+					}
+					add_extra_state_shared_building_slots = 2
+					add_building_construction = {
+						type = industrial_complex
+						level = 2
+						instant_build = yes
+					}
+					set_state_flag = ENG_uk_jordan_focus_2IC
+				}
+				random_owned_controlled_state = {
+					limit = {
+						free_building_slots = {
+							building = industrial_complex
+							size > 0
+							include_locked = yes
+						}
+					}
+					add_extra_state_shared_building_slots = 1
+					add_building_construction = {
+						type = industrial_complex
+						level = 1
+						instant_build = yes
+					}
+					set_state_flag = ENG_uk_jordan_focus_1IC
+				}
+				add_autonomy_ratio = {
+					value = -0.05
+					localization = uk_jordan_focus
+				}
+			}
 		}
 	}
 
-
 	focus = {
-		id = uk_new_zealand_focus 
-		prerequisite = { focus = uk_australia_focus }
+		id = uk_palestine_focus 
+		prerequisite = { focus = uk_jordan_focus }
 		available = {
-			any_country_with_original_tag = {
-				exists = yes
-				#original_tag_to_check = NZL   # 1.19-migration: dead tag NZL
+			any_country = {
+				original_tag = PAL
 				is_in_faction_with = ROOT
 			}
 		}
 		bypass = {
 			OR = {
-				#NZL = { exists = no }   # 1.19-migration: dead tag NZL
-				#NZL = {   # 1.19-migration: dead tag NZL
-					#custom_trigger_tooltip = {
-						#tooltip = construction_effort_tt
-						#all_owned_state = {
-							#free_building_slots = {
-								#building = industrial_complex
-								#size < 1
-								#include_locked = yes
-							#}
-						#}
-					#}
-					#custom_trigger_tooltip = {
-						#tooltip = naval_effort_tt
-						#all_owned_state = {
-							#free_building_slots = {
-								#building = dockyard
-								#size < 1
-								#include_locked = yes
-							#}
-						#}
-					#}
-				#}
-				always = no
+				PAL = { exists = no }
+				PAL = {
+					custom_trigger_tooltip = {
+						tooltip = construction_effort_tt
+						all_owned_state = {
+							free_building_slots = {
+								building = industrial_complex
+								size < 1
+						include_locked = yes
+							}
+						}
+					}
+					custom_trigger_tooltip = {
+						tooltip = naval_effort_tt
+						all_owned_state = {
+							free_building_slots = {
+								building = dockyard
+								size < 1
+						include_locked = yes
+							}
+						}
+					}
+				}
 			}
 		}
-		icon = GFX_goal_generic_construction
+		icon = GFX_goal_generic_construct_civ_factory
 		x = 0
 		y = 1
-		relative_position_id = uk_australia_focus
+		relative_position_id = uk_jordan_focus
 		cost = 10
 
 		available_if_capitulated = yes
@@ -5225,11 +5023,19 @@ focus_tree = {
 		complete_tooltip = {
 			random_country = {
 				limit = {
-					#original_tag = NZL   # 1.19-migration: dead tag NZL
+					original_tag = PAL
 					is_in_faction_with = ROOT
 				}
 				add_opinion_modifier = { target = ENG modifier = aided_industry }
-				every_state = { limit = { has_state_flag = ENG_uk_new_zealand_focus_1IC }
+				every_state = { limit = { has_state_flag = ENG_uk_palestine_focus_2IC }
+					add_extra_state_shared_building_slots = 2
+					add_building_construction = {
+						type = industrial_complex
+						level = 2
+						instant_build = yes
+					}
+				}
+				every_state = { limit = { has_state_flag = ENG_uk_palestine_focus_1IC }
 					add_extra_state_shared_building_slots = 1
 					add_building_construction = {
 						type = industrial_complex
@@ -5237,15 +5043,7 @@ focus_tree = {
 						instant_build = yes
 					}
 				}
-				every_state = { limit = { has_state_flag = ENG_uk_new_zealand_focus_2dockyards }
-					add_extra_state_shared_building_slots = 2
-					add_building_construction = {
-						type = dockyard
-						level = 2
-						instant_build = yes
-					}
-				}
-				every_state = { limit = { has_state_flag = ENG_uk_new_zealand_focus_1dockyard }
+				every_state = { limit = { has_state_flag = ENG_uk_palestine_focus_1dockyard }
 					add_extra_state_shared_building_slots = 1
 					add_building_construction = {
 						type = dockyard
@@ -5255,88 +5053,246 @@ focus_tree = {
 				}
 				add_autonomy_ratio = {
 					value = -0.05
-					localization = uk_new_zealand_focus
+					localization = uk_palestine_focus
 				}
 			}
 		}
 		search_filters = {FOCUS_FILTER_INDUSTRY}
 		completion_reward = {
-			#NZL = {   # 1.19-migration: dead tag NZL
-				#add_opinion_modifier = { target = ENG modifier = aided_industry }
-				#random_owned_controlled_state = {
-					#limit = {
-						#free_building_slots = {
-							#building = industrial_complex
-							#size > 0
-							#include_locked = yes
-						#}
-					#}
-					#add_extra_state_shared_building_slots = 1
-					#add_building_construction = {
-						#type = industrial_complex
-						#level = 1
-						#instant_build = yes
-					#}
-					#set_state_flag = ENG_uk_new_zealand_focus_1IC
-				#}
-				#random_owned_controlled_state = {
-					#limit = {
-						#free_building_slots = {
-							#building = industrial_complex
-							#size > 0
-							#include_locked = yes
-						#}
-					#}
-					#add_extra_state_shared_building_slots = 1
-					#add_building_construction = {
-						#type = industrial_complex
-						#level = 1
-						#instant_build = yes
-					#}
-					#set_state_flag = ENG_uk_new_zealand_focus_1IC
-				#}
-				#random_owned_controlled_state = {
-					#limit = {
-						#is_coastal = yes
-						#free_building_slots = {
-							#building = dockyard
-							#size > 1
-							#include_locked = yes
-						#}
-					#}
-					#add_extra_state_shared_building_slots = 2
-					#add_building_construction = {
-						#type = dockyard
-						#level = 2
-						#instant_build = yes
-					#}
-					#set_state_flag = ENG_uk_new_zealand_focus_2dockyards
-				#}
-				#random_owned_controlled_state = {
-					#limit = {
-						#is_coastal = yes
-						#free_building_slots = {
-							#building = dockyard
-							#size > 0
-							#include_locked = yes
-						#}
-					#}
-					#add_extra_state_shared_building_slots = 1
-					#add_building_construction = {
-						#type = dockyard
-						#level = 1
-						#instant_build = yes
-					#}
-					#set_state_flag = ENG_uk_new_zealand_focus_1dockyard
-				#}
-				#add_autonomy_ratio = {
-					#value = -0.05
-					#localization = uk_new_zealand_focus
-				#}
-			#}
+			PAL = {
+				add_opinion_modifier = { target = ENG modifier = aided_industry }
+				random_owned_controlled_state = {
+					limit = {
+						free_building_slots = {
+							building = industrial_complex
+							size > 1
+							include_locked = yes
+						}
+					}
+					add_extra_state_shared_building_slots = 2
+					add_building_construction = {
+						type = industrial_complex
+						level = 2
+						instant_build = yes
+					}
+					set_state_flag = ENG_uk_palestine_focus_2IC
+				}
+				random_owned_controlled_state = {
+					limit = {
+						free_building_slots = {
+							building = industrial_complex
+							size > 0
+							include_locked = yes
+						}
+					}
+					add_extra_state_shared_building_slots = 1
+					add_building_construction = {
+						type = industrial_complex
+						level = 1
+						instant_build = yes
+					}
+					set_state_flag = ENG_uk_palestine_focus_1IC
+				}
+				random_owned_controlled_state = {
+					limit = {
+						is_coastal = yes
+						free_building_slots = {
+							building = dockyard
+							size > 0
+							include_locked = yes
+						}
+					}
+					add_extra_state_shared_building_slots = 1
+					add_building_construction = {
+						type = dockyard
+						level = 1
+						instant_build = yes
+					}
+					set_state_flag = ENG_uk_palestine_focus_1dockyard
+				}
+				random_owned_controlled_state = {
+					limit = {
+						is_coastal = yes
+						free_building_slots = {
+							building = dockyard
+							size > 0
+							include_locked = yes
+						}
+					}
+					add_extra_state_shared_building_slots = 1
+					add_building_construction = {
+						type = dockyard
+						level = 1
+						instant_build = yes
+					}
+					set_state_flag = ENG_uk_palestine_focus_1dockyard
+				}
+				add_autonomy_ratio = {
+					value = -0.05
+					localization = uk_palestine_focus
+				}
+			}
 		}
 	}
 
+	focus = {
+		id = uk_trucial_states_focus 
+		prerequisite = { focus = uk_palestine_focus }
+		available = {
+			any_country = {
+				original_tag = UAE
+				is_in_faction_with = ROOT
+			}
+		}
+		bypass = {
+			OR = {
+				UAE = { exists = no }
+				UAE = {
+					custom_trigger_tooltip = {
+						tooltip = construction_effort_tt
+						all_owned_state = {
+							free_building_slots = {
+								building = industrial_complex
+								size < 1
+						include_locked = yes
+							}
+						}
+					}
+					custom_trigger_tooltip = {
+						tooltip = naval_effort_tt
+						all_owned_state = {
+							free_building_slots = {
+								building = dockyard
+								size < 1
+						include_locked = yes
+							}
+						}
+					}
+				}
+			}
+		}
+		icon = GFX_goal_generic_construct_civ_factory
+		x = 0
+		y = 1
+		relative_position_id = uk_palestine_focus
+		cost = 10
+
+		available_if_capitulated = yes
+
+		complete_tooltip = {
+			random_country = {
+				limit = {
+					original_tag = UAE
+					is_in_faction_with = ROOT
+				}
+				add_opinion_modifier = { target = ENG modifier = aided_industry }
+				every_state = { limit = { has_state_flag = ENG_uk_trucial_states_focus_2IC }
+					add_extra_state_shared_building_slots = 2
+					add_building_construction = {
+						type = industrial_complex
+						level = 2
+						instant_build = yes
+					}
+				}
+				every_state = { limit = { has_state_flag = ENG_uk_trucial_states_focus_1IC }
+					add_extra_state_shared_building_slots = 1
+					add_building_construction = {
+						type = industrial_complex
+						level = 1
+						instant_build = yes
+					}
+				}
+				every_state = { limit = { has_state_flag = ENG_uk_trucial_states_focus_1dockyard }
+					add_extra_state_shared_building_slots = 1
+					add_building_construction = {
+						type = dockyard
+						level = 1
+						instant_build = yes
+					}
+				}
+				add_autonomy_ratio = {
+					value = -0.05
+					localization = uk_trucial_states_focus
+				}
+			}
+		}
+		search_filters = {FOCUS_FILTER_INDUSTRY}
+		completion_reward = {
+			UAE = {
+				add_opinion_modifier = { target = ENG modifier = aided_industry }
+				random_owned_controlled_state = {
+					limit = {
+						free_building_slots = {
+							building = industrial_complex
+							size > 1
+							include_locked = yes
+						}
+					}
+					add_extra_state_shared_building_slots = 2
+					add_building_construction = {
+						type = industrial_complex
+						level = 2
+						instant_build = yes
+					}
+					set_state_flag = ENG_uk_trucial_states_focus_2IC
+				}
+				random_owned_controlled_state = {
+					limit = {
+						free_building_slots = {
+							building = industrial_complex
+							size > 0
+							include_locked = yes
+						}
+					}
+					add_extra_state_shared_building_slots = 1
+					add_building_construction = {
+						type = industrial_complex
+						level = 1
+						instant_build = yes
+					}
+					set_state_flag = ENG_uk_trucial_states_focus_1IC
+				}
+				random_owned_controlled_state = {
+					limit = {
+						is_coastal = yes
+						free_building_slots = {
+							building = dockyard
+							size > 0
+							include_locked = yes
+						}
+					}
+					add_extra_state_shared_building_slots = 1
+					add_building_construction = {
+						type = dockyard
+						level = 1
+						instant_build = yes
+					}
+					set_state_flag = ENG_uk_trucial_states_focus_1dockyard
+				}
+				random_owned_controlled_state = {
+					limit = {
+						is_coastal = yes
+						free_building_slots = {
+							building = dockyard
+							size > 0
+							include_locked = yes
+						}
+					}
+					add_extra_state_shared_building_slots = 1
+					add_building_construction = {
+						type = dockyard
+						level = 1
+						instant_build = yes
+					}
+					set_state_flag = ENG_uk_trucial_states_focus_1dockyard
+				}
+				add_autonomy_ratio = {
+					value = -0.05
+					localization = uk_trucial_states_focus
+				}
+			}
+		}
+	}
 
 	focus = {
 		id = uk_canada_focus 
@@ -5499,41 +5455,277 @@ focus_tree = {
 	}
 
 	focus = {
-		id = uk_south_africa_focus
+		id = uk_kuwait_focus 
 		prerequisite = { focus = uk_commonwealth_focus }
 		available = {
-			any_country_with_original_tag = {
-				exists = yes
-				#original_tag_to_check = SAF   # 1.19-migration: dead tag SAF
+			any_country = {
+				original_tag = KUW
 				is_in_faction_with = ROOT
 			}
 		}
 		bypass = {
 			OR = {
-				#SAF = { exists = no }   # 1.19-migration: dead tag SAF
-				#SAF = {   # 1.19-migration: dead tag SAF
-					#custom_trigger_tooltip = {
-						#tooltip = construction_effort_tt
-						#all_owned_state = {
-							#free_building_slots = {
-								#building = industrial_complex
-								#size < 1
-								#include_locked = yes
-							#}
-						#}
-					#}
-					#custom_trigger_tooltip = {
-						#tooltip = naval_effort_tt
-						#all_owned_state = {
-							#free_building_slots = {
-								#building = dockyard
-								#size < 1
-								#include_locked = yes
-							#}
-						#}
-					#}
-				#}
-				always = no
+				KUW = { exists = no }
+				KUW = {
+					custom_trigger_tooltip = {
+						tooltip = construction_effort_tt
+						all_owned_state = {
+							free_building_slots = {
+								building = industrial_complex
+								size < 1
+						include_locked = yes
+							}
+						}
+					}
+					custom_trigger_tooltip = {
+						tooltip = naval_effort_tt
+						all_owned_state = {
+							free_building_slots = {
+								building = dockyard
+								size < 1
+						include_locked = yes
+							}
+						}
+					}
+				}
+			}
+		}
+		icon = GFX_goal_generic_construct_civ_factory
+		x = 1
+		y = 1
+		relative_position_id = uk_commonwealth_focus
+		cost = 10
+
+		available_if_capitulated = yes
+
+		complete_tooltip = {
+			random_country = {
+				limit = {
+					original_tag = KUW
+					is_in_faction_with = ROOT
+				}
+				add_opinion_modifier = { target = ENG modifier = aided_industry }
+				give_resource_rights = { receiver = ENG state = 1302 }
+				1302 = {
+					add_extra_state_shared_building_slots = 1
+					add_resource = {
+						type = oil
+						amount = 24
+					}
+					add_building_construction = {
+						type = industrial_complex
+						level = 1
+						instant_build = yes
+					}
+				}
+				every_state = { limit = { has_state_flag = ENG_uk_kuwait_focus_1IC }
+					add_extra_state_shared_building_slots = 1
+					add_building_construction = {
+						type = industrial_complex
+						level = 1
+						instant_build = yes
+					}
+				}
+				add_autonomy_ratio = {
+					value = -0.05
+					localization = uk_kuwait_focus
+				}
+			}
+		}
+		search_filters = {FOCUS_FILTER_INDUSTRY}
+		completion_reward = {
+			KUW = {
+				add_opinion_modifier = { target = ENG modifier = aided_industry }
+				1302 = {
+					add_extra_state_shared_building_slots = 1
+					add_resource = {
+						type = oil
+						amount = 24
+					}
+					add_building_construction = {
+						type = industrial_complex
+						level = 1
+						instant_build = yes
+					}
+				}
+				give_resource_rights = { receiver = ENG state = 1302 }
+				random_owned_controlled_state = {
+					limit = {
+						free_building_slots = {
+							building = industrial_complex
+							size > 0
+							include_locked = yes
+						}
+					}
+					add_extra_state_shared_building_slots = 1
+					add_building_construction = {
+						type = industrial_complex
+						level = 1
+						instant_build = yes
+					}
+					set_state_flag = ENG_uk_kuwait_focus_1IC
+				}
+				add_autonomy_ratio = {
+					value = -0.05
+					localization = uk_kuwait_focus
+				}
+			}
+		}
+	}
+
+	focus = {
+		id = uk_qatar_focus 
+		prerequisite = { focus = uk_kuwait_focus }
+		available = {
+			any_country = {
+				original_tag = QAT
+				is_in_faction_with = ROOT
+			}
+		}
+		bypass = {
+			OR = {
+				QAT = { exists = no }
+				QAT = {
+					custom_trigger_tooltip = {
+						tooltip = construction_effort_tt
+						all_owned_state = {
+							free_building_slots = {
+								building = industrial_complex
+								size < 1
+						include_locked = yes
+							}
+						}
+					}
+					custom_trigger_tooltip = {
+						tooltip = naval_effort_tt
+						all_owned_state = {
+							free_building_slots = {
+								building = dockyard
+								size < 1
+						include_locked = yes
+							}
+						}
+					}
+				}
+			}
+		}
+		icon = GFX_goal_generic_construct_civ_factory
+		x = 0
+		y = 1
+		relative_position_id = uk_kuwait_focus
+		cost = 10
+
+		available_if_capitulated = yes
+
+		complete_tooltip = {
+			random_country = {
+				limit = {
+					original_tag = QAT
+					is_in_faction_with = ROOT
+				}
+				add_opinion_modifier = { target = ENG modifier = aided_industry }
+				give_resource_rights = { receiver = ENG state = 1337 }
+				1337 = {
+					add_extra_state_shared_building_slots = 1
+					add_resource = {
+						type = oil
+						amount = 36
+					}
+					add_building_construction = {
+						type = industrial_complex
+						level = 1
+						instant_build = yes
+					}
+				}
+				every_state = { limit = { has_state_flag = ENG_uk_qatar_focus_1IC }
+					add_extra_state_shared_building_slots = 1
+					add_building_construction = {
+						type = industrial_complex
+						level = 1
+						instant_build = yes
+					}
+				}
+				add_autonomy_ratio = {
+					value = -0.05
+					localization = uk_qatar_focus
+				}
+			}
+		}
+		search_filters = {FOCUS_FILTER_INDUSTRY}
+		completion_reward = {
+			QAT = {
+				add_opinion_modifier = { target = ENG modifier = aided_industry }
+				1337 = {
+					add_extra_state_shared_building_slots = 1
+					add_resource = {
+						type = oil
+						amount = 48
+					}
+					add_building_construction = {
+						type = industrial_complex
+						level = 1
+						instant_build = yes
+					}
+				}
+				give_resource_rights = { receiver = ENG state = 1337 }
+				random_owned_controlled_state = {
+					limit = {
+						free_building_slots = {
+							building = industrial_complex
+							size > 0
+							include_locked = yes
+						}
+					}
+					add_extra_state_shared_building_slots = 1
+					add_building_construction = {
+						type = industrial_complex
+						level = 1
+						instant_build = yes
+					}
+					set_state_flag = ENG_uk_qatar_focus_1IC
+				}
+				add_autonomy_ratio = {
+					value = -0.05
+					localization = uk_qatar_focus
+				}
+			}
+		}
+	}
+
+	focus = {
+		id = uk_egypt_focus 
+		prerequisite = { focus = uk_commonwealth_focus }
+		available = {
+			any_country = {
+				original_tag = EGY
+				is_in_faction_with = ROOT
+			}
+		}
+		bypass = {
+			OR = {
+				EGY = { exists = no }
+				EGY = {
+					custom_trigger_tooltip = {
+						tooltip = construction_effort_tt
+						all_owned_state = {
+							free_building_slots = {
+								building = industrial_complex
+								size < 1
+						include_locked = yes
+							}
+						}
+					}
+					custom_trigger_tooltip = {
+						tooltip = naval_effort_tt
+						all_owned_state = {
+							free_building_slots = {
+								building = dockyard
+								size < 1
+						include_locked = yes
+							}
+						}
+					}
+				}
 			}
 		}
 		icon = GFX_goal_generic_construct_civ_factory
@@ -5547,11 +5739,11 @@ focus_tree = {
 		complete_tooltip = {
 			random_country = {
 				limit = {
-					#original_tag = SAF   # 1.19-migration: dead tag SAF
+					original_tag = EGY
 					is_in_faction_with = ROOT
 				}
 				add_opinion_modifier = { target = ENG modifier = aided_industry }
-				every_state = { limit = { has_state_flag = ENG_uk_south_africa_focus_2IC }
+				every_state = { limit = { has_state_flag = ENG_uk_egypt_focus_2IC }
 					add_extra_state_shared_building_slots = 2
 					add_building_construction = {
 						type = industrial_complex
@@ -5559,7 +5751,7 @@ focus_tree = {
 						instant_build = yes
 					}
 				}
-				every_state = { limit = { has_state_flag = ENG_uk_south_africa_focus_1IC }
+				every_state = { limit = { has_state_flag = ENG_uk_egypt_focus_1IC }
 					add_extra_state_shared_building_slots = 1
 					add_building_construction = {
 						type = industrial_complex
@@ -5567,7 +5759,7 @@ focus_tree = {
 						instant_build = yes
 					}
 				}
-				every_state = { limit = { has_state_flag = ENG_uk_south_africa_focus_1dockyard }
+				every_state = { limit = { has_state_flag = ENG_uk_egypt_focus_1dockyard }
 					add_extra_state_shared_building_slots = 1
 					add_building_construction = {
 						type = dockyard
@@ -5577,147 +5769,77 @@ focus_tree = {
 				}
 				add_autonomy_ratio = {
 					value = -0.05
-					localization = uk_south_africa_focus
+					localization = uk_egypt_focus
 				}
 			}
 		}
 		search_filters = {FOCUS_FILTER_INDUSTRY}
 		completion_reward = {
-			#SAF = {   # 1.19-migration: dead tag SAF
-				#add_opinion_modifier = { target = ENG modifier = aided_industry }
-				#random_owned_controlled_state = {
-					#limit = {
-						#free_building_slots = {
-							#building = industrial_complex
-							#size > 1
-							#include_locked = yes
-						#}
-					#}
-					#add_extra_state_shared_building_slots = 2
-					#add_building_construction = {
-						#type = industrial_complex
-						#level = 2
-						#instant_build = yes
-					#}
-					#set_state_flag = ENG_uk_south_africa_focus_2IC
-				#}
-				#random_owned_controlled_state = {
-					#limit = {
-						#free_building_slots = {
-							#building = industrial_complex
-							#size > 0
-							#include_locked = yes
-						#}
-					#}
-					#add_extra_state_shared_building_slots = 1
-					#add_building_construction = {
-						#type = industrial_complex
-						#level = 1
-						#instant_build = yes
-					#}
-					#set_state_flag = ENG_uk_south_africa_focus_1IC
-				#}
-				#random_owned_controlled_state = {
-					#limit = {
-						#is_coastal = yes
-						#free_building_slots = {
-							#building = dockyard
-							#size > 0
-							#include_locked = yes
-						#}
-					#}
-					#add_extra_state_shared_building_slots = 1
-					#add_building_construction = {
-						#type = dockyard
-						#level = 1
-						#instant_build = yes
-					#}
-					#set_state_flag = ENG_uk_south_africa_focus_1dockyard
-				#}
-				#random_owned_controlled_state = {
-					#limit = {
-						#is_coastal = yes
-						#free_building_slots = {
-							#building = dockyard
-							#size > 0
-							#include_locked = yes
-						#}
-					#}
-					#add_extra_state_shared_building_slots = 1
-					#add_building_construction = {
-						#type = dockyard
-						#level = 1
-						#instant_build = yes
-					#}
-					#set_state_flag = ENG_uk_south_africa_focus_1dockyard
-				#}
-				#add_autonomy_ratio = {
-					#value = -0.05
-					#localization = uk_south_africa_focus
-				#}
-			#}
-		}
-	}
-
-	focus = {
-		id = ENG_indian_autonomy
-		prerequisite = { focus = uk_india_focus }
-		mutually_exclusive = { focus = uk_free_india_focus }
-
-		allow_branch = {
-			has_dlc = "Man the Guns"
-			if = {
-				limit = {
-					has_game_rule = {
-						rule = obsolete_focus_branches_visibility
-						option = HIDE
+			EGY = {
+				add_opinion_modifier = { target = ENG modifier = aided_industry }
+				random_owned_controlled_state = {
+					limit = {
+						free_building_slots = {
+							building = industrial_complex
+							size > 1
+							include_locked = yes
+						}
 					}
+					add_extra_state_shared_building_slots = 2
+					add_building_construction = {
+						type = industrial_complex
+						level = 2
+						instant_build = yes
+					}
+					set_state_flag = ENG_uk_egypt_focus_2IC
 				}
-				NOT = {
-					has_completed_focus = ENG_revisit_colonial_policy
+				random_owned_controlled_state = {
+					limit = {
+						free_building_slots = {
+							building = industrial_complex
+							size > 0
+							include_locked = yes
+						}
+					}
+					add_extra_state_shared_building_slots = 1
+					add_building_construction = {
+						type = industrial_complex
+						level = 1
+						instant_build = yes
+					}
+					set_state_flag = ENG_uk_egypt_focus_1IC
+				}
+				random_owned_controlled_state = {
+					limit = {
+						is_coastal = yes
+						free_building_slots = {
+							building = dockyard
+							size > 0
+							include_locked = yes
+						}
+					}
+					add_extra_state_shared_building_slots = 1
+					add_building_construction = {
+						type = dockyard
+						level = 1
+						instant_build = yes
+					}
+					set_state_flag = ENG_uk_egypt_focus_1dockyard
+				}
+				add_autonomy_ratio = {
+					value = -0.05
+					localization = uk_egypt_focus
 				}
 			}
-		}
-
-		available = { 	
-			#RAJ = {   # 1.19-migration: dead tag RAJ
-				#is_subject_of = ENG
-			#}
-			always = no
-		}
-
-		continue_if_invalid = no
-
-		icon = GFX_focus_RAJ_british_investors
-
-		x = 1
-		y = 1
-		relative_position_id = uk_india_focus
-		cost = 10
-		ai_will_do = {
-			factor = 1
-			#modifier = {
-			#	factor = 0
-			#}
-		}	
-		completion_reward = {
-			set_autonomy = {
-				#target = RAJ   # 1.19-migration: dead tag RAJ
-				autonomy_state = autonomy_dominion
-				end_wars = no 
-				end_civil_wars = no
-			}
-			#RAJ = { add_timed_idea = { idea = ENG_indian_autonomy_RAJ_idea days = 730 } }   # 1.19-migration: dead tag RAJ
-			custom_effect_tooltip = ENG_indian_autonomy_tt
 		}
 	}
 
 	focus = {
 		id = ENG_imperial_conference
 		prerequisite = { focus = uk_canada_focus }
-		prerequisite = { focus = uk_new_zealand_focus }
-		prerequisite = { focus = uk_south_africa_focus }
-
+		prerequisite = { focus = uk_egypt_focus }
+		prerequisite = { focus = uk_qatar_focus }
+		#allow_branch = { has_global_flag = NEVER }
 		allow_branch = {
 			has_dlc = "Man the Guns"
 			if = {
@@ -5743,52 +5865,61 @@ focus_tree = {
 					exists = no
 				}
 			}
-			#SAF = {   # 1.19-migration: dead tag SAF
-				#OR = {
-					#AND = {
-						#is_subject_of = ENG
-						#has_government = ROOT
-					#}
-					#exists = no
-				#}
-			#}
-			#AST = {   # 1.19-migration: dead tag AST
-				#OR = {
-					#AND = {
-						#is_subject_of = ENG
-						#has_government = ROOT
-					#}
-					#exists = no
-				#}
-			#}
-			#NZL = {   # 1.19-migration: dead tag NZL
-				#OR = {
-					#AND = {
-						#is_subject_of = ENG
-						#has_government = ROOT
-					#}
-					#exists = no
-				#}
-			#}
-			always = no
+			EGY = {
+				OR = {
+					AND = {
+						is_subject_of = ENG
+						OR = {
+							has_government = ROOT
+							has_government = neutrality
+						}
+					}
+					exists = no
+				}
+			}
+			KUW = {
+				OR = {
+					AND = {
+						is_subject_of = ENG
+						OR = {
+							has_government = ROOT
+							has_government = neutrality
+						}
+					}
+					exists = no
+				}
+			}
+			QAT = {
+				OR = {
+					AND = {
+						is_subject_of = ENG
+						OR = {
+							has_government = ROOT
+							has_government = neutrality
+						}
+					}
+					exists = no
+				}
+			}
 			NOT = {
 				any_state = {
 					OR = {
 						is_core_of = ENG
 						is_core_of = CAN
-						#is_core_of = SAF   # 1.19-migration: dead tag SAF
-						#is_core_of = AST   # 1.19-migration: dead tag AST
-						#is_core_of = NZL   # 1.19-migration: dead tag NZL
+						is_core_of = EGY
+						is_core_of = KUW
+						is_core_of = QAT
 					}
-					NOT = { state = 64 }   # 1.19-migration: was vanilla 331 (Newfoundland)
+					NOT = { state = 64 }
+					NOT = { state = 1285 }
 					OWNER = {
 						NOT = {
 							OR = {
 								tag = ENG
 								tag = CAN
-								#tag = SAF   # 1.19-migration: dead tag SAF
-								#tag = AST   # 1.19-migration: dead tag AST
-								#tag = NZL   # 1.19-migration: dead tag NZL
+								tag = EGY
+								tag = QAT
+								tag = KUW
 							}
 						}
 					}
@@ -5801,30 +5932,23 @@ focus_tree = {
 			CAN = {
 				exists = no
 			}
-			#SAF = {   # 1.19-migration: dead tag SAF
-				#exists = no
-			#}
-			#RAJ = {   # 1.19-migration: dead tag RAJ
-				#OR = {
-					#exists = no
-					#NOT = { is_subject_of = ENG }
-				#}
-			#}
-			#AST = {   # 1.19-migration: dead tag AST
-				#exists = no
-			#}
-			#NZL = {   # 1.19-migration: dead tag NZL
-				#exists = no
-			#}
-			always = no
+			EGY = {
+				exists = no
+			}
+			KUW = {
+				exists = no
+			}
+			QAT = {
+				exists = no
+			}
 			NOT = {
 				any_state = {
 					OR = {
 						is_core_of = ENG
 						is_core_of = CAN
-						#is_core_of = SAF   # 1.19-migration: dead tag SAF
-						#is_core_of = AST   # 1.19-migration: dead tag AST
-						#is_core_of = NZL   # 1.19-migration: dead tag NZL
+						is_core_of = EGY
+						is_core_of = QAT
+						is_core_of = KUW
 					}
 					OWNER = {
 						NOT = { tag = ENG }
@@ -5837,20 +5961,19 @@ focus_tree = {
 
 		icon = GFX_goal_generic_national_unity
 
-		x = 0
-		y = 2
-		relative_position_id = uk_new_zealand_focus
+		x = 1
+		y = 1
+		relative_position_id = uk_canada_focus
 		cost = 10
 		ai_will_do = {
-			factor = 1
-			#modifier = {
-			#	factor = 0
-			#}
+			factor = 0 #Unstable - AI will never do this
+			modifier = {
+				factor = 0
+			}
 		}
 		search_filters = {FOCUS_FILTER_POLITICAL}	
 		completion_reward = {
 			add_political_power = 120
-			custom_effect_tooltip = generic_skip_one_line_tt
 			every_country = {
 				limit = {
 					OR = {
@@ -5861,19 +5984,15 @@ focus_tree = {
 						}
 						AND = {
 							is_subject_of = ENG
-							#tag = SAF   # 1.19-migration: dead tag SAF
+							tag = EGY
 						}
 						AND = {
 							is_subject_of = ENG
-							#tag = RAJ   # 1.19-migration: dead tag RAJ
+							tag = KUW
 						}
 						AND = {
 							is_subject_of = ENG
-							#tag = AST   # 1.19-migration: dead tag AST
-						}
-						AND = {
-							is_subject_of = ENG
-							#tag = NZL   # 1.19-migration: dead tag NZL
+							tag = QAT
 						}
 					}
 				}
@@ -5881,7 +6000,6 @@ focus_tree = {
 			}
 			hidden_effect = { news_event = { id = mtg_news.13 days = 1 } }
 			custom_effect_tooltip = ENG_imperial_conference_tt
-			custom_effect_tooltip = ENG_indian_autonomy_tt
 		}
 	}
 
@@ -9411,44 +9529,6 @@ focus_tree = {
 		}
 	}
 
-	focus = {
-		id = ENG_pre_empt_the_strategic_threat
-		prerequisite = { focus = ENG_bring_the_dominions_back_into_the_fold }	
-		available = {
-			is_subject = no
-			#country_exists = JAP   # 1.19-migration: dead tag JAP
-			#NOT = { is_in_faction_with = JAP }   # 1.19-migration: dead tag JAP
-			OR = {
-				#JAP = { has_government = fascism }   # 1.19-migration: dead tag JAP
-				#JAP = { has_government = communism }   # 1.19-migration: dead tag JAP
-			}
-		}
-		bypass = {
-			#has_war_with = JAP   # 1.19-migration: dead tag JAP
-		}
-		#will_lead_to_war_with = JAP   # 1.19-migration: dead tag JAP
-		icon = GFX_focus_attack_japan
-		x = 2
-		y = 1
-		relative_position_id = ENG_bring_the_dominions_back_into_the_fold
-		cost = 10
-		ai_will_do = {
-			factor = 1
-			modifier = {
-				factor = 0
-				has_war = yes
-			}
-		}	
-		completion_reward = {
-			ENG_mosley_pacifism_level_down = yes
-			create_wargoal = {
-				type = puppet_wargoal_focus
-				#target = JAP   # 1.19-migration: dead tag JAP
-				expire = 0
-			}
-		}
-	}
-
 	### COMMUNIST BRANCH ###
 
 	focus = {
@@ -9614,11 +9694,8 @@ focus_tree = {
 				has_government = communism
 			}
 			OR = {
-				#RAJ = { is_subject_of = ENG }   # 1.19-migration: dead tag RAJ
 				CAN = { is_subject_of = ENG }
-				#SAF = { is_subject_of = ENG }   # 1.19-migration: dead tag SAF
-				#AST = { is_subject_of = ENG }   # 1.19-migration: dead tag AST
-				#NZL = { is_subject_of = ENG }   # 1.19-migration: dead tag NZL
+				EGY = { is_subject_of = ENG }
 			}
 		}
 		icon = GFX_focus_eng_move_to_secure_the_dominions
@@ -9629,7 +9706,7 @@ focus_tree = {
 		ai_will_do = {
 			factor = 1
 		}
-		search_filters = {FOCUS_FILTER_POLITICAL}	
+		search_filters = {FOCUS_FILTER_POLITICAL}
 		completion_reward = {
 			add_political_power = 120
 			custom_effect_tooltip = generic_skip_one_line_tt
@@ -9644,39 +9721,11 @@ focus_tree = {
 			}
 			if = {
 				limit = {
-					#SAF = {   # 1.19-migration: dead tag SAF
-						#is_subject_of = ENG
-					#}
-					always = no
+					EGY = {
+						is_subject_of = ENG
+					}
 				}
-				#SAF = { country_event = { id = mtg_britain.62 hours = 6 } }   # 1.19-migration: dead tag SAF
-			}
-			if = {
-				limit = {
-					#RAJ = {   # 1.19-migration: dead tag RAJ
-						#is_subject_of = ENG
-					#}
-					always = no
-				}
-				#RAJ = { country_event = { id = mtg_britain.62 hours = 6 } }   # 1.19-migration: dead tag RAJ
-			}
-			if = {
-				limit = {
-					#AST = {   # 1.19-migration: dead tag AST
-						#is_subject_of = ENG
-					#}
-					always = no
-				}
-				#AST = { country_event = { id = mtg_britain.62 hours = 6 } }   # 1.19-migration: dead tag AST
-			}
-			if = {
-				limit = {
-					#NZL = {   # 1.19-migration: dead tag NZL
-						#is_subject_of = ENG
-					#}
-					always = no
-				}
-				#NZL = { country_event = { id = mtg_britain.62 hours = 6 } }   # 1.19-migration: dead tag NZL
+				EGY = { country_event = { id = mtg_britain.62 hours = 6 } }
 			}
 			hidden_effect = { news_event = { id = mtg_news.30 days = 1 } }
 		}

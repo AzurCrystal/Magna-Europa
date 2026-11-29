@@ -3540,12 +3540,6 @@ focus_tree = {
 
 		available = {
 			has_government = fascism
-			any_country_with_original_tag = {
-				exists = yes
-				#original_tag_to_check = MEX   # 1.19-migration: dead tag MEX
-				has_government = fascism
-				NOT = { has_war_with = ROOT }
-			}
 			NOT = { has_country_flag = britain_enforced_our_loyalty }
 		}
 		
@@ -3559,13 +3553,7 @@ focus_tree = {
 
 		completion_reward = {
 			set_rule = { can_create_factions = yes }
-			random_country = {
-				limit = {
-					#original_tag = MEX   # 1.19-migration: dead tag MEX
-					has_government = fascism
-				}
-				country_event = { id = tfv_canada.40 }
-			}
+			# 1.19-migration: MEX off-map; dropped random_country tfv_canada.40 event that lacked original_tag = MEX
 		}
 	}
 
@@ -4004,13 +3992,6 @@ focus_tree = {
 		}
 
 		available = {
-			OR = {
-				#USA = { has_war_with = JAP }   # 1.19-migration: dead tag JAP
-				#USA = { has_wargoal_against = JAP }   # 1.19-migration: dead tag JAP
-				#JAP = { has_wargoal_against = USA }   # 1.19-migration: dead tag JAP
-				#USA = { is_justifying_wargoal_against = JAP }   # 1.19-migration: dead tag JAP
-				#JAP = { is_justifying_wargoal_against = USA }   # 1.19-migration: dead tag JAP
-			}
 			NOT = { has_country_flag = britain_enforced_our_loyalty }
 		}
 		
