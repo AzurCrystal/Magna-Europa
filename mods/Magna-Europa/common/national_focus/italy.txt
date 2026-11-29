@@ -147,7 +147,7 @@ focus_tree = {
 		relative_position_id = ITA_italian_highways_bba
 		cost = 5
 		available = {
-			NOT = { has_global_flag = second_italo_ethiopian_war_flag }
+			date > 1936.4.1
 			OR = {
 				any_owned_state = { is_on_continent = africa }
 				any_subject_country = { capital_scope = { is_on_continent = africa } }
@@ -7534,10 +7534,7 @@ focus_tree = {
 		}
 
 		available = {
-			custom_trigger_tooltip = {
-				tooltip = ITA_the_abyssinian_fiasco_completion_tt
-				always = no
-			}
+			date > 1936.8.1
 		}
 
 		search_filters = {}
@@ -7585,10 +7582,7 @@ focus_tree = {
 		}
 
 		available = {
-			custom_trigger_tooltip = {
-				tooltip = ITA_solid_progress_completion_tt
-				always = no
-			}
+			date > 1936.4.1
 		}
 
 		search_filters = {FOCUS_FILTER_POLITICAL FOCUS_FILTER_STABILITY FOCUS_FILTER_WAR_SUPPORT}
@@ -7613,10 +7607,7 @@ focus_tree = {
 		relative_position_id = ITA_solid_progress
 		cost = 5
 		available = {
-			custom_trigger_tooltip = {
-				tooltip = ITA_the_abyssinian_fiasco_completion_tt
-				always = no
-			}
+			date > 1936.8.1
 		}
 
 		search_filters = {}
@@ -7814,6 +7805,7 @@ focus_tree = {
 		available = {
 			NOT = { has_global_flag = second_italo_ethiopian_war_flag }
 			NOT = { has_country_flag = ITA_defeat_in_ethiopia_flag }
+			date > 1936.7.1
 		}
 
 		search_filters = {FOCUS_FILTER_POLITICAL FOCUS_FILTER_STABILITY FOCUS_FILTER_WAR_SUPPORT FOCUS_FILTER_BALANCE_OF_POWER}
@@ -7987,10 +7979,6 @@ focus_tree = {
 
 		bypass = {
 			NOT = { has_country_flag = SUEZ_SANCTIONS_FLAG }
-			OR = {
-				#NOT = { country_exists = ETH }   # 1.19-migration: dead tag ETH
-				#has_subject = ETH   # 1.19-migration: dead tag ETH
-			}
 		} 
 
 		available = {
@@ -8000,11 +7988,6 @@ focus_tree = {
 					NOT = { has_country_flag = SUEZ_SANCTIONS_FLAG }
 					has_country_flag = { flag = SUEZ_SANCTIONS_FLAG days > 365 }
 				}
-			}
-
-			core_compliance = {
-				#occupied_country_tag = ETH   # 1.19-migration: dead tag ETH
-				value > 40
 			}
 		}
 
@@ -8019,10 +8002,6 @@ focus_tree = {
 				clr_country_flag = SUEZ_SANCTIONS_FLAG
 				custom_effect_tooltip = ITA_anglo_italian_agreements_suez_unlocked_tt
 			}
-
-			#Deescalation
-			#add_to_variable = { ETH.ETH_war_escalation_level = -1 }   # 1.19-migration: dead tag ETH
-			custom_effect_tooltip = ITA_war_deescalation_inc_tt
 		}
 	}
 
@@ -8036,16 +8015,6 @@ focus_tree = {
 		relative_position_id = ITA_triumph_in_africa_bba
 		cost = 5
 		available = {
-			custom_trigger_tooltip = {
-				tooltip = ITA_all_eth_initial_states_controlled_tt
-				NOT = {
-					any_state = {
-						is_initial_ethiopian_state = yes
-						is_controlled_by_ROOT_or_subject = no
-					}
-				}
-			}
-			
 			OR = {
 				custom_trigger_tooltip = {
 					tooltip = ITA_the_new_emperor_of_ethiopia_has_idea_vittorio_emanuele_tt
