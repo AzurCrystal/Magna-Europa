@@ -28,6 +28,41 @@ add_namespace = BBA_italy_human_torpedo_raid
 #########################
 ###### MISSIOLINIS ######
 
+### MUSSOLINI AMBITION SYSTEM INITIALIZER (MER: no Ethiopia war on map) ###
+unit_leader_event = {
+	id = BBA_italy_missiolinis.01
+	title = BBA_italy_missiolinis.01.t
+	desc = BBA_italy_missiolinis.01.desc
+	picture = GFX_report_event_generic_mussolini
+
+	is_triggered_only = yes
+
+	fire_only_once = yes
+
+	trigger = {
+		NOT = { has_country_flag = ITA_missiolinis_system_active_flag }
+		has_country_leader = {
+			character = ITA_benito_mussolini
+			ruling_only = yes
+		}
+	}
+
+	immediate = {
+		hidden_effect = {
+			ITA_missiolinis_initialize_missiolinis_system = yes
+		}
+	}
+
+	option = {
+		name = BBA_italy_missiolinis.01.a
+		ai_chance = {
+			base = 10
+		}
+
+		unlock_decision_category_tooltip = ITA_missiolinis
+	}
+}
+
 ### RANDOM MISSION DISPATCHER ###
 country_event = {
 	id = BBA_italy_missiolinis.00
