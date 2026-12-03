@@ -13643,14 +13643,7 @@ focus_tree = {
 			is_subject = no
 			OR = {
 				NOT = { HOL = { is_in_faction_with = GER } }
-				if = {
-					limit = {
-						#INS = {   # 1.19-migration: dead tag INS
-							#has_cosmetic_tag = INS_UNION   # 1.19-migration: dead tag INS
-						#}
-					}
-					#NOT = { INS = { is_in_faction_with = GER } }   # 1.19-migration: dead tag INS
-				}
+				# MER: removed emptied INS `if` block (empty `if = { limit = {} }` inside OR evaluated unconditionally true)
 				NOT = { BEL = { is_in_faction_with = GER } }
 				NOT = { LUX = { is_in_faction_with = GER } }
 			}
@@ -25739,6 +25732,7 @@ focus_tree = {
 		id = GER_assist_our_eastern_comrades
 		icon = GFX_focus_chi_cooperation_with_the_communists
 		prerequisite = { focus = GER_legacy_of_the_spartacus_league focus = GER_proletarian_dictatorship }
+		allow_branch = { has_global_flag = NEVER }   # MER: PRC is an off-map dead tag
 
 		x = 6
 		y = 1

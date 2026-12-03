@@ -120,24 +120,7 @@ ideas = {
 			cancel_if_invalid = no
 
 			on_add = {
-				if = {
-					limit = {
-						has_dlc = "Thunder at Our Gates"
-						#original_tag = SIA   # 1.19-migration: dead tag SIA
-					}
-					if = {
-						#limit = { check_variable = { SIA_current_economy_law > 0 } }   # 1.19-migration: dead tag SIA
-						#SIA_increase_civilian_approval = yes   # 1.19-migration: dead tag SIA
-						#SIA_decrease_military_approval = yes   # 1.19-migration: dead tag SIA
-
-					}
-					else = {
-						#SIA_increase_military_approval = yes   # 1.19-migration: dead tag SIA
-						#SIA_decrease_civilian_approval = yes   # 1.19-migration: dead tag SIA
-					}
-
-					#set_variable = { SIA_current_economy_law = 0 }   # 1.19-migration: dead tag SIA
-				}
+				# MER: removed dead SIA on_add block (1.19-migration left an unguarded `if` without limit)
 			}
 
 			on_add = {
@@ -251,24 +234,7 @@ ideas = {
 					USA_congress_large_opposition = yes
 				}
 
-				if = {
-					limit = {
-						has_dlc = "Thunder at Our Gates"
-						#original_tag = SIA   # 1.19-migration: dead tag SIA
-					}
-					if = {
-						#limit = { check_variable = { SIA_current_economy_law > 1 } }   # 1.19-migration: dead tag SIA
-						#SIA_decrease_military_approval = yes   # 1.19-migration: dead tag SIA
-						#SIA_increase_civilian_approval = yes   # 1.19-migration: dead tag SIA
-					}
-					else = {
-						#SIA_increase_military_approval = yes   # 1.19-migration: dead tag SIA
-						#SIA_decrease_civilian_approval = yes   # 1.19-migration: dead tag SIA
-					}
-
-					#set_variable = { SIA_current_economy_law = 1 }   # 1.19-migration: dead tag SIA
-				}
-
+				# MER: removed dead SIA on_add block
 			}
 
 			cost = 150
@@ -416,24 +382,7 @@ ideas = {
 					USA_congress_large_opposition = yes
 				}
 
-				if = {
-					limit = {
-						has_dlc = "Thunder at Our Gates"
-						#original_tag = SIA   # 1.19-migration: dead tag SIA
-					}
-					if = {
-						#limit = { check_variable = { SIA_current_economy_law > 2 } }   # 1.19-migration: dead tag SIA
-						#SIA_decrease_military_approval = yes   # 1.19-migration: dead tag SIA
-						#SIA_increase_civilian_approval = yes   # 1.19-migration: dead tag SIA
-					}
-					else = {
-						#SIA_increase_military_approval = yes   # 1.19-migration: dead tag SIA
-						#SIA_decrease_civilian_approval = yes   # 1.19-migration: dead tag SIA
-					}
-
-					#set_variable = { SIA_current_economy_law = 2 }   # 1.19-migration: dead tag SIA
-				}
-
+				# MER: removed dead SIA on_add block
 			}
 			ai_will_do = {
    				factor = 2
@@ -456,28 +405,9 @@ ideas = {
 					}
 				}
 				
-				modifier = {
-#					original_tag = SIA   # 1.19-migration: dead tag
-					NOT = { 
-						OR = {
-							has_idea = war_economy 
-							has_idea = tot_economic_mobilisation
-						}
-					}
-					add = 1200 #Prep for invasion
-				}
-
-				modifier = {
-					factor = 100
-					OR = {
-#						original_tag = URG   # 1.19-migration: dead tag
-#						original_tag = PAR   # 1.19-migration: dead tag
-					}
-					NOT = {
-						has_idea = war_economy
-					}
-#					has_completed_focus = GUAY_coup_detat
-				}
+				# MER: SIA/URG/PAR are off-map dead tags — 1.19-migration commented only the tag lines,
+				# leaving unconditional add = 1200 and factor = 100 modifiers active for every AI nation.
+				# Whole dead-tag modifiers removed.
    			}
 		}
 
@@ -619,24 +549,7 @@ ideas = {
 					USA_congress_large_opposition = yes
 				}
 
-				if = {
-					limit = {
-						has_dlc = "Thunder at Our Gates"
-						#original_tag = SIA   # 1.19-migration: dead tag SIA
-					}
-					if = {
-						#limit = { check_variable = { SIA_current_economy_law > 3 } }   # 1.19-migration: dead tag SIA
-						#SIA_decrease_military_approval = yes   # 1.19-migration: dead tag SIA
-						#SIA_increase_civilian_approval = yes   # 1.19-migration: dead tag SIA
-					}
-					else = {
-						#SIA_increase_military_approval = yes   # 1.19-migration: dead tag SIA
-						#SIA_decrease_civilian_approval = yes   # 1.19-migration: dead tag SIA
-					}
-
-					#set_variable = { SIA_current_economy_law = 3 }   # 1.19-migration: dead tag SIA
-				}
-
+				# MER: removed dead SIA on_add block
 			}
 			ai_will_do = {
    				base = 3
@@ -833,24 +746,7 @@ ideas = {
 					USA_congress_large_opposition = yes
 				}
 
-				if = {
-					limit = {
-						has_dlc = "Thunder at Our Gates"
-						#original_tag = SIA   # 1.19-migration: dead tag SIA
-					}
-					if = {
-						#limit = { check_variable = { SIA_current_economy_law > 4 } }   # 1.19-migration: dead tag SIA
-						#SIA_decrease_military_approval = yes   # 1.19-migration: dead tag SIA
-						#SIA_increase_civilian_approval = yes   # 1.19-migration: dead tag SIA
-					}
-					else = {
-						#SIA_increase_military_approval = yes   # 1.19-migration: dead tag SIA
-						#SIA_decrease_civilian_approval = yes   # 1.19-migration: dead tag SIA
-					}
-
-					#set_variable = { SIA_current_economy_law = 4 }   # 1.19-migration: dead tag SIA
-				}
-
+				# MER: removed dead SIA on_add block
 			}
 			ai_will_do = {
    				base = 1
@@ -959,28 +855,11 @@ ideas = {
 			picture = JAP_national_defense_state
 
 			visible = {
-				original_tag = JAP
-				OR = {
-#					has_completed_focus = JAP_prepare_for_the_final_war
-#					has_completed_focus = JAP_sea_national_defense_state
-				}
+				always = no   # MER: JAP is an off-map dead tag
 			}
 
 			available = {
-				OR = {
-#					has_completed_focus = JAP_prepare_for_the_final_war
-#					has_completed_focus = JAP_sea_national_defense_state
-				}
-				OR = {
-					has_war_with_major = yes
-					has_war_support > 0.75
-				}
-				any_enemy_country = {
-					ic_ratio = {
-						tag = ROOT
-						ratio > 0.5
-					}
-				}
+				always = no   # MER: JAP is an off-map dead tag
 			}
 
 			cost = 150
@@ -1241,12 +1120,8 @@ ideas = {
 			ai_will_do = {
    				factor = 1
 
-				modifier = {
-					#original_tag = JAP   # 1.19-migration: dead tag JAP
-					has_idea = export_focus
-					#has_active_mission = JAP_government_faction_demands_trade_law_change   # 1.19-migration: dead tag JAP
-					factor = 10
-				}
+				# MER: JAP is an off-map dead tag — 1.19-migration commented only original_tag/mission,
+				# leaving an unconditional factor = 10 on export_focus -> free_trade for all AI nations.
 
    				modifier = {
 					factor = 300
@@ -1280,25 +1155,7 @@ ideas = {
    			}
 
    			on_add = {
-				if = {
-					limit = {
-						has_dlc = "Thunder at Our Gates"
-						#original_tag = SIA   # 1.19-migration: dead tag SIA
-					}
-					if = {
-						#limit = { check_variable = { SIA_current_trade_law > 0 } }   # 1.19-migration: dead tag SIA
-
-
-						#SIA_increase_civilian_approval = yes   # 1.19-migration: dead tag SIA
-						#SIA_decrease_military_approval = yes   # 1.19-migration: dead tag SIA
-					}
-					else = {
-						#SIA_increase_military_approval = yes   # 1.19-migration: dead tag SIA
-						#SIA_decrease_civilian_approval = yes   # 1.19-migration: dead tag SIA
-					}
-
-					#set_variable = { SIA_current_trade_law = 0 }   # 1.19-migration: dead tag SIA
-				}
+				# MER: removed dead SIA on_add block
    			}
 
    			on_add = {
@@ -1361,12 +1218,7 @@ ideas = {
 			ai_will_do = {
    				factor = 1
 
-				modifier = {
-					#original_tag = JAP   # 1.19-migration: dead tag JAP
-					has_idea = limited_exports
-					#has_active_mission = JAP_government_faction_demands_trade_law_change   # 1.19-migration: dead tag JAP
-					factor = 10
-				}
+				# MER: JAP is an off-map dead tag — removed stripped factor = 10 modifier.
 
 				modifier = {
 					factor = 0
@@ -1391,25 +1243,7 @@ ideas = {
    			}
 
    			on_add = {
-				if = {
-					limit = {
-						has_dlc = "Thunder at Our Gates"
-						#original_tag = SIA   # 1.19-migration: dead tag SIA
-					}
-					if = {
-						#limit = { check_variable = { SIA_current_trade_law > 1 } }   # 1.19-migration: dead tag SIA
-
-
-						#SIA_increase_civilian_approval = yes   # 1.19-migration: dead tag SIA
-						#SIA_decrease_military_approval = yes   # 1.19-migration: dead tag SIA
-					}
-					else = {
-						#SIA_increase_military_approval = yes   # 1.19-migration: dead tag SIA
-						#SIA_decrease_civilian_approval = yes   # 1.19-migration: dead tag SIA
-					}
-
-					#set_variable = { SIA_current_trade_law = 1 }   # 1.19-migration: dead tag SIA
-				}
+				# MER: removed dead SIA on_add block
    			}
 
    			on_add = {
@@ -1494,12 +1328,7 @@ ideas = {
 			ai_will_do = {
    				factor = 1
 
-				modifier = {
-					#original_tag = JAP   # 1.19-migration: dead tag JAP
-					has_idea = closed_economy
-					#has_active_mission = JAP_government_faction_demands_trade_law_change   # 1.19-migration: dead tag JAP
-					factor = 10
-				}
+				# MER: JAP is an off-map dead tag — removed stripped factor = 10 modifier.
 
    				modifier = {
 					add = -1
@@ -1552,25 +1381,7 @@ ideas = {
    			}
 
    			on_add = {
-				if = {
-					limit = {
-						has_dlc = "Thunder at Our Gates"
-						#original_tag = SIA   # 1.19-migration: dead tag SIA
-					}
-					if = {
-						#limit = { check_variable = { SIA_current_trade_law > 2 } }   # 1.19-migration: dead tag SIA
-
-
-						#SIA_decrease_military_approval = yes   # 1.19-migration: dead tag SIA
-						#SIA_increase_civilian_approval = yes   # 1.19-migration: dead tag SIA
-					}
-					else = {
-						#SIA_increase_military_approval = yes   # 1.19-migration: dead tag SIA
-						#SIA_decrease_civilian_approval = yes   # 1.19-migration: dead tag SIA
-					}
-
-					#set_variable = { SIA_current_trade_law = 2 }   # 1.19-migration: dead tag SIA
-				}
+				# MER: removed dead SIA on_add block
    			}
 
    			on_add = {
@@ -1793,25 +1604,7 @@ ideas = {
    			}
 
    			on_add = {
-				if = {
-					limit = {
-						has_dlc = "Thunder at Our Gates"
-						#original_tag = SIA   # 1.19-migration: dead tag SIA
-					}
-					if = {
-						#limit = { check_variable = { SIA_current_trade_law > 3 } }   # 1.19-migration: dead tag SIA
-
-
-						#SIA_decrease_military_approval = yes   # 1.19-migration: dead tag SIA
-						#SIA_increase_civilian_approval = yes   # 1.19-migration: dead tag SIA
-					}
-					else = {
-						#SIA_increase_military_approval = yes   # 1.19-migration: dead tag SIA
-						#SIA_decrease_civilian_approval = yes   # 1.19-migration: dead tag SIA
-					}
-
-					#set_variable = { SIA_current_trade_law = 3 }   # 1.19-migration: dead tag SIA
-				}
+				# MER: removed dead SIA on_add block
    			}
 
    			on_add = {

@@ -729,23 +729,8 @@ peoples_war = {
     xp_type = army
 
     available = {
-        if = {
-            limit = {
-                NOT = {
-                    #original_tag = INS   # 1.19-migration: dead tag
-                }
-            }
-            has_government = communism
-        }
-        else = {
-            OR = {
-                has_government = communism
-                AND = {
-                    #original_tag = INS   # 1.19-migration: dead tag
-#                    has_completed_focus = INS_underground_revolution
-                }
-            }
-        }
+        # MER: INS is off-map; simplified to the non-INS branch without empty NOT/AND blocks.
+        has_government = communism
     }
     visible = {
         has_dlc = "No Compromise, No Surrender"

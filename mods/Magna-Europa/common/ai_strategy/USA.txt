@@ -674,28 +674,10 @@ USA_torch_boost = {
 USA_save_the_aussies = {
 	allowed = { original_tag = USA }
 	enable = {
-		has_government = democratic
-		is_in_faction = no
-		has_war = no
-
-#		JAP = {	has_war_with = AST }   # 1.19-migration: dead tag
-#		AST = {
-#			has_government = democratic
-#			surrender_progress > 0.15
-#		}
-#		has_opinion = {   # 1.19-migration: dead tag
-#			target = AST
-#			value > 0 # not if we hate AST
-#		}
+		always = no   # MER: JAP/AST are off-map dead tags
 	}
 	abort = {
-		OR = {
-#			has_war_with = AST   # 1.19-migration: dead tag
-#			is_in_faction_with = JAP
-#			JAP = {
-#				NOT = { has_war_with = AST }
-#			}
-		}
+		always = yes
 	}
 
 #	ai_strategy = {   # 1.19-migration: dead tag
@@ -719,27 +701,10 @@ USA_save_the_aussies = {
 USA_save_india = { # in the case where japan has beaten china and is moving on india we should step up
 	allowed = { original_tag = USA }
 	enable = {
-		has_government = democratic
-		is_in_faction = no
-		has_war = no
-
-#		JAP = {   # 1.19-migration: dead tag
-#			has_war_with = RAJ
-#			NOT = { has_war_with = CHI }
-#		}
-#		RAJ = {
-#			is_in_faction_with = ENG
-#			surrender_progress > 0.15
-#		}
+		always = no   # MER: JAP/RAJ/CHI are off-map dead tags
 	}
 	abort = {
-		OR = {
-#			has_war_with = RAJ   # 1.19-migration: dead tag
-#			is_in_faction_with = JAP
-#			JAP = {
-#				NOT = { has_war_with = RAJ }
-#			}
-		}
+		always = yes
 	}
 
 #	ai_strategy = {   # 1.19-migration: dead tag
@@ -1609,10 +1574,7 @@ USA_Defends_australia_new_zealand = {
 	}
 
 	enable = {
-#		AST = {   # 1.19-migration: dead tag
-#			exists = yes
-#		}
-		is_ally_with = USA
+		always = no   # MER: AST/NZL are off-map dead tags
 	}
 
 	abort_when_not_enabled = yes
@@ -2417,11 +2379,7 @@ USA_dominate_the_home_islands = {
 	}
 	
 	enable = {
-#		has_war_with = JAP   # 1.19-migration: dead tag
-		OR = {
-			date > 1943.8.1
-			# controls_state = 645 #Iwo Jima  # 1.19-migration: off-map Iwo Jima (was vanilla 645)
-		}
+		always = no   # MER: JAP is an off-map dead tag
 	}
 	
 	abort_when_not_enabled = yes

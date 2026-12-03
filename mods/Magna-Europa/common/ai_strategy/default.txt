@@ -1271,10 +1271,7 @@ do_not_waste_pp_if_saving_for_manpower_laws = {
 		OR = {
 			manpower_per_military_factory > 500
 			has_war = no
-			AND = {
-#				original_tag = ETH   # 1.19-migration: dead tag
-				is_government_in_exile = yes
-			}
+			# MER: removed dead ETH government-in-exile branch (commenting only `original_tag = ETH` aborted for all GIEs)
 		}
 	}
 
@@ -1922,18 +1919,7 @@ allies_avoid_starting_wars_during_endgame = { #Allies should avoid attacking.. w
 		}
 	}
 	enable = {
-		is_historical_focus_on = yes
-		ENG = { has_government = democratic }
-		OR = {
-			tag = ENG
-			is_in_faction_with = ENG
-		}
-#		has_war_with = JAP   # 1.19-migration: dead tag
-#		JAP = {   # 1.19-migration: dead tag
-#			has_government = fascism #Just to make sure we're not looking at a puppet or sth
-#		}
-		date > 1943.1.1
-		date < 1945.1.1
+		always = no   # MER: JAP is an off-map dead tag (1.19-migration stripped `has_war_with = JAP`, activating for Allies in 1943-1945)
 	}
 	abort_when_not_enabled = yes
 

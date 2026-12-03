@@ -4402,16 +4402,7 @@ ideas = {
 			picture = morozov_design_bureau
 
 			allowed = {
-				OR = {
-					original_tag = SOV
-					AND = {
-						OR = {
-							is_literally_china = yes
-#							tag = MAN   # 1.19-migration: dead tag
-						}
-						has_dlc = "Waking the Tiger"
-					}
-				}
+				original_tag = SOV   # MER: removed dead CHI/MAN branches
 			}
 
 			visible = {
@@ -4420,42 +4411,10 @@ ideas = {
 					NOT = { has_country_flag = SOV_merge_tank_morozov_2_flag }
 					NOT = { has_country_flag = SOV_merge_tank_morozov_3_flag }
 				}
-				if = {
-					limit = {
-						has_dlc = "No Compromise, No Surrender"
-#						FROM = { original_tag = CHI }   # 1.19-migration: dead tag
-					}
-					FROM = { 
-#						has_completed_focus = CHI_secure_the_soviet_border 
-						NOT = {
-							has_country_flag = SOV_accepted_Astrov
-							has_country_flag = SOV_accepted_OKMO
-						}
-					}
-				}	
 			}
 
 			available = {
-				if = {
-					limit = {
-						NOT = { has_dlc = "No Compromise, No Surrender" }
-						OR = {
-							is_literally_china = yes
-#							tag = MAN   # 1.19-migration: dead tag
-						}
-					}
-#					has_completed_focus = CHI_hire_soviet_designer
-					NOT = {
-						has_war_with = SOV
-					}
-				}
-				if = {
-					limit = {
-						has_dlc = "No Compromise, No Surrender" 
-#						original_tag = CHI   # 1.19-migration: dead tag
-					}
-					has_country_flag = SOV_accepted_Morozov
-				}
+				# MER: removed dead CHI/MAN conditional blocks (commenting only `original_tag = CHI` broke SOV hiring without AAT)
 			}
 
 			research_bonus = {
@@ -4702,13 +4661,7 @@ ideas = {
 			picture = astrov_design_bureau
 
 			allowed = {
-				OR = {
-					original_tag = SOV
-					AND = {
-#						tag = CHI   # 1.19-migration: dead tag
-						has_dlc = "No Compromise, No Surrender"
-					}
-				}
+				original_tag = SOV   # MER: removed dead CHI branch (commenting only `tag = CHI` leaked Astrov to all nations)
 			}
 
 			visible = {
@@ -4717,28 +4670,9 @@ ideas = {
 					NOT = { has_country_flag = SOV_merge_tank_astrov_2_flag }
 					NOT = { has_country_flag = SOV_merge_tank_astrov_3_flag }
 				}
-				if = {
-					limit = {
-						has_dlc = "No Compromise, No Surrender"
-#						FROM = { original_tag = CHI }   # 1.19-migration: dead tag
-					}
-					FROM = { 
-#						has_completed_focus = CHI_secure_the_soviet_border 
-						NOT = {
-							has_country_flag = SOV_accepted_Morozov
-							has_country_flag = SOV_accepted_OKMO
-						}
-					}
-				}
 			}
 			available = {
-				if = {
-					limit = {
-						has_dlc = "No Compromise, No Surrender" 
-#						original_tag = CHI   # 1.19-migration: dead tag
-					}
-					has_country_flag = SOV_accepted_Astrov
-				}
+				# MER: removed dead CHI block (commenting only `original_tag = CHI` broke SOV hiring without AAT)
 			}
 
 			research_bonus = {
@@ -4984,13 +4918,7 @@ ideas = {
 			picture = okmo
 
 			allowed = {
-				OR = {
-					original_tag = SOV
-					AND = {
-#						tag = CHI   # 1.19-migration: dead tag
-						has_dlc = "No Compromise, No Surrender"
-					}
-				}
+				original_tag = SOV   # MER: removed dead CHI branch (commenting only `tag = CHI` leaked OKMO to all nations)
 			}
 
 			visible = {
@@ -4999,29 +4927,10 @@ ideas = {
 					NOT = { has_country_flag = SOV_merge_tank_okmo_2_flag }
 					NOT = { has_country_flag = SOV_merge_tank_okmo_3_flag }
 				}
-				if = {
-					limit = {
-						has_dlc = "No Compromise, No Surrender"
-#						FROM = { original_tag = CHI }   # 1.19-migration: dead tag
-					}
-					FROM = { 
-#						has_completed_focus = CHI_secure_the_soviet_border 
-						NOT = {
-							has_country_flag = SOV_accepted_Morozov
-							has_country_flag = SOV_accepted_Astrov
-						}
-					}
-				}
 			}
 
 			available = {
-				if = {
-					limit = {
-						has_dlc = "No Compromise, No Surrender" 
-#						original_tag = CHI   # 1.19-migration: dead tag
-					}
-					has_country_flag = SOV_accepted_OKMO
-				}
+				# MER: removed dead CHI block (commenting only `original_tag = CHI` broke SOV hiring without AAT)
 			}
 
 			research_bonus = {

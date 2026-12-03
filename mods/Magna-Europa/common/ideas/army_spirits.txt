@@ -303,16 +303,11 @@ ideas = {
 		}	
 		CHI_whampoa_military_academy_spirit = {
 			ledger = army
-			available = { 
-				has_military_academy = yes 
-				NOT = {
-#					has_completed_focus = CHI_close_whampoa
-#					has_completed_focus = CHI_end_military_primacy
-				}
+			available = {
+				always = no   # MER: CHI is an off-map dead tag — prevent spirit leaking to all nations
 			}
-			visible = { 
-#				tag = CHI   # 1.19-migration: dead tag
-				has_dlc = "No Compromise, No Surrender"
+			visible = {
+				always = no   # MER: CHI is an off-map dead tag (1.19-migration commented only `tag = CHI`)
 			}
 			modifier = {
 				planning_speed = -0.05
@@ -323,18 +318,10 @@ ideas = {
 				custom_modifier_tooltip = political_loyalty_spirit_tt
 			}
 			allowed_to_remove = {
-				OR = {
-#					has_completed_focus = CHI_end_military_primacy
-#					has_completed_focus = CHI_close_whampoa 
-#					has_completed_focus = CHI_focus_on_meritocratic_principles
-				}
+				always = yes
 			}
 			ai_will_do = {
-				base = 1
-				modifier = {
-					factor = 0
-					NOT = { has_dlc = "No Step Back" }
-				}
+				base = 0
 			}
 		}
 		
@@ -410,23 +397,11 @@ ideas = {
 		proper_heritage_spirit = {
 			ledger = army
 			available = {
-#				if = {   # 1.19-migration: dead tag
-#					limit = { 
-#						original_tag = AFG 
-#						has_dlc = "Graveyard of Empires"
-#					}
-#					OR = {
-#						has_completed_focus = AFG_reintroduce_war_elephants
-#						has_doctrine = grand_battleplan
-#						has_doctrine = mounted_infantry
-#					}
-#				}
-#				else = {
-#					OR = {
-#						has_doctrine = grand_battleplan
-#						has_doctrine = mounted_infantry
-#					}
-#				}
+				# MER: AFG is off-map; restored the non-AFG else branch that 1.19-migration accidentally commented out.
+				OR = {
+					has_doctrine = grand_battleplan
+					has_doctrine = mounted_infantry
+				}
 			}
 
 			modifier = {
