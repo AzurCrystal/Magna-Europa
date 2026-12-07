@@ -1,0 +1,276 @@
+"""
+Local PyTorch inference HTTP server for me-server Web 2D Client & Lockstep Host Bridge.
+Supports BOTH:
+  - Unified 3-Layer Full-System HOI4 MEGA AI (`mega_fullsys_v3`) in co-existing
+    "大脑版" (`--mode brain`, Human-APM + Battleplan) and "精细版" (`--mode micro`, Full-Micro),
+  - Legacy v4/v5/v6 `SpatialPointerPolicy` checkpoints (100% backward compatible).
+"""
+
+from __future__ import annotations
+
+import argparse
+import json
+import time
+from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
+
+import numpy as np
+import torch
+
+import me_sim_py
+from me_rl.mega_model import (
+    GoalConditionedTacticalNet,
+    GrandStrategyMacroNet,
+    TheaterChiefOfStaffNet,
+)
+from me_rl.mega_v4_model import (
+    MegaV4TacticalGNNNet,
+    TemporalMacroTransformerV4,
+    TheaterTransformerV4,
+)
+from me_rl.model import SpatialPointerPolicy
+
+
+def main() -> None:
+    parser = argparse.ArgumentParser(description="Magna Europa RL / MEGA AI Policy Inference Server")
+    parser.add_argument("--scenario", type=str, default="data/poland_1939.bin")
+    parser.add_argument("--checkpoint", type=str, default="checkpoints/poland_1939_mega_v3_best.pt")
+    parser.add_argument("--mode", type=str, choices=["micro", "brain"], default="micro")
+    parser.add_argument("--micro-budget", type=float, default=-1.0, help="Override micro_budget (default: 1.0 micro / 0.15 brain)")
+    parser.add_argument("--port", type=int, default=8090)
+    parser.add_argument("--deterministic", action="store_true")
+    args = parser.parse_args()
+
+    micro_budget = args.micro_budget if args.micro_budget >= 0.0 else (0.15 if args.mode == "brain" else 1.0)
+    device = torch.device("cuda" if torch.cuda.is_available() else "cpu")
+    use_bf16 = device.type == "cuda" and torch.cuda.is_bf16_supported()
+    env = me_sim_py.MeVecEnv(args.scenario, num_envs=1, step_hours=4, seed=1, domain_randomize=False)
+    graph = env.get_graph_tensors()
+
+    ckpt = torch.load(args.checkpoint, map_location=device, weights_only=False)
+    arch_name = ckpt.get("arch", "spatial_unet_v4")
+    is_mega_v4 = arch_name == "mega_v4"
+    is_mega = arch_name.startswith("mega_fullsys") or is_mega_v4
+
+    nb_table = torch.from_numpy(graph["neighbor_table"]).to(device)
+    nb_attr = torch.from_numpy(graph["neighbor_attr"]).to(device)
+    prov_xy = torch.from_numpy(graph["prov_xy"]).to(device)
+    H = int(ckpt.get("grid_h", 48))
+    W = int(ckpt.get("grid_w", 64))
+
+    # Precompute fast province -> NHWC grid scatter indices for live `/act` requests
+    gx = (prov_xy[:, 0].float() * (W - 1)).round().long().clamp(0, W - 1)
+    gy = (prov_xy[:, 1].float() * (H - 1)).round().long().clamp(0, H - 1)
+    grid_idx = gy * W + gx
+    out_grid_idx = (gy // 2).clamp(0, H // 2 - 1) * (W // 2) + (gx // 2).clamp(0, W // 2 - 1)
+    hw = H * W
+    cell_cnt = torch.zeros(hw, dtype=torch.float32, device=device)
+    cell_cnt.scatter_add_(0, grid_idx, torch.ones(grid_idx.shape[0], dtype=torch.float32, device=device))
+    grid_inv = (1.0 / cell_cnt.clamp_min(1.0)).view(1, hw, 1)
+    nb_idx_clamped = nb_table.clamp_min(0).long()
+
+    layer1 = layer2 = layer3 = policy = None
+    if is_mega_v4:
+        Fm = int(ckpt.get("macro_feat_dim", 96))
+        Nf = int(ckpt.get("num_focuses", 32))
+        Nt = int(ckpt.get("num_techs", 40))
+        Nd = int(ckpt.get("num_decisions", 20))
+        R = int(ckpt.get("num_regions", env.num_regions))
+        layer3 = TemporalMacroTransformerV4(Fm, 320, 3, 8, 16, Nf, Nt, Nd).to(device).eval()
+        layer2 = TheaterTransformerV4(ckpt["prov_feat_dim"], R, Fm, 256, 3, 8).to(device).eval()
+        layer1 = MegaV4TacticalGNNNet(
+            ckpt["prov_feat_dim"], ckpt["unit_feat_dim"], nb_table.cpu(), nb_attr.cpu(), prov_xy.cpu(),
+            ckpt["hidden_dim"], H, W,
+        ).to(device).eval()
+        layer3.load_state_dict(ckpt["layer3"])
+        layer2.load_state_dict(ckpt["layer2"])
+        layer1.load_state_dict(ckpt["layer1"])
+    elif is_mega:
+        Fm = int(ckpt.get("macro_feat_dim", 96))
+        Nf = int(ckpt.get("num_focuses", 32))
+        Nt = int(ckpt.get("num_techs", 40))
+        Nd = int(ckpt.get("num_decisions", 20))
+        R = int(ckpt.get("num_regions", env.num_regions))
+        layer3 = GrandStrategyMacroNet(Fm, 256, Nf, Nt, Nd).to(device).eval()
+        layer2 = TheaterChiefOfStaffNet(ckpt["prov_feat_dim"], R, Fm, base_ch=32).to(device).eval()
+        layer1 = GoalConditionedTacticalNet(
+            ckpt["prov_feat_dim"], ckpt["unit_feat_dim"], nb_table.cpu(), nb_attr.cpu(), prov_xy.cpu(),
+            ckpt["hidden_dim"], H, W,
+        ).to(device).eval()
+        layer3.load_state_dict(ckpt["layer3"])
+        layer2.load_state_dict(ckpt["layer2"])
+        layer1.load_state_dict(ckpt["layer1"])
+    else:
+        policy = SpatialPointerPolicy(
+            prov_feat_dim=ckpt["prov_feat_dim"],
+            unit_feat_dim=ckpt["unit_feat_dim"],
+            neighbor_table=nb_table.cpu(),
+            neighbor_attr=nb_attr.cpu(),
+            prov_xy=prov_xy.cpu(),
+            hidden_dim=ckpt["hidden_dim"],
+            grid_h=H,
+            grid_w=W,
+        ).to(device).eval()
+        policy.load_state_dict(ckpt["model"])
+
+    print(
+        f"=== ME RL / MEGA AI Policy Server ({arch_name}) ===\n"
+        f"Checkpoint : {args.checkpoint} (update={ckpt.get('update', '?')})\n"
+        f"Mode       : {args.mode} (micro_budget={micro_budget:.2f}) | Device={device} (bf16={use_bf16})\n"
+        f"Listening  : http://127.0.0.1:{args.port}/act  (and /macro, /health)",
+        flush=True,
+    )
+
+    class Handler(BaseHTTPRequestHandler):
+        def log_message(self, format, *a):
+            pass
+
+        def _send_json(self, code: int, obj: dict) -> None:
+            body = json.dumps(obj).encode()
+            self.send_response(code)
+            self.send_header("Content-Type", "application/json")
+            self.send_header("Content-Length", str(len(body)))
+            self.end_headers()
+            self.wfile.write(body)
+
+        def do_GET(self):
+            if self.path == "/health":
+                self._send_json(200, {
+                    "ok": True,
+                    "arch": arch_name,
+                    "mode": args.mode,
+                    "micro_budget": micro_budget,
+                    "update": ckpt.get("update", 0),
+                })
+            else:
+                self.send_response(404)
+                self.end_headers()
+
+        def do_POST(self):
+            length = int(self.headers.get("Content-Length", "0"))
+            raw = self.rfile.read(length)
+            req = json.loads(raw)
+
+            if self.path == "/macro" and is_mega:
+                mob = torch.tensor(req["macro_obs"], dtype=torch.float32, device=device).view(1, -1)
+                fm = torch.tensor(req["focus_mask"], dtype=torch.uint8, device=device).view(1, -1)
+                tm = torch.tensor(req["tech_mask"], dtype=torch.uint8, device=device).view(1, -1)
+                dm = torch.tensor(req["decision_mask"], dtype=torch.uint8, device=device).view(1, -1)
+                if is_mega_v4:
+                    _, wm, fa, ta, da, exa, soa, dsa, m2a, m3a, _, val = layer3.act(mob.unsqueeze(1), fm, tm, dm, deterministic=args.deterministic)
+                    w = wm[0].cpu().tolist()
+                    m2_l = m2a[0].cpu().tolist()
+                    m3_l = m3a[0].cpu().tolist()
+                    self._send_json(200, {
+                        "build_weights": w[0:6],
+                        "prod_weights": w[6:14],
+                        "recruit_weights": w[14:17],
+                        "focus_id": int(fa[0].item()),
+                        "tech_id": int(ta[0].item()),
+                        "decision_id": int(da[0].item()),
+                        "expansion_line": int(exa[0].item()),
+                        "sticky_op": int(soa[0].item()),
+                        "design_op": int(dsa[0].item()),
+                        "tank_op": int(m2_l[0]),
+                        "plane_op": int(m2_l[1]),
+                        "mio_op": int(m2_l[2]),
+                        "occ_intel_op": int(m2_l[3]),
+                        "naval_op": int(m3_l[0]),
+                        "diplo_proj_op": int(m3_l[1]),
+                        "value": float(val[0].item()),
+                    })
+                else:
+                    _, wm, fa, ta, da, _, val = layer3.act(mob, fm, tm, dm, deterministic=args.deterministic)
+                    w = wm[0].cpu().tolist()
+                    self._send_json(200, {
+                        "build_weights": w[0:6],
+                        "prod_weights": w[6:14],
+                        "recruit_weights": w[14:17],
+                        "focus_id": int(fa[0].item()),
+                        "tech_id": int(ta[0].item()),
+                        "decision_id": int(da[0].item()),
+                        "value": float(val[0].item()),
+                    })
+                return
+
+            if self.path != "/act":
+                self.send_response(404)
+                self.end_headers()
+                return
+
+            t0 = time.perf_counter()
+            n = req["num_provs"]
+            u = req["num_units"]
+            d = req["max_degree"]
+            country = int(req.get("country", 0))
+
+            ap = torch.tensor(req["actor_prov"], dtype=torch.float32, device=device).view(1, n, -1)
+            uf = torch.tensor(req["unit_feats"], dtype=torch.float32, device=device).view(1, u, -1)
+            up = torch.tensor(req["unit_provs"], dtype=torch.int32, device=device).view(1, u)
+            ut = torch.tensor(req["unit_target_slot"], dtype=torch.uint8, device=device).view(1, u)
+            ua = torch.tensor(req["unit_alive"], dtype=torch.uint8, device=device).view(1, u)
+            am = torch.tensor(req["action_mask"], dtype=torch.uint8, device=device).view(1, u, d + 1)
+            sid = torch.tensor([1.0 if country == 0 else -1.0], dtype=torch.float32, device=device)
+
+            with torch.no_grad(), torch.amp.autocast(
+                device_type=device.type, dtype=torch.bfloat16, enabled=use_bf16
+            ):
+                if is_mega:
+                    # Scatter `[1, N, Fp]` -> NHWC `[1, H, W, Fp+1]` on GPU
+                    fp = ap.shape[-1]
+                    grid = torch.zeros((1, hw, fp), dtype=torch.float32, device=device)
+                    grid.scatter_add_(1, grid_idx.view(1, n, 1).expand(1, n, fp), ap)
+                    grid = grid * grid_inv
+                    side_ch = sid.view(1, 1, 1).expand(1, hw, 1)
+                    ag = torch.cat([grid, side_ch], dim=-1).view(1, H, W, fp + 1)
+
+                    up_l = up.clamp_min(0).long()
+                    u_raw = ap[0, up_l[0]].unsqueeze(0)
+                    nb_provs = nb_idx_clamped[up_l]
+                    nb_raw = ap[0, nb_provs[0]].unsqueeze(0)
+                    u_cell = out_grid_idx[up_l]
+                    nb_cell = out_grid_idx[nb_provs]
+
+                    if "macro_obs" in req:
+                        mob = torch.tensor(req["macro_obs"], dtype=torch.float32, device=device).view(1, -1)
+                    else:
+                        mob = torch.zeros((1, layer3.macro_dim), dtype=torch.float32, device=device)
+                        mob[0, 10] = 1.0
+                        mob[0, 84] = 1.0
+                        mob[0, 94] = micro_budget
+                        mob[0, 95] = 1.0 if country == 0 else -1.0
+
+                    if is_mega_v4:
+                        _, _, dp, _, _, _, _ = layer2.act(ag, None, mob, sid, deterministic=args.deterministic)
+                    else:
+                        _, _, dp, _, _, _ = layer2.act(ag, None, mob, sid, deterministic=args.deterministic)
+                    ctx3 = torch.tensor(
+                        [[micro_budget, float(mob[0, 10].item()), 0.5 * float(mob[0, 41].item() + mob[0, 42].item())]],
+                        dtype=torch.float32,
+                        device=device,
+                    )
+                    acts, sr_f, urg, _, _, _ = layer1.act_fast(
+                        ag, u_raw, nb_raw, u_cell, nb_cell, uf, up, ut, ua, am, sid, dp, ctx3,
+                        deterministic=args.deterministic,
+                    )
+                    resp = {
+                        "actions": acts[0].cpu().tolist(),
+                        "sr_flags": sr_f[0].cpu().tolist(),
+                        "urgency": urg[0].cpu().tolist(),
+                        "mode": args.mode,
+                        "micro_budget": micro_budget,
+                        "latency_ms": round((time.perf_counter() - t0) * 1000.0, 2),
+                    }
+                else:
+                    acts, _, _ = policy.act(
+                        ap, uf, up, ut, ua, am, critic_prov=None, side_id=sid, deterministic=args.deterministic
+                    )
+                    resp = {"actions": acts[0].cpu().tolist()}
+
+            self._send_json(200, resp)
+
+    server = ThreadingHTTPServer(("127.0.0.1", args.port), Handler)
+    server.serve_forever()
+
+
+if __name__ == "__main__":
+    main()

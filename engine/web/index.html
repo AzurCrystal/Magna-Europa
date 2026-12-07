@@ -1,0 +1,144 @@
+<!doctype html>
+<html lang="zh-CN">
+<head>
+  <meta charset="utf-8">
+  <meta name="viewport" content="width=device-width, initial-scale=1">
+  <meta name="color-scheme" content="dark">
+  <title>Magna Europa — Rust RL Tactical Client (1939 Poland)</title>
+  <link rel="stylesheet" href="styles.css">
+</head>
+<body>
+  <header class="topbar">
+    <div class="brand">
+      <span class="brand-tag">ME-SIM</span>
+      <strong id="scenario-title">Magna Europa — 1939 Fall Weiss</strong>
+      <span id="nn-badge" class="badge badge-warn">NN Offline (Bot Fallback)</span>
+    </div>
+
+    <div class="clock-controls">
+      <button id="btn-play" class="btn btn-primary" type="button" title="Space">▶ Play</button>
+      <button id="btn-step" class="btn" type="button" title="S">+6h Step</button>
+      <button id="btn-reset" class="btn" type="button" title="R">↺ Reset</button>
+      <label class="inline-ctrl" for="speed-range">
+        <span>Speed</span>
+        <input id="speed-range" type="range" min="50" max="600" step="25" value="180">
+      </label>
+      <output id="clock-date" class="clock-readout">1939-09-01 00:00</output>
+    </div>
+
+    <div class="stats-strip">
+      <div class="stat-pill ger">
+        <span>GER</span>
+        <strong id="stat-ger-divs">80</strong> 师 ·
+        <span title="Planes">✈ <b id="stat-ger-air">1800</b></span> ·
+        <span title="Army Intel">🔍 <b id="stat-ger-intel">35%</b></span> ·
+        <span title="Encirclement Kills">包饺子 <b id="stat-ger-enc">0</b></span>
+      </div>
+      <div class="stat-pill pol">
+        <span>POL</span>
+        <strong id="stat-pol-divs">64</strong> 师 ·
+        <span title="Planes">✈ <b id="stat-pol-air">250</b></span> ·
+        <span title="Army Intel">🔍 <b id="stat-pol-intel">25%</b></span> ·
+        <span title="Encirclement Kills">包饺子 <b id="stat-pol-enc">0</b></span>
+      </div>
+    </div>
+  </header>
+
+  <main class="workspace">
+    <aside class="panel panel-left">
+      <section class="card">
+        <h2>视野与图层 (Fog &amp; Overlays)</h2>
+        <div class="field-group">
+          <label for="sel-perspective">观测视角 (严格迷雾)</label>
+          <select id="sel-perspective">
+            <option value="germany" selected>德国视角 (GER FoW)</option>
+            <option value="poland">波兰视角 (POL FoW)</option>
+            <option value="god">上帝视角 (God View)</option>
+          </select>
+        </div>
+        <div class="field-group">
+          <label for="sel-mapmode">地图模式</label>
+          <select id="sel-mapmode">
+            <option value="political" selected>政治 + 战争迷雾</option>
+            <option value="supply">补给与合围 (Supply)</option>
+            <option value="air">制空权与气象 (Air)</option>
+            <option value="belief">AI 信念热力图 (Belief)</option>
+          </select>
+        </div>
+        <div class="toggles">
+          <label class="check-row"><input id="chk-rails" type="checkbox" checked><span>铁路与补给枢纽</span></label>
+          <label class="check-row"><input id="chk-units" type="checkbox" checked><span>师牌与战斗气泡</span></label>
+          <label class="check-row"><input id="chk-arrows" type="checkbox" checked><span>行军/进攻箭头</span></label>
+        </div>
+      </section>
+
+      <section class="card">
+        <h2>控制方与战略模式</h2>
+        <div class="field-group">
+          <label for="sel-ger-ctrl">德国 (GER) 控制方</label>
+          <select id="sel-ger-ctrl">
+            <option value="ai_nn" selected>神经网络 AI (RTX 5090)</option>
+            <option value="bot">Rust 启发式 Bot</option>
+            <option value="human">人类手操 (Human)</option>
+          </select>
+        </div>
+        <div class="field-group">
+          <label for="sel-pol-ctrl">波兰 (POL) 控制方</label>
+          <select id="sel-pol-ctrl">
+            <option value="ai_nn">神经网络 AI (RTX 5090)</option>
+            <option value="bot" selected>Rust 启发式 Bot</option>
+            <option value="human">人类手操 (Human)</option>
+          </select>
+        </div>
+        <div class="field-group">
+          <label for="sel-pol-doctrine">波兰战略模式</label>
+          <select id="sel-pol-doctrine">
+            <option value="0" selected>全力竞技模式 (Tryhard)</option>
+            <option value="1">历史战略 + 全力微操 (Historical)</option>
+          </select>
+        </div>
+        <button id="btn-apply-ctrl" class="btn btn-full" type="button">应用控制配置</button>
+      </section>
+
+      <section class="card">
+        <h2>胜利点控制 (Capitulation)</h2>
+        <div class="vp-row">
+          <span>GER VP</span>
+          <progress id="prog-ger-vp" max="100" value="100"></progress>
+          <span id="txt-ger-vp">100%</span>
+        </div>
+        <div class="vp-row">
+          <span>POL VP</span>
+          <progress id="prog-pol-vp" max="100" value="100"></progress>
+          <span id="txt-pol-vp">100%</span>
+        </div>
+        <div id="winner-banner" class="winner-banner" hidden></div>
+      </section>
+    </aside>
+
+    <section class="map-stage" aria-label="Magna Europa Interactive Map">
+      <canvas id="map-canvas"></canvas>
+      <div class="map-hud-hint">
+        左键选中地块/部队 · 右键相邻地块下达进攻/行军 · 滚轮缩放 · 拖动画布平移 · Space 暂停/继续 · H 原地驻守
+      </div>
+    </section>
+
+    <aside class="panel panel-right">
+      <section class="card">
+        <h2>地块详情 (Inspector)</h2>
+        <div id="prov-info" class="inspector-body">点击地图任意地块查看详情。</div>
+      </section>
+
+      <section class="card card-grow">
+        <div class="card-head-row">
+          <h2>选中部队</h2>
+          <button id="btn-halt" class="btn btn-sm" type="button" disabled>驻守 (H)</button>
+        </div>
+        <div id="unit-list" class="unit-list">未选中部队。切换到 Human 控制后，左键选中己方地块再右键邻格即可手操。</div>
+      </section>
+    </aside>
+  </main>
+
+  <script type="module" src="app.js"></script>
+</body>
+</html>
