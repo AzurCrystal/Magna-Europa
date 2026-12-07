@@ -259,6 +259,28 @@ impl MeVecEnv {
         });
     }
 
+    /// Reset a contiguous subset `[start..end)` of envs in parallel (enables unified single-MeVecEnv staggered horizons!).
+    #[pyo3(signature = (start, end, doctrine_ger=0, doctrine_pol=0))]
+    fn reset_range(&mut self, start: usize, end: usize, doctrine_ger: u8, doctrine_pol: u8) {
+        let s = start.min(self.envs.len());
+        let e = end.min(self.envs.len());
+        if s >= e {
+            return;
+        }
+        let base_seed = self.seed_counter;
+        self.seed_counter += (e - s) as u64 * 17;
+        let dr = self.domain_randomize;
+        self.envs[s..e].par_iter_mut().enumerate().for_each(|(i, env)| {
+            let mb0 = env.micro_budget[0];
+            let mb1 = env.micro_budget[1];
+            env.doctrine_mode[0] = doctrine_ger.min(1);
+            env.doctrine_mode[1] = doctrine_pol.min(1);
+            env.reset(base_seed + i as u64 * 17, dr);
+            env.micro_budget[0] = mb0;
+            env.micro_budget[1] = mb1;
+        });
+    }
+
     /// Extract batched strict-FoW Actor + privileged Critic + per-unit tensors in parallel across CPU cores.
     fn get_obs<'py>(&self, py: Python<'py>, country: u8) -> PyResult<Bound<'py, PyDict>> {
         let b = self.envs.len();
@@ -1007,14 +1029,17 @@ impl MeVecEnv {
         }
         let cid = (country as usize).min(1);
         for (i, env) in self.envs.iter_mut().enumerate() {
-            env.theater_directive[cid] = TheaterDirective {
-                grid_h: 24,
-                grid_w: 36,
-                offensive_map: om[i * 864..(i + 1) * 864].to_vec(),
-                defensive_map: dm[i * 864..(i + 1) * 864].to_vec(),
-                armor_map: am[i * 864..(i + 1) * 864].to_vec(),
-                spec_map: sm[i * 864..(i + 1) * 864].to_vec(),
-            };
+            let td = &mut env.theater_directive[cid];
+            td.grid_h = 24;
+            td.grid_w = 36;
+            td.offensive_map.clear();
+            td.offensive_map.extend_from_slice(&om[i * 864..(i + 1) * 864]);
+            td.defensive_map.clear();
+            td.defensive_map.extend_from_slice(&dm[i * 864..(i + 1) * 864]);
+            td.armor_map.clear();
+            td.armor_map.extend_from_slice(&am[i * 864..(i + 1) * 864]);
+            td.spec_map.clear();
+            td.spec_map.extend_from_slice(&sm[i * 864..(i + 1) * 864]);
             env.air_region_priority[cid].copy_from_slice(&ap[i * nr..(i + 1) * nr]);
             if cp.len() >= (i + 1) * 6 {
                 for aid in 0..6 {

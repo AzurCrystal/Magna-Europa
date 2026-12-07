@@ -27,6 +27,11 @@ from me_rl.mega_v4_model import (
     TemporalMacroTransformerV4,
     TheaterTransformerV4,
 )
+from me_rl.mega_v45_model import (
+    MegaV45TacticalGNNNet,
+    TemporalMacroTransformerV45,
+    TheaterTransformerV45,
+)
 from me_rl.model import SpatialPointerPolicy
 
 
@@ -48,7 +53,8 @@ def main() -> None:
 
     ckpt = torch.load(args.checkpoint, map_location=device, weights_only=False)
     arch_name = ckpt.get("arch", "spatial_unet_v4")
-    is_mega_v4 = arch_name == "mega_v4"
+    is_mega_v45 = arch_name == "mega_v4_5"
+    is_mega_v4 = arch_name == "mega_v4" or is_mega_v45
     is_mega = arch_name.startswith("mega_fullsys") or is_mega_v4
 
     nb_table = torch.from_numpy(graph["neighbor_table"]).to(device)
@@ -67,9 +73,30 @@ def main() -> None:
     cell_cnt.scatter_add_(0, grid_idx, torch.ones(grid_idx.shape[0], dtype=torch.float32, device=device))
     grid_inv = (1.0 / cell_cnt.clamp_min(1.0)).view(1, hw, 1)
     nb_idx_clamped = nb_table.clamp_min(0).long()
+    ei = torch.from_numpy(graph["edge_index"]).long().to(device)
+    edge_src = ei[0]
+    edge_dst = ei[1]
+    deg = torch.zeros(nb_table.shape[0], dtype=torch.float32, device=device)
+    deg.index_add_(0, edge_src, torch.ones(edge_src.shape[0], dtype=torch.float32, device=device))
+    prov_inv_deg = (1.0 / deg.clamp_min(1.0)).view(1, -1, 1)
 
     layer1 = layer2 = layer3 = policy = None
-    if is_mega_v4:
+    if is_mega_v45:
+        Fm = int(ckpt.get("macro_feat_dim", 128))
+        Nf = int(ckpt.get("num_focuses", 32))
+        Nt = int(ckpt.get("num_techs", 40))
+        Nd = int(ckpt.get("num_decisions", 20))
+        R = int(ckpt.get("num_regions", env.num_regions))
+        layer3 = TemporalMacroTransformerV45(Fm, 320, 3, 8, 16, Nf, Nt, Nd).to(device).eval()
+        layer2 = TheaterTransformerV45(ckpt["prov_feat_dim"], R, Fm, 256, 3, 8).to(device).eval()
+        layer1 = MegaV45TacticalGNNNet(
+            ckpt["prov_feat_dim"], ckpt["unit_feat_dim"], nb_table.cpu(), nb_attr.cpu(), prov_xy.cpu(),
+            ckpt["hidden_dim"], H, W,
+        ).to(device).eval()
+        layer3.load_state_dict(ckpt["layer3"])
+        layer2.load_state_dict(ckpt["layer2"])
+        layer1.load_state_dict(ckpt["layer1"])
+    elif is_mega_v4:
         Fm = int(ckpt.get("macro_feat_dim", 96))
         Nf = int(ckpt.get("num_focuses", 32))
         Nt = int(ckpt.get("num_techs", 40))
@@ -248,10 +275,24 @@ def main() -> None:
                         dtype=torch.float32,
                         device=device,
                     )
-                    acts, sr_f, urg, _, _, _ = layer1.act_fast(
-                        ag, u_raw, nb_raw, u_cell, nb_cell, uf, up, ut, ua, am, sid, dp, ctx3,
-                        deterministic=args.deterministic,
-                    )
+                    if is_mega_v45:
+                        # Compute exact strict-FoW 2-hop province neighbor summary on GPU (<0.1ms for B=1)
+                        undef_e = ap[:, :, 1] * ap[:, :, 2] * (ap[:, :, 12] < 0.01).float()
+                        vp_hub = (ap[:, :, 3] + ap[:, :, 4]).clamp_max(2.0)
+                        hop_in = torch.stack([ap[:, :, 1], undef_e, ap[:, :, 12], vp_hub, ap[:, :, 9], ap[:, :, 0]], dim=-1)
+                        p_hop1 = torch.zeros((1, n, 6), dtype=torch.float32, device=device)
+                        p_hop1.index_add_(1, edge_src, hop_in[:, edge_dst, :])
+                        p_hop1 = p_hop1 * prov_inv_deg
+                        nb_hop2 = p_hop1[0, nb_provs[0]].unsqueeze(0)
+                        acts, sr_f, urg, _, _, _ = layer1.act_fast(
+                            ag, u_raw, nb_raw, u_cell, nb_cell, uf, up, ut, ua, am, sid, dp, ctx3,
+                            deterministic=args.deterministic, nb_hop2=nb_hop2,
+                        )
+                    else:
+                        acts, sr_f, urg, _, _, _ = layer1.act_fast(
+                            ag, u_raw, nb_raw, u_cell, nb_cell, uf, up, ut, ua, am, sid, dp, ctx3,
+                            deterministic=args.deterministic,
+                        )
                     resp = {
                         "actions": acts[0].cpu().tolist(),
                         "sr_flags": sr_f[0].cpu().tolist(),

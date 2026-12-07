@@ -31,6 +31,11 @@ from me_rl.mega_v4_model import (
     TemporalMacroTransformerV4,
     TheaterTransformerV4,
 )
+from me_rl.mega_v45_model import (
+    MegaV45TacticalGNNNet,
+    TemporalMacroTransformerV45,
+    TheaterTransformerV45,
+)
 from me_rl.obs_gpu import GpuObsBuilder
 from test_mega_e2e import http_post_json, wait_http, ws_step_test
 
@@ -44,19 +49,24 @@ def bench_v4_m3_latency(scenario_rel: str, ckpt_rel: str, n_warmup: int = 8, n_i
     uc = init_c["unit_meta"][0, :, 0].copy()
 
     ckpt = torch.load(str(ENGINE_DIR / ckpt_rel), map_location=dev, weights_only=True)
-    assert ckpt.get("arch") == "mega_v4" and int(ckpt["macro_feat_dim"]) == 128
+    arch = ckpt.get("arch")
+    assert arch in ("mega_v4", "mega_v4_5") and int(ckpt["macro_feat_dim"]) == 128
+    is_v45 = arch == "mega_v4_5"
     H, W = int(ckpt["grid_h"]), int(ckpt["grid_w"])
     obs_b = GpuObsBuilder(graph, max_days=env.max_days, max_degree=env.max_degree, grid_h=H, grid_w=W, unit_countries=uc, device=dev)
 
-    l1 = MegaV4TacticalGNNNet(
+    L1Cls = MegaV45TacticalGNNNet if is_v45 else MegaV4TacticalGNNNet
+    L2Cls = TheaterTransformerV45 if is_v45 else TheaterTransformerV4
+    L3Cls = TemporalMacroTransformerV45 if is_v45 else TemporalMacroTransformerV4
+    l1 = L1Cls(
         int(ckpt["prov_feat_dim"]), int(ckpt["unit_feat_dim"]),
         torch.from_numpy(graph["neighbor_table"]),
         torch.from_numpy(graph["neighbor_attr"]),
         torch.from_numpy(graph["prov_xy"]),
         int(ckpt["hidden_dim"]), H, W,
     ).to(dev).eval()
-    l2 = TheaterTransformerV4(int(ckpt["prov_feat_dim"]), int(ckpt["num_regions"]), int(ckpt["macro_feat_dim"]), 256, 3, 8).to(dev).eval()
-    l3 = TemporalMacroTransformerV4(
+    l2 = L2Cls(int(ckpt["prov_feat_dim"]), int(ckpt["num_regions"]), int(ckpt["macro_feat_dim"]), 256, 3, 8).to(dev).eval()
+    l3 = L3Cls(
         int(ckpt["macro_feat_dim"]), 320, 3, 8, 16,
         int(ckpt["num_focuses"]), int(ckpt["num_techs"]), int(ckpt["num_decisions"]),
     ).to(dev).eval()
@@ -81,10 +91,11 @@ def bench_v4_m3_latency(scenario_rel: str, ckpt_rel: str, n_warmup: int = 8, n_i
         for _ in range(n_warmup):
             with torch.amp.autocast(device_type=dev.type, dtype=torch.bfloat16, enabled=use_bf16):
                 _, _, dp, _, _, _, _ = l2.act(ob["actor_grid"], None, mob, ob["side_id"], deterministic=True)
+                l1_kw = {"nb_hop2": ob["nb_hop2"], "u_cell_hi": ob["u_cell_hi"], "nb_cell_hi": ob["nb_cell_hi"]} if is_v45 else {}
                 _ = l1.act_fast(
                     ob["actor_grid"], ob["u_raw"], ob["nb_raw"], ob["u_cell"], ob["nb_cell"],
                     ob["unit_feats"], ob["unit_provs"], ob["unit_target_slot"], ob["unit_alive"],
-                    ob["action_mask"], ob["side_id"], dp, ctx3, deterministic=True,
+                    ob["action_mask"], ob["side_id"], dp, ctx3, deterministic=True, **l1_kw,
                 )
             _ = l3.act(h_obs, fm, tm, dm, deterministic=True)
         _sync()
@@ -98,10 +109,11 @@ def bench_v4_m3_latency(scenario_rel: str, ckpt_rel: str, n_warmup: int = 8, n_i
                 _, _, dp, _, _, _, _ = l2.act(ob["actor_grid"], None, mob, ob["side_id"], deterministic=True)
             _sync(); t2 = time.perf_counter()
             with torch.amp.autocast(device_type=dev.type, dtype=torch.bfloat16, enabled=use_bf16):
+                l1_kw = {"nb_hop2": ob["nb_hop2"], "u_cell_hi": ob["u_cell_hi"], "nb_cell_hi": ob["nb_cell_hi"]} if is_v45 else {}
                 _ = l1.act_fast(
                     ob["actor_grid"], ob["u_raw"], ob["nb_raw"], ob["u_cell"], ob["nb_cell"],
                     ob["unit_feats"], ob["unit_provs"], ob["unit_target_slot"], ob["unit_alive"],
-                    ob["action_mask"], ob["side_id"], dp, ctx3, deterministic=True,
+                    ob["action_mask"], ob["side_id"], dp, ctx3, deterministic=True, **l1_kw,
                 )
             _sync(); t3 = time.perf_counter()
             _ = l3.act(h_obs, fm, tm, dm, deterministic=True)
@@ -162,7 +174,7 @@ def run_v4_m3_e2e(mode: str, scenario: str, ckpt: str, port_pol: int, port_srv: 
             stderr=subprocess.STDOUT,
         )
         health = wait_http(f"http://127.0.0.1:{port_pol}/health", timeout_s=30.0)
-        assert health["ok"] and health["arch"] == "mega_v4" and health["mode"] == mode, f"Bad health: {health}"
+        assert health["ok"] and health["arch"] in ("mega_v4", "mega_v4_5") and health["mode"] == mode, f"Bad health: {health}"
 
         venv = me_sim_py.MeVecEnv(str(ENGINE_DIR / scenario), num_envs=1, step_hours=4, seed=42, domain_randomize=False)
         mob = venv.get_macro_obs_both()[0].tolist()

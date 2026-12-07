@@ -19,7 +19,7 @@ pub mod tactics;
 use air::{auto_retarget_air_wings, resolve_air_4h_tick, update_daily_weather, AirWing, RegionState};
 use battleplan::{compute_battleplan_slot_for_unit, TheaterDirective};
 use buildings::MapBuildingsState;
-use combat::{destroy_unit_encircled, is_unit_in_combat, resolve_combats_hour, spawn_missing_combats};
+use combat::{destroy_unit_encircled, is_unit_in_combat, resolve_combats_hour, spawn_missing_combats, CombatScratch};
 use command::CommandChainState;
 use designer::{DivisionDesignerState, DivisionEquipState, StickyProductionState};
 use diplomacy::DiplomacyState;
@@ -107,6 +107,7 @@ pub struct SimState {
     pub hub_motorization: Vec<u8>,
     pub hub_cooldown_days: Vec<u8>,
     pub supply_dirty: bool,
+    pub supply_dirty_mask: u8,
 
     pub units: Vec<Division>,
     pub combats: Vec<ActiveCombat>,
@@ -180,6 +181,9 @@ pub struct SimState {
 
     pub rng: SmallRng,
     supply_scratch: SupplyScratch,
+    pub(crate) combat_scratch: CombatScratch,
+    vp_provs: Vec<(u16, f32)>,
+    hub_index_by_prov: Vec<u16>,
     enemy_power_scratch: [Vec<f32>; 3],
     enemy_armor_scratch: [Vec<f32>; 3],
     friendly_provs_scratch: [Vec<u16>; 3],
@@ -272,6 +276,19 @@ impl SimState {
                 gy * 36 + gx
             })
             .collect();
+        let vp_provs: Vec<(u16, f32)> = scenario
+            .provinces
+            .iter()
+            .filter(|p| p.vp > 0)
+            .map(|p| (p.local_id, p.vp as f32))
+            .collect();
+        let mut hub_index_by_prov = vec![u16::MAX; n];
+        for (hi, h) in scenario.supply_hubs.iter().enumerate() {
+            if (h.prov as usize) < n {
+                hub_index_by_prov[h.prov as usize] = hi as u16;
+            }
+        }
+        let n_init_u = scenario.initial_units.len();
         let buildings = MapBuildingsState::from_scenario(&scenario);
         let designer = [
             DivisionDesignerState::from_scenario(&scenario, COUNTRY_GER),
@@ -306,6 +323,7 @@ impl SimState {
             hub_motorization: vec![1; nh],
             hub_cooldown_days: vec![0; nh],
             supply_dirty: true,
+            supply_dirty_mask: 0b111,
             units: Vec::new(),
             combats: Vec::new(),
             air_wings: Vec::new(),
@@ -363,6 +381,9 @@ impl SimState {
             prev_pol_mil: 0.0,
             rng: SmallRng::seed_from_u64(seed),
             supply_scratch: SupplyScratch::new(n),
+            combat_scratch: CombatScratch::new(n, n_init_u),
+            vp_provs,
+            hub_index_by_prov,
             enemy_power_scratch: [vec![0.0; n], vec![0.0; n], vec![0.0; n]],
             enemy_armor_scratch: [vec![0.0; n], vec![0.0; n], vec![0.0; n]],
             friendly_provs_scratch: [
@@ -410,6 +431,7 @@ impl SimState {
         self.hub_motorization.fill(1);
         self.hub_cooldown_days.fill(0);
         self.supply_dirty = true;
+        self.supply_dirty_mask = 0b111;
 
         self.buildings = MapBuildingsState::from_scenario(&self.scenario);
         self.designer = [
@@ -1424,48 +1446,91 @@ impl SimState {
     ) {
         let c = country as usize;
         let budget = self.micro_budget[c];
-        let mut manual_allowed = vec![true; self.units.len()];
+        let n_u = self.units.len();
 
-        if budget < 0.99 {
-            let mut ranked: Vec<(usize, f32)> = self
-                .units
-                .iter()
-                .enumerate()
-                .filter(|(_, u)| u.alive && u.country == country && !u.retreating)
-                .map(|(uid, _)| (uid, urgencies.get(uid).copied().unwrap_or(0.0)))
-                .collect();
-            let k_cap = if budget <= 0.001 {
-                0
-            } else {
-                ((ranked.len() as f32) * budget).ceil().clamp(1.0, 64.0) as usize
-            };
-            ranked.sort_by(|a, b| b.1.partial_cmp(&a.1).unwrap_or(std::cmp::Ordering::Equal));
-            manual_allowed.fill(false);
-            for &(uid, _) in ranked.iter().take(k_cap) {
-                manual_allowed[uid] = true;
+        // Zero-alloc fast path for MICRO (`budget >= 0.99`): skips Battleplan & 38.7KB prov-cell clone!
+        if budget >= 0.99 {
+            for uid in 0..n_u {
+                let u = &mut self.units[uid];
+                if !u.alive || u.country != country || u.retreating {
+                    continue;
+                }
+                u.used_battleplan = false;
+                let act = actions.get(uid).copied().unwrap_or(0);
+                let want_sr = sr_flags.get(uid).copied().unwrap_or(0) != 0;
+                if act == 0 {
+                    u.target_prov = None;
+                    u.move_progress = 0.0;
+                    u.strat_redeploy = false;
+                } else {
+                    let up = &self.scenario.provinces[u.prov as usize];
+                    let idx = (act - 1) as usize;
+                    if idx < up.edge_len as usize {
+                        let ei = up.edge_start as usize + idx;
+                        let dst = self.scenario.edges[ei].to;
+                        let dst_ctrl = self.controllers[dst as usize];
+                        if dst_ctrl == COUNTRY_NEUTRAL {
+                            continue;
+                        }
+                        if dst_ctrl != country && !self.diplomacy.is_at_war(country, dst_ctrl, self.war_active) {
+                            continue;
+                        }
+                        let live_rail = self.buildings.edge_rail.get(ei).copied().unwrap_or(self.scenario.edges[ei].railway_level);
+                        let legal_sr = want_sr && dst_ctrl == country && live_rail > 0;
+                        if u.target_prov != Some(dst) || u.strat_redeploy != legal_sr {
+                            u.target_prov = Some(dst);
+                            u.move_progress = 0.0;
+                            u.entrenchment = 0.0;
+                            u.strat_redeploy = legal_sr;
+                            if legal_sr {
+                                let max_org = self.designer[c].templates.get(u.template_id as usize)
+                                    .map_or(self.scenario.templates[u.template_id as usize].max_org, |t| t.max_org);
+                                u.org = u.org.min(max_org * 0.10);
+                            }
+                        }
+                    }
+                }
             }
+            return;
         }
 
-        // Precompute Battleplan fallback actions for any division not given a manual APM slot
-        let dir = self.theater_directive[c].clone();
-        let cells = if dir.grid_h == 24 && dir.grid_w == 36 {
-            self.prov_op_cells_24x36.clone()
+        let mut manual_allowed = vec![false; n_u];
+        let mut ranked: Vec<(usize, f32)> = self
+            .units
+            .iter()
+            .enumerate()
+            .filter(|(_, u)| u.alive && u.country == country && !u.retreating)
+            .map(|(uid, _)| (uid, urgencies.get(uid).copied().unwrap_or(0.0)))
+            .collect();
+        let k_cap = if budget <= 0.001 {
+            0
         } else {
-            self.prov_op_cells.clone()
+            ((ranked.len() as f32) * budget).ceil().clamp(1.0, 64.0) as usize
         };
-        let mut final_acts: Vec<(u8, bool, bool)> = vec![(0, false, false); self.units.len()];
-        for uid in 0..self.units.len() {
-            let u = &self.units[uid];
-            if !u.alive || u.country != country || u.retreating {
-                continue;
-            }
-            if manual_allowed[uid] {
-                let a = actions.get(uid).copied().unwrap_or(0);
-                let sr = sr_flags.get(uid).copied().unwrap_or(0) != 0;
-                final_acts[uid] = (a, sr, false);
-            } else {
-                let (a, sr) = compute_battleplan_slot_for_unit(self, uid, country, &dir, &cells);
-                final_acts[uid] = (a, sr, true);
+        ranked.sort_by(|a, b| b.1.partial_cmp(&a.1).unwrap_or(std::cmp::Ordering::Equal));
+        for &(uid, _) in ranked.iter().take(k_cap) {
+            manual_allowed[uid] = true;
+        }
+
+        // Borrow `theater_directive` & `prov_op_cells` directly with ZERO clone!
+        let use_24x36 = self.theater_directive[c].grid_h == 24 && self.theater_directive[c].grid_w == 36;
+        let mut final_acts: Vec<(u8, bool, bool)> = vec![(0, false, false); n_u];
+        {
+            let dir = &self.theater_directive[c];
+            let cells: &[u16] = if use_24x36 { &self.prov_op_cells_24x36 } else { &self.prov_op_cells };
+            for uid in 0..n_u {
+                let u = &self.units[uid];
+                if !u.alive || u.country != country || u.retreating {
+                    continue;
+                }
+                if manual_allowed[uid] {
+                    let a = actions.get(uid).copied().unwrap_or(0);
+                    let sr = sr_flags.get(uid).copied().unwrap_or(0) != 0;
+                    final_acts[uid] = (a, sr, false);
+                } else {
+                    let (a, sr) = compute_battleplan_slot_for_unit(self, uid, country, dir, cells);
+                    final_acts[uid] = (a, sr, true);
+                }
             }
         }
 
@@ -1490,7 +1555,6 @@ impl SimState {
                     if dst_ctrl == COUNTRY_NEUTRAL {
                         continue;
                     }
-                    // No cross-border attacks without an active war between these two factions!
                     if dst_ctrl != country && !self.diplomacy.is_at_war(country, dst_ctrl, self.war_active) {
                         continue;
                     }
@@ -1573,7 +1637,9 @@ impl SimState {
         }
     }
 
-    /// Advance `hours` simulation ticks (default 6 hours per RL decision step) and return rewards.
+    /// Advance `hours` simulation ticks (default 4 hours per RL decision step) and return rewards.
+    /// When `hours > 1`, redundant intra-step rural supply/fog full-map scans are batched cleanly onto
+    /// the final tick (while hubs/capitals/daily boundaries still trigger immediately — 100% deterministic!).
     pub fn step_hours(&mut self, hours: u32) -> StepReward {
         if self.done {
             return StepReward {
@@ -1584,9 +1650,19 @@ impl SimState {
             };
         }
 
-        for _ in 0..hours {
-            self.step_single_hour();
+        let mut fog_acc: u16 = 0;
+        let batched = hours > 1;
+        for h_i in 0..hours {
+            let is_last = h_i + 1 == hours;
+            fog_acc = fog_acc.saturating_add(1);
+            let did_fog = self.step_single_hour_inner(batched, batched && !is_last, fog_acc);
+            if did_fog {
+                fog_acc = 0;
+            }
             if self.done {
+                if fog_acc > 0 {
+                    self.refresh_fog_dt(fog_acc);
+                }
                 break;
             }
         }
@@ -1595,11 +1671,16 @@ impl SimState {
     }
 
     pub fn step_single_hour(&mut self) {
+        self.step_single_hour_inner(false, false, 1);
+    }
+
+    fn step_single_hour_inner(&mut self, batched: bool, defer_noncritical_maps: bool, fog_dt: u16) -> bool {
         if self.done {
-            return;
+            return false;
         }
         self.hour += 1;
         let is_new_day = self.hour % 24 == 0;
+        let mut did_fog = false;
         self.command[0].tick_hour(self.war_active);
         self.command[1].tick_hour(self.war_active);
         if self.diplomacy.has_comintern {
@@ -1611,6 +1692,11 @@ impl SimState {
             auto_retarget_air_wings(self);
             tick_daily_economy(self);
             DiplomacyState::tick_daily(self);
+            if defer_noncritical_maps && fog_dt > 0 {
+                // Ensure autonomous Comintern AI sees fresh Fog before its daily tactical pass
+                self.refresh_fog_dt(fog_dt);
+                did_fog = true;
+            }
             self.tick_autonomous_comintern_ai(false);
             for cd in &mut self.hub_cooldown_days {
                 if *cd > 0 {
@@ -1628,7 +1714,10 @@ impl SimState {
             resolve_air_4h_tick(self, night_central);
         }
 
-        if self.supply_dirty || is_new_day {
+        if is_new_day {
+            self.supply_dirty_mask = 0b111;
+        }
+        if is_new_day || (!batched && self.supply_dirty) {
             self.refresh_supply();
         }
 
@@ -1637,6 +1726,7 @@ impl SimState {
             spawn_missing_combats(self);
             resolve_combats_hour(self);
         }
+        self.combat_scratch.mark_active_combats(&self.combats, &self.units);
 
         // 2. Advance movement, org recovery, entrenchment, planning, supply grace
         let scenario = self.scenario.clone();
@@ -1646,7 +1736,7 @@ impl SimState {
             if !self.units[uid].alive {
                 continue;
             }
-            let in_cbt = is_unit_in_combat(&self.combats, uid as u16, &self.units[uid]);
+            let in_cbt = self.combat_scratch.unit_in_combat[uid] != 0;
             let u = &mut self.units[uid];
             let t = &scenario.templates[u.template_id as usize];
             let p_idx = u.prov as usize;
@@ -1749,7 +1839,7 @@ impl SimState {
             if let Some(dst) = u.target_prov {
                 let blocked_by_combat = !u.retreating
                     && self.controllers[dst as usize] != u.country
-                    && self.combats.iter().any(|c| c.defender_prov == dst);
+                    && self.combat_scratch.prov_has_combat[dst as usize] != 0;
 
                 if !blocked_by_combat {
                     if let Some(edge) = scenario.neighbors(u.prov).iter().find(|e| e.to == dst) {
@@ -1821,6 +1911,20 @@ impl SimState {
         }
 
         // 3. Process arrivals, province captures, and OVERRUN destruction!
+        let mut critical_supply_flip = false;
+        if !arrivals.is_empty() {
+            // Build O(U) defender presence bitmask once for arrival checks!
+            self.combat_scratch.touched_unit_provs.clear();
+            for u in &self.units {
+                if u.alive && !u.retreating && (u.country as usize) < 3 {
+                    let p = u.prov as usize;
+                    if self.combat_scratch.prov_def_mask[p] == 0 {
+                        self.combat_scratch.touched_unit_provs.push(u.prov);
+                    }
+                    self.combat_scratch.prov_def_mask[p] |= 1u8 << (u.country as usize);
+                }
+            }
+        }
         for (uid, dst) in arrivals {
             if !self.units[uid as usize].alive {
                 continue;
@@ -1835,12 +1939,11 @@ impl SimState {
             }
 
             // If enemy non-retreating warring units arrived in dst just now -> halt arrival & fight instead
-            let enemy_defenders = self.units.iter().any(|d| {
-                d.alive
-                    && !d.retreating
-                    && d.prov == dst
-                    && self.diplomacy.is_at_war(country, d.country, self.war_active)
-            });
+            let dmask = self.combat_scratch.prov_def_mask[dst as usize];
+            let enemy_defenders = dmask != 0
+                && (((dmask & 1) != 0 && self.diplomacy.is_at_war(country, COUNTRY_GER, self.war_active))
+                    || ((dmask & 2) != 0 && self.diplomacy.is_at_war(country, COUNTRY_POL, self.war_active))
+                    || ((dmask & 4) != 0 && self.diplomacy.is_at_war(country, COUNTRY_COMINTERN, self.war_active)));
             if !was_retreating && enemy_defenders {
                 self.units[uid as usize].move_progress = 0.95;
                 continue;
@@ -1864,26 +1967,39 @@ impl SimState {
                 u.retreating = false;
                 u.entrenchment = 0.0;
             }
+            if (country as usize) < 3 {
+                if self.combat_scratch.prov_def_mask[dst as usize] == 0 {
+                    self.combat_scratch.touched_unit_provs.push(dst);
+                }
+                self.combat_scratch.prov_def_mask[dst as usize] |= 1u8 << (country as usize);
+            }
 
             // Flip province control if enemy-held
             if self.controllers[dst as usize] != country {
+                let prev_ctrl = self.controllers[dst as usize];
                 self.controllers[dst as usize] = country;
                 self.supply_dirty = true;
+                if (country as usize) < 3 {
+                    self.supply_dirty_mask |= 1u8 << (country as usize);
+                }
+                if (prev_ctrl as usize) < 3 {
+                    self.supply_dirty_mask |= 1u8 << (prev_ctrl as usize);
+                }
                 let si = scenario.provinces[dst as usize].state_local_id as usize;
                 let is_rep = self.state_rep_prov.get(si).copied() == Some(dst);
                 self.buildings.on_province_captured(&scenario, dst as usize, is_rep);
 
-                // Exact HOI4 RAILWAY_CONVERSION_COOLDOWN: 5 days on core, 10 days on non-core
-                if let Some((hi, _)) = scenario
-                    .supply_hubs
-                    .iter()
-                    .enumerate()
-                    .find(|(_, h)| h.prov == dst)
-                {
+                // Exact HOI4 RAILWAY_CONVERSION_COOLDOWN: 5 days on core, 10 days on non-core (`O(1)` lookup!)
+                let hi_u16 = self.hub_index_by_prov[dst as usize];
+                if hi_u16 != u16::MAX {
+                    let hi = hi_u16 as usize;
                     let pr = &scenario.provinces[dst as usize];
                     let is_core = (country == COUNTRY_GER && pr.is_core_ger)
                         || (country == COUNTRY_POL && pr.is_core_pol);
                     self.hub_cooldown_days[hi] = if is_core { 5 } else { 10 };
+                    critical_supply_flip = true;
+                } else if dst == scenario.ger_capital_prov || dst == scenario.pol_capital_prov || dst == self.comintern_capital_prov {
+                    critical_supply_flip = true;
                 }
 
                 // OVERRUN any warring enemy divisions still retreating out of `dst`!
@@ -1903,11 +2019,18 @@ impl SimState {
                 }
             }
         }
+        for &p in &self.combat_scratch.touched_unit_provs {
+            self.combat_scratch.prov_def_mask[p as usize] = 0;
+        }
+        self.combat_scratch.touched_unit_provs.clear();
 
-        if self.supply_dirty {
+        if self.supply_dirty && (!defer_noncritical_maps || critical_supply_flip) {
             self.refresh_supply();
         }
-        self.refresh_fog();
+        if !defer_noncritical_maps && !did_fog {
+            self.refresh_fog_dt(fog_dt);
+            did_fog = true;
+        }
 
         // 4. Check capitulation / timeout
         let (ger_vp, pol_vp) = self.vp_held();
@@ -1945,6 +2068,7 @@ impl SimState {
                 COUNTRY_GER
             });
         }
+        did_fog
     }
 
     pub fn refresh_supply(&mut self) {
@@ -1953,6 +2077,7 @@ impl SimState {
         } else {
             None
         };
+        let mask = if self.supply_dirty_mask == 0 { 0b111 } else { self.supply_dirty_mask };
         recompute_supply(
             &self.scenario,
             &self.controllers,
@@ -1962,6 +2087,7 @@ impl SimState {
             com_cap,
             &self.naval.convoy_efficiency,
             self.naval.enabled,
+            mask,
             &mut self.prov_supply_cap,
             &mut self.prov_encircled,
             &mut self.supply_scratch,
@@ -1998,9 +2124,14 @@ impl SimState {
             };
         }
         self.supply_dirty = false;
+        self.supply_dirty_mask = 0;
     }
 
     pub fn refresh_fog(&mut self) {
+        self.refresh_fog_dt(1);
+    }
+
+    pub fn refresh_fog_dt(&mut self, dt_hours: u16) {
         let active_factions = if self.diplomacy.has_comintern { 3 } else { 2 };
         for c in 0..active_factions {
             self.enemy_power_scratch[c].fill(0.0);
@@ -2031,7 +2162,7 @@ impl SimState {
             }
         }
         for c in 0..active_factions {
-            self.fog[c].update(
+            self.fog[c].update_dt(
                 &self.scenario,
                 &self.controllers,
                 &self.friendly_provs_scratch[c],
@@ -2039,6 +2170,7 @@ impl SimState {
                 &self.enemy_power_scratch[c],
                 &self.enemy_armor_scratch[c],
                 &mut self.rng,
+                dt_hours,
             );
         }
     }
@@ -2046,13 +2178,12 @@ impl SimState {
     pub fn vp_held(&self) -> (f32, f32) {
         let mut ger = 0.0f32;
         let mut pol = 0.0f32;
-        for (i, p) in self.scenario.provinces.iter().enumerate() {
-            if p.vp > 0 {
-                if self.controllers[i] == COUNTRY_GER {
-                    ger += p.vp as f32;
-                } else if self.controllers[i] == COUNTRY_POL {
-                    pol += p.vp as f32;
-                }
+        for &(pid, vp) in &self.vp_provs {
+            let ctrl = self.controllers[pid as usize];
+            if ctrl == COUNTRY_GER {
+                ger += vp;
+            } else if ctrl == COUNTRY_POL {
+                pol += vp;
             }
         }
         (ger, pol)
@@ -2060,9 +2191,9 @@ impl SimState {
 
     pub fn comintern_vp_held(&self) -> f32 {
         let mut com = 0.0f32;
-        for (i, p) in self.scenario.provinces.iter().enumerate() {
-            if p.vp > 0 && self.controllers[i] == COUNTRY_COMINTERN {
-                com += p.vp as f32;
+        for &(pid, vp) in &self.vp_provs {
+            if self.controllers[pid as usize] == COUNTRY_COMINTERN {
+                com += vp;
             }
         }
         com

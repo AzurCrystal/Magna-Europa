@@ -16,6 +16,7 @@ Breakthroughs over v5 (100% mathematically lossless, bit-for-bit identical activ
 
 from __future__ import annotations
 
+import warnings
 import numpy as np
 import torch
 import torch.nn as nn
@@ -61,6 +62,29 @@ class GpuObsBuilder(nn.Module):
         self.register_buffer("prov_static", torch.from_numpy(graph["prov_static"]).float())  # [N, 4]
         self.register_buffer("prov_region", torch.from_numpy(graph["prov_region"]).long())  # [N]
         self.register_buffer("prov_tz", torch.from_numpy(graph["prov_tz"]).int())  # [N]
+
+        # Precompute exact directed province edges for O(E) GPU True 2-Hop topology aggregation!
+        if "edge_index" in graph and graph["edge_index"].shape[1] > 0:
+            ei = torch.from_numpy(graph["edge_index"]).long()
+            e_src = ei[0]
+            e_dst = ei[1]
+        else:
+            valid_pos = torch.nonzero(nb_table >= 0, as_tuple=False)
+            e_src = valid_pos[:, 0]
+            e_dst = nb_table[valid_pos[:, 0], valid_pos[:, 1]]
+        deg = torch.zeros(n, dtype=torch.float32)
+        deg.index_add_(0, e_src, torch.ones(e_src.shape[0], dtype=torch.float32))
+        e_val = 1.0 / deg[e_src].clamp_min(1.0)
+        self.register_buffer("prov_inv_deg", (1.0 / deg.clamp_min(1.0)).view(1, n, 1))
+        adj_coo = torch.sparse_coo_tensor(
+            torch.stack([e_src, e_dst], dim=0),
+            e_val,
+            size=(n, n),
+            dtype=torch.float32,
+        ).coalesce()
+        with warnings.catch_warnings():
+            warnings.simplefilter("ignore", UserWarning)
+            self.adj_csr = adj_coo.to_sparse_csr().to(device)
 
         prov_act_mask = torch.ones((n, max_degree + 1), dtype=torch.uint8)
         prov_act_mask[:, 1:] = (nb_table >= 0).to(torch.uint8)
@@ -236,8 +260,12 @@ class GpuObsBuilder(nn.Module):
                 "critic_grid",
                 "u_raw",
                 "nb_raw",
+                "nb_hop2",
                 "u_cell",
                 "nb_cell",
+                "u_cell_hi",
+                "nb_cell_hi",
+                "front_mask_24x36",
                 "unit_feats",
                 "unit_provs",
                 "unit_target_slot",
@@ -291,11 +319,12 @@ class GpuObsBuilder(nn.Module):
 
             t_owned = (ctrl == s).float()
             t_enemy = ((ctrl != s) & (ctrl != 255)).float() if s == 0 else (ctrl == 0).float()
+            t_comintern = (ctrl == 2).float()
             cp = torch.stack(
                 [
                     t_owned,
                     t_enemy,
-                    ones_bn,
+                    t_comintern,
                     st0,
                     st1,
                     st2,
@@ -318,6 +347,26 @@ class GpuObsBuilder(nn.Module):
             a_grid = self._scatter_hwc(ap, side_val)
             c_grid = self._scatter_hwc(cp, side_val)
 
+            # Exact 24x36 active frontline + 1-cell staging/breakthrough buffer mask for Layer 2!
+            of_nchw = a_grid[:, :, :, 15:16].float().permute(0, 3, 1, 2)
+            fm24 = torch.nn.functional.adaptive_max_pool2d(of_nchw, (24, 36))
+            fm24 = torch.nn.functional.max_pool2d(fm24, kernel_size=3, stride=1, padding=1)
+            fm24 = (fm24.squeeze(1) > 0.05).float()
+            # Fallback to full mask if frontline not yet active (e.g. peace / first tick)
+            empty_fm = fm24.sum(dim=(1, 2), keepdim=True) < 1.0
+            fm24 = torch.where(empty_fm, torch.ones_like(fm24), fm24)
+
+            # True 2-Hop Exact Province Topology Summary via cuSPARSE SpMM (`[N, N] @ [N, B*6]`, <0.25ms, ZERO atomics!)
+            undef_e = is_enemy * vis * (bstr[:, s] < 0.01).float()
+            vp_hub = (st0 + st1).clamp_max(2.0)
+            hop_in = torch.stack(
+                [is_enemy, undef_e, bstr[:, s], vp_hub, cnt_n[:, s], owned],
+                dim=-1,
+            )  # [B, N, 6] float32
+            # Transpose `[B, N, 6] -> [N, B*6]` -> single cuSPARSE SpMM -> `[B, N, 6]` BF16!
+            hop_2d = hop_in.permute(1, 0, 2).reshape(N, B * 6)
+            p_hop1 = torch.sparse.mm(self.adj_csr, hop_2d).view(N, B, 6).permute(1, 0, 2).to(torch.bfloat16)
+
             # Side-compacted unit gather (`U_side` instead of `U_total` — ~45% fewer gathers & FLOPs!)
             if self.compact_units:
                 u_idx = self.side_unit_idx[s]
@@ -339,8 +388,11 @@ class GpuObsBuilder(nn.Module):
             u_nb_idx = self.nb_idx[up_l]  # [B, U_s, D]
             u_cell = self.out_grid_idx[up_l].to(torch.int16)
             nb_cell = self.out_grid_idx[u_nb_idx].to(torch.int16)
+            u_cell_hi = self.grid_idx[up_l].to(torch.int16)
+            nb_cell_hi = self.grid_idx[u_nb_idx].to(torch.int16)
             u_raw = ap[b_idx, up_l]  # [B, U_s, 18]
             nb_raw = ap[b_exp, u_nb_idx]  # [B, U_s, D, 18]
+            nb_hop2 = p_hop1[b_exp, u_nb_idx]  # [B, U_s, D, 6]
 
             act_f = is_side_active.float()
             uf = torch.cat(
@@ -363,8 +415,12 @@ class GpuObsBuilder(nn.Module):
             out_lists["critic_grid"].append(c_grid)
             out_lists["u_raw"].append(u_raw)
             out_lists["nb_raw"].append(nb_raw)
+            out_lists["nb_hop2"].append(nb_hop2)
             out_lists["u_cell"].append(u_cell)
             out_lists["nb_cell"].append(nb_cell)
+            out_lists["u_cell_hi"].append(u_cell_hi)
+            out_lists["nb_cell_hi"].append(nb_cell_hi)
+            out_lists["front_mask_24x36"].append(fm24)
             out_lists["unit_feats"].append(uf)
             out_lists["unit_provs"].append(up_s)
             out_lists["unit_target_slot"].append(ut)

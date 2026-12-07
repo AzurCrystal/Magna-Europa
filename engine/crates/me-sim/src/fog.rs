@@ -338,6 +338,33 @@ impl FogTracker {
         enemy_armor: &[f32],
         rng: &mut SmallRng,
     ) {
+        self.update_dt(
+            scenario,
+            controllers,
+            friendly_unit_provs,
+            active_combat_provs,
+            enemy_power,
+            enemy_armor,
+            rng,
+            1,
+        );
+    }
+
+    /// Update strict Fog of War across `dt_hours` (`1` for hourly replay, `4` for batched RL steps).
+    #[allow(clippy::too_many_arguments)]
+    pub fn update_dt(
+        &mut self,
+        scenario: &TheaterScenario,
+        controllers: &[CountryId],
+        friendly_unit_provs: &[u16],
+        active_combat_provs: &[u16],
+        enemy_power: &[f32],
+        enemy_armor: &[f32],
+        rng: &mut SmallRng,
+        dt_hours: u16,
+    ) {
+        let dt = dt_hours.max(1);
+        let decay = if dt == 1 { 0.992f32 } else { 0.992f32.powi(dt as i32) };
         let n = controllers.len();
         for i in 0..n {
             self.visible[i] = if controllers[i] == self.country { 1 } else { 0 };
@@ -402,14 +429,18 @@ impl FogTracker {
                 }
                 self.hours_since_seen[i] = 0;
             } else {
-                self.hours_since_seen[i] = self.hours_since_seen[i].saturating_add(1).min(720);
-                self.belief_enemy_strength[i] *= 0.992;
-                if self.belief_enemy_strength[i] < 0.02 {
-                    self.belief_enemy_strength[i] = 0.0;
+                self.hours_since_seen[i] = self.hours_since_seen[i].saturating_add(dt).min(720);
+                if self.belief_enemy_strength[i] > 0.0 {
+                    self.belief_enemy_strength[i] *= decay;
+                    if self.belief_enemy_strength[i] < 0.02 {
+                        self.belief_enemy_strength[i] = 0.0;
+                    }
                 }
-                self.belief_enemy_armor[i] *= 0.992;
-                if self.belief_enemy_armor[i] < 0.01 {
-                    self.belief_enemy_armor[i] = 0.0;
+                if self.belief_enemy_armor[i] > 0.0 {
+                    self.belief_enemy_armor[i] *= decay;
+                    if self.belief_enemy_armor[i] < 0.01 {
+                        self.belief_enemy_armor[i] = 0.0;
+                    }
                 }
             }
         }

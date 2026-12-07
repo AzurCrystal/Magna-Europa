@@ -253,6 +253,7 @@ def run_campaign_audit(
         "rail_hits": round(float(np.mean(m2["ger_rail_hits"])), 1),
         "occ_res": round(float(np.mean(m2["ger_occ_res"])), 1),
         "spy_net": round(float(np.mean(m2["ger_spy_net"])) * 100.0, 1),
+        "intel_ops": round(float(np.mean(m2["ger_intel_ops"])), 1),
         "crowd": round(float(np.mean(m2["ger_airbase_crowd"])) * 100.0, 1),
         "uk_conv": round(float(np.mean(m3["allies_convoy_eff"])) * 100.0, 1),
         "ger_ships": round(float(np.mean(m3["ger_ships"])), 0),
@@ -260,6 +261,7 @@ def run_campaign_audit(
         "ger_proj": round(float(np.mean(m3["ger_projects"])), 1),
         "ger_inv": round(float(np.mean(m3["ger_invasions"])), 1),
         "mefo_cg": round(float(np.mean(m3["ger_mefo_cg"])) * 100.0, 1),
+        "maj_dec": round(float(np.mean(m3["ger_major_decisions"])), 1),
         "barb": int(np.mean(m3["barbarossa_active"]) > 0.5),
         "timeline": timeline,
     }
@@ -477,6 +479,7 @@ def main() -> None:
     sc_1936 = ENGINE_DIR / "data" / "europe_1936_m3_3faction.bin"
     sc_1941 = ENGINE_DIR / "data" / "europe_1941_m3_3faction.bin"
     best_ckpt = ENGINE_DIR / "checkpoints" / "europe_10y_m4_league_best.pt"
+    latest_ckpt = ENGINE_DIR / "checkpoints" / "europe_10y_m4_league_latest.pt"
     exp_ckpt = ENGINE_DIR / "checkpoints" / "europe_10y_m4_league_exploiter.pt"
     log_path = ENGINE_DIR / "data" / "train_europe_10y_m4_league.jsonl"
 
@@ -486,25 +489,31 @@ def main() -> None:
 
     l1, l2, l3, ckpt_meta = load_v4_triplet(best_ckpt, graph, dev)
     main_trip = (l1, l2, l3)
+    latest_trip = load_v4_triplet(latest_ckpt, graph, dev)[:3] if latest_ckpt.exists() else None
     print(f"[M4 Audit] Loaded best checkpoint update={ckpt_meta.get('update')} combined={ckpt_meta.get('combined_score')}", flush=True)
 
     # 1. Multi-Year (1936 -> 1940.3, 180 war days) Comparison vs Classical/EAI Archetypes
     cmp_results = [
-        run_campaign_audit(sc_1936, dev, use_bf16, "MEGA v4 MICRO", main_trip, 1.00, 0, war_days=180, num_envs=4),
-        run_campaign_audit(sc_1936, dev, use_bf16, "MEGA v4 BRAIN", main_trip, 0.15, 0, war_days=180, num_envs=4),
+        run_campaign_audit(sc_1936, dev, use_bf16, "MEGA v4 Best MICRO", main_trip, 1.00, 0, war_days=180, num_envs=4),
+        run_campaign_audit(sc_1936, dev, use_bf16, "MEGA v4 Best BRAIN", main_trip, 0.15, 0, war_days=180, num_envs=4),
+    ]
+    if latest_trip is not None:
+        cmp_results.append(run_campaign_audit(sc_1936, dev, use_bf16, "MEGA v4 Latest MICRO", latest_trip, 1.00, 0, war_days=180, num_envs=4))
+    cmp_results.extend([
         run_campaign_audit(sc_1936, dev, use_bf16, "EAI Balanced", None, 1.00, 0, war_days=180, num_envs=4),
         run_campaign_audit(sc_1936, dev, use_bf16, "Veteran CIV-Pivot", None, 1.00, 1, war_days=180, num_envs=4),
         run_campaign_audit(sc_1936, dev, use_bf16, "Armor Blitz Bot", None, 1.00, 3, war_days=180, num_envs=4),
-    ]
+    ])
     for r in cmp_results:
         print(
-            f"  [1936->1940.3 180d] {r['name']:18s} | score={r['score']:+7.2f} | C={r['civ']:5.1f} M={r['mil']:5.1f} "
+            f"  [1936->1940.3 180d] {r['name']:20s} | score={r['score']:+7.2f} | C={r['civ']:5.1f} M={r['mil']:5.1f} "
             f"sEff={r['sticky_eff']:4.1f}% SpecIC={r['spec_ic']:8.0f} Eq={r['eq_fill']:4.1f}% "
-            f"MIO=L{r['mio_lvl']:.1f}({r['mio_t']:.0f}t) RH={r['rail_hits']:5.0f} UKc={r['uk_conv']:4.0f}% Sh={r['ger_ships']:3.0f}",
+            f"Mut={r['muts']:.1f} Tk/Pl={r['tank_d']:.0f}/{r['plane_d']:.0f} MIO=L{r['mio_lvl']:.1f}({r['mio_t']:.0f}t) "
+            f"Int={r['intel_ops']:.0f} Maj={r['maj_dec']:.0f} RH={r['rail_hits']:5.0f} UKc={r['uk_conv']:4.0f}% Sh={r['ger_ships']:3.0f}({r['ger_subs']:3.0f}s)",
             flush=True,
         )
 
-    # 2. League Progression Head-to-Head vs Early Snapshots & Exploiter
+    # 2. League Progression Head-to-Head vs Early Snapshots, Latest & Exploiter
     snap_files = sorted((ENGINE_DIR / "checkpoints" / "league_snapshots").glob("europe_10y_m4_league_u*.pt"))
     h2h = {}
     if snap_files:
@@ -514,6 +523,9 @@ def main() -> None:
         if len(snap_files) >= 3:
             mid_trip = load_v4_triplet(snap_files[len(snap_files) // 2], graph, dev)[:3]
             h2h["main_micro_vs_mid_snap"] = run_head_to_head(sc_1936, dev, use_bf16, main_trip, 1.0, mid_trip, 1.0, war_days=90, num_envs=4)
+    if latest_trip is not None:
+        h2h["main_best_vs_latest_u1024"] = run_head_to_head(sc_1936, dev, use_bf16, main_trip, 1.0, latest_trip, 1.0, war_days=90, num_envs=4)
+        h2h["latest_u1024_vs_early_snap"] = run_head_to_head(sc_1936, dev, use_bf16, latest_trip, 1.0, early_trip, 1.0, war_days=90, num_envs=4)
     if exp_ckpt.exists():
         exp_trip = load_v4_triplet(exp_ckpt, graph, dev)[:3]
         h2h["main_micro_vs_exploiter"] = run_head_to_head(sc_1936, dev, use_bf16, main_trip, 1.0, exp_trip, 1.0, war_days=90, num_envs=4)

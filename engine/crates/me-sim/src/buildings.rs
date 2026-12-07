@@ -134,6 +134,8 @@ pub struct MapBuildingsState {
     pub build_queues: [Vec<BuildOrder>; 3],
     /// Count of newly constructed hubs/rail upgrades/forts/radars for telemetry.
     pub built_counts: [[u16; 10]; 3],
+    /// Province IDs of newly constructed Supply Hubs (avoids 3x19,340 scan in `recompute_supply`).
+    pub built_hub_provs: Vec<u16>,
     /// M2 telemetry: cumulative Strategic Bombing damage & Logistics Strike rail hits dealt.
     pub strat_bomb_damage_dealt: [f32; 3],
     pub log_strike_rail_hits: [u32; 3],
@@ -160,6 +162,7 @@ impl MapBuildingsState {
             edge_rail_damage,
             build_queues: [Vec::with_capacity(16), Vec::with_capacity(16), Vec::with_capacity(16)],
             built_counts: [[0; 10]; 3],
+            built_hub_provs: Vec::with_capacity(16),
             strat_bomb_damage_dealt: [0.0; 3],
             log_strike_rail_hits: [0; 3],
         }
@@ -685,7 +688,12 @@ impl MapBuildingsState {
                         }
                     }
                     9 => {
-                        self.provs[pid as usize].is_supply_hub = true;
+                        if !self.provs[pid as usize].is_supply_hub {
+                            self.provs[pid as usize].is_supply_hub = true;
+                            if !sc.provinces[pid as usize].is_supply_hub {
+                                self.built_hub_provs.push(pid);
+                            }
+                        }
                         supply_dirty = true;
                     }
                     _ => {}

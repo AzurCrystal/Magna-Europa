@@ -10,6 +10,79 @@ use rand::Rng;
 pub const HOI4_ORG_DAMAGE_PER_HIT: f32 = 2.5 * 0.053;
 pub const HOI4_STR_DAMAGE_PER_HIT: f32 = 1.5 * 0.060;
 
+/// Zero-allocation O(U + C) scratch index for hourly combat spawning, resolution, and movement blocking.
+#[derive(Debug, Clone)]
+pub struct CombatScratch {
+    pub prov_def_mask: Vec<u8>,
+    pub prov_has_combat: Vec<u8>,
+    pub prov_unit_head: Vec<u16>,
+    pub prov_att_head: Vec<u16>,
+    pub unit_next_prov: Vec<u16>,
+    pub unit_next_att: Vec<u16>,
+    pub unit_in_combat: Vec<u8>,
+    pub touched_unit_provs: Vec<u16>,
+    pub touched_att_provs: Vec<u16>,
+    pub touched_combat_provs: Vec<u16>,
+}
+
+impl CombatScratch {
+    pub fn new(n_prov: usize, n_units: usize) -> Self {
+        Self {
+            prov_def_mask: vec![0; n_prov],
+            prov_has_combat: vec![0; n_prov],
+            prov_unit_head: vec![u16::MAX; n_prov],
+            prov_att_head: vec![u16::MAX; n_prov],
+            unit_next_prov: vec![u16::MAX; n_units],
+            unit_next_att: vec![u16::MAX; n_units],
+            unit_in_combat: vec![0; n_units],
+            touched_unit_provs: Vec::with_capacity(1024),
+            touched_att_provs: Vec::with_capacity(512),
+            touched_combat_provs: Vec::with_capacity(128),
+        }
+    }
+
+    pub fn ensure_units(&mut self, n_units: usize) {
+        if self.unit_next_prov.len() < n_units {
+            self.unit_next_prov.resize(n_units, u16::MAX);
+            self.unit_next_att.resize(n_units, u16::MAX);
+            self.unit_in_combat.resize(n_units, 0);
+        }
+    }
+
+    pub fn clear_combat_flags(&mut self) {
+        for &p in &self.touched_combat_provs {
+            self.prov_has_combat[p as usize] = 0;
+        }
+        self.touched_combat_provs.clear();
+    }
+
+    pub fn mark_active_combats(&mut self, combats: &[ActiveCombat], units: &[Division]) {
+        self.clear_combat_flags();
+        self.ensure_units(units.len());
+        for c in combats {
+            let dp = c.defender_prov as usize;
+            if self.prov_has_combat[dp] == 0 {
+                self.prov_has_combat[dp] = 1;
+                self.touched_combat_provs.push(c.defender_prov);
+            }
+        }
+        // O(U) fast check for every division using O(1) `prov_has_combat` lookup first!
+        for (uid, u) in units.iter().enumerate() {
+            if !u.alive {
+                self.unit_in_combat[uid] = 0;
+                continue;
+            }
+            let at_def = self.prov_has_combat[u.prov as usize] != 0;
+            let at_tgt = u.target_prov.map_or(false, |tp| self.prov_has_combat[tp as usize] != 0);
+            if !at_def && !at_tgt {
+                self.unit_in_combat[uid] = 0;
+            } else {
+                self.unit_in_combat[uid] = if is_unit_in_combat(combats, uid as u16, u) { 1 } else { 0 };
+            }
+        }
+    }
+}
+
 /// Resolves one hourly tick of all active land battles using HOI4's core combat mechanics:
 /// - Terrain combat width + multi-direction flanking support width
 /// - Frontline vs reserve + hourly `reinforce_rate` dice rolls (including Reinforce Meme)
@@ -18,9 +91,45 @@ pub const HOI4_STR_DAMAGE_PER_HIT: f32 = 1.5 * 0.060;
 /// - Terrain, river crossing, entrenchment, planning, fort, supply, and encirclement modifiers
 /// - Retreat & instant encirclement pocket destruction when surrounded.
 pub fn resolve_combats_hour(state: &mut SimState) {
+    if state.combats.is_empty() {
+        return;
+    }
     let scenario = state.scenario.clone();
     let mut finished_indices: Vec<usize> = Vec::new();
     let mut retreat_events: Vec<(u16, u16)> = Vec::new(); // (unit_id, defender_prov)
+
+    // Build O(U) intrusive per-province unit & attacker lists in reverse order so iteration is exact 0..U-1!
+    let n_u = state.units.len();
+    state.combat_scratch.ensure_units(n_u);
+    state.combat_scratch.touched_unit_provs.clear();
+    state.combat_scratch.touched_att_provs.clear();
+    for uid in (0..n_u).rev() {
+        let u = &state.units[uid];
+        if !u.alive || u.retreating {
+            continue;
+        }
+        let p = u.prov as usize;
+        if state.combat_scratch.prov_unit_head[p] == u16::MAX {
+            state.combat_scratch.touched_unit_provs.push(u.prov);
+        }
+        state.combat_scratch.unit_next_prov[uid] = state.combat_scratch.prov_unit_head[p];
+        state.combat_scratch.prov_unit_head[p] = uid as u16;
+
+        if u.org > 0.5 {
+            if let Some(tp) = u.target_prov {
+                let tpu = tp as usize;
+                if state.combat_scratch.prov_att_head[tpu] == u16::MAX {
+                    state.combat_scratch.touched_att_provs.push(tp);
+                }
+                state.combat_scratch.unit_next_att[uid] = state.combat_scratch.prov_att_head[tpu];
+                state.combat_scratch.prov_att_head[tpu] = uid as u16;
+            }
+        }
+    }
+
+    let mut att_ids: Vec<u16> = Vec::with_capacity(16);
+    let mut def_ids: Vec<u16> = Vec::with_capacity(16);
+    let mut att_provs: Vec<u16> = Vec::with_capacity(8);
 
     for ci in 0..state.combats.len() {
         let def_prov = state.combats[ci].defender_prov;
@@ -31,26 +140,32 @@ pub fn resolve_combats_hour(state: &mut SimState) {
             continue;
         }
 
-        // Prune dead, retreated, or no-longer-attacking units
-        let mut att_ids: Vec<u16> = Vec::new();
-        let mut def_ids: Vec<u16> = Vec::new();
-        let mut att_provs: Vec<u16> = Vec::new();
+        att_ids.clear();
+        def_ids.clear();
+        att_provs.clear();
 
-        for (uid, u) in state.units.iter().enumerate() {
-            if !u.alive || u.retreating {
-                continue;
+        let mut cur_d = state.combat_scratch.prov_unit_head[def_prov as usize];
+        while cur_d != u16::MAX {
+            let uid = cur_d as usize;
+            let u = &state.units[uid];
+            if u.alive && !u.retreating && u.country == def_country && u.prov == def_prov {
+                def_ids.push(cur_d);
             }
-            if u.country == def_country && u.prov == def_prov {
-                def_ids.push(uid as u16);
-            } else if u.country == att_country && u.target_prov == Some(def_prov) && u.org > 0.5 {
-                // Must still be adjacent
+            cur_d = state.combat_scratch.unit_next_prov[uid];
+        }
+        let mut cur_a = state.combat_scratch.prov_att_head[def_prov as usize];
+        while cur_a != u16::MAX {
+            let uid = cur_a as usize;
+            let u = &state.units[uid];
+            if u.alive && !u.retreating && u.country == att_country && u.target_prov == Some(def_prov) && u.org > 0.5 {
                 if scenario.neighbors(u.prov).iter().any(|e| e.to == def_prov) {
-                    att_ids.push(uid as u16);
+                    att_ids.push(cur_a);
                     if !att_provs.contains(&u.prov) {
                         att_provs.push(u.prov);
                     }
                 }
             }
+            cur_a = state.combat_scratch.unit_next_att[uid];
         }
 
         if att_ids.is_empty() || def_ids.is_empty() {
@@ -546,7 +661,8 @@ pub fn resolve_combats_hour(state: &mut SimState) {
         let progress = (att_ratio / (att_ratio + def_ratio + 1e-4)).clamp(0.02, 0.98);
 
         let c = &mut state.combats[ci];
-        c.attacker_provs = att_provs;
+        c.attacker_provs.clear();
+        c.attacker_provs.extend_from_slice(&att_provs);
         c.engaged_attackers = att_engaged;
         c.engaged_defenders = def_engaged;
         c.attacker_count = att_ids.len().min(255) as u8;
@@ -591,6 +707,14 @@ pub fn resolve_combats_hour(state: &mut SimState) {
         }
     }
 
+    // Reset only touched intrusive list heads in O(U)!
+    for &p in &state.combat_scratch.touched_unit_provs {
+        state.combat_scratch.prov_unit_head[p as usize] = u16::MAX;
+    }
+    for &p in &state.combat_scratch.touched_att_provs {
+        state.combat_scratch.prov_att_head[p as usize] = u16::MAX;
+    }
+
     // Remove finished combats in reverse order
     finished_indices.sort_unstable();
     finished_indices.dedup();
@@ -625,8 +749,28 @@ pub fn destroy_unit_encircled(state: &mut SimState, uid: u16) {
     }
 }
 
-/// Ensure every active attack into an enemy-held defended province has an ActiveCombat entry.
+/// Ensure every active attack into an enemy-held defended province has an ActiveCombat entry (`O(U + C)`!).
 pub fn spawn_missing_combats(state: &mut SimState) {
+    state.combat_scratch.touched_unit_provs.clear();
+    for u in &state.units {
+        if !u.alive || u.retreating || (u.country as usize) >= 3 {
+            continue;
+        }
+        let p = u.prov as usize;
+        if state.combat_scratch.prov_def_mask[p] == 0 {
+            state.combat_scratch.touched_unit_provs.push(u.prov);
+        }
+        state.combat_scratch.prov_def_mask[p] |= 1u8 << (u.country as usize);
+    }
+    state.combat_scratch.clear_combat_flags();
+    for c in &state.combats {
+        let dp = c.defender_prov as usize;
+        if state.combat_scratch.prov_has_combat[dp] == 0 {
+            state.combat_scratch.prov_has_combat[dp] = 1;
+            state.combat_scratch.touched_combat_provs.push(c.defender_prov);
+        }
+    }
+
     let mut needed: Vec<(u16, CountryId)> = Vec::new();
     for u in &state.units {
         if !u.alive || u.retreating {
@@ -638,19 +782,23 @@ pub fn spawn_missing_combats(state: &mut SimState) {
         if state.controllers[dst as usize] == u.country {
             continue;
         }
-        // Check if any alive non-retreating warring enemy defends dst
-        let has_def = state.units.iter().any(|d| {
-            d.alive
-                && !d.retreating
-                && d.prov == dst
-                && state.diplomacy.is_at_war(u.country, d.country, state.war_active)
-        });
-        if has_def
-            && !state.combats.iter().any(|c| c.defender_prov == dst)
-            && !needed.iter().any(|&(p, _)| p == dst)
-        {
+        let dmask = state.combat_scratch.prov_def_mask[dst as usize];
+        if dmask == 0 || state.combat_scratch.prov_has_combat[dst as usize] != 0 {
+            continue;
+        }
+        // Check O(1) bitmask if any warring enemy defends `dst`
+        let has_def = ((dmask & 1) != 0 && state.diplomacy.is_at_war(u.country, COUNTRY_GER, state.war_active))
+            || ((dmask & 2) != 0 && state.diplomacy.is_at_war(u.country, COUNTRY_POL, state.war_active))
+            || ((dmask & 4) != 0 && state.diplomacy.is_at_war(u.country, COUNTRY_COMINTERN, state.war_active));
+        if has_def {
+            state.combat_scratch.prov_has_combat[dst as usize] = 1;
+            state.combat_scratch.touched_combat_provs.push(dst);
             needed.push((dst, u.country));
         }
+    }
+
+    for &p in &state.combat_scratch.touched_unit_provs {
+        state.combat_scratch.prov_def_mask[p as usize] = 0;
     }
 
     for (dst, att_c) in needed {

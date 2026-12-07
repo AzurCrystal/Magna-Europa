@@ -37,14 +37,17 @@ pub fn recompute_supply(
     comintern_capital_prov: Option<u16>,
     convoy_efficiency: &[f32; 3],
     naval_enabled: bool,
+    dirty_factions_mask: u8,
     prov_supply_cap: &mut [f32],
     prov_encircled: &mut [bool],
     scratch: &mut SupplyScratch,
 ) {
     let n = scenario.provinces.len();
     let def = &scenario.defines;
-    prov_supply_cap.fill(0.0);
-    prov_encircled.fill(true);
+    if dirty_factions_mask == 0b111 {
+        prov_supply_cap.fill(0.0);
+        prov_encircled.fill(true);
+    }
 
     let active_factions: &[CountryId] = if comintern_capital_prov.is_some() {
         &[COUNTRY_GER, COUNTRY_POL, COUNTRY_COMINTERN]
@@ -54,6 +57,9 @@ pub fn recompute_supply(
 
     for &country in active_factions {
         let cf = (country as usize).min(2);
+        if (dirty_factions_mask & (1u8 << cf)) == 0 {
+            continue;
+        }
         let sea_supply_ok = naval_enabled && convoy_efficiency[cf] >= 0.25;
         // 1. Connectivity from friendly capital/port supply sources through friendly territory (encirclement check)
         scratch.reachable_from_capital.fill(false);
@@ -235,9 +241,10 @@ pub fn recompute_supply(
             }
         }
 
-        // 3b. Also diffuse supply from any newly constructed physical Supply Hubs (`buildings.provs`)!
-        for (pid, pb) in buildings.provs.iter().enumerate() {
-            if !pb.is_supply_hub || scenario.provinces[pid].is_supply_hub || controllers[pid] != country {
+        // 3b. Also diffuse supply from any newly constructed physical Supply Hubs (`buildings.built_hub_provs`)!
+        for &pid_u16 in &buildings.built_hub_provs {
+            let pid = pid_u16 as usize;
+            if controllers[pid] != country {
                 continue;
             }
             let rail_lvl = scratch.rail_level_reached[pid];
@@ -248,8 +255,8 @@ pub fn recompute_supply(
             scratch.queue.clear();
             scratch.touched.clear();
             scratch.dist_hops[pid] = 0;
-            scratch.queue.push_back(pid as u16);
-            scratch.touched.push(pid as u16);
+            scratch.queue.push_back(pid_u16);
+            scratch.touched.push(pid_u16);
             while let Some(u) = scratch.queue.pop_front() {
                 let d = scratch.dist_hops[u as usize];
                 let terrain_pen = scenario.terrains[scenario.provinces[u as usize].terrain as usize]
