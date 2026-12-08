@@ -14,7 +14,7 @@ use me_core::protocol::*;
 use me_core::*;
 use me_sim::{
     bot,
-    economy::{write_macro_action_masks, write_macro_features, MACRO_FEAT_DIM},
+    economy::{write_macro_action_masks, write_macro_features, write_macro_features_v5, MACRO_FEAT_DIM, MACRO_FEAT_DIM_V5},
     grand_systems::{GrandSystemsState, NUM_DECISIONS, NUM_FOCUSES, NUM_TECHS},
     SimState, PROV_FEAT_DIM, UNIT_FEAT_DIM,
 };
@@ -194,7 +194,7 @@ async fn main() -> Result<()> {
 
     let bytes =
         fs::read(&scenario_path).with_context(|| format!("reading {}", scenario_path.display()))?;
-    let sc: TheaterScenario = bincode::deserialize(&bytes)?;
+    let sc = TheaterScenario::from_bytes(&bytes)?;
     let scenario = Arc::new(sc);
 
     // Pack binary raster: [u16 width][u16 height][u16 prov_grid...][u8 overlay_flags...]
@@ -322,7 +322,8 @@ async fn query_nn_policy(
     let mut unit_target_slot = vec![0u8; u];
     let mut unit_alive = vec![0u8; u];
     let mut action_mask = vec![0u8; u * (d + 1)];
-    let mut macro_obs = vec![0.0f32; MACRO_FEAT_DIM];
+    let mdim = if sim.is_8nation { MACRO_FEAT_DIM_V5 } else { MACRO_FEAT_DIM };
+    let mut macro_obs = vec![0.0f32; mdim];
 
     sim.write_actor_prov_features(country, &mut actor_prov);
     sim.write_unit_obs(
@@ -333,7 +334,11 @@ async fn query_nn_policy(
         &mut unit_alive,
         &mut action_mask,
     );
-    write_macro_features(sim, country, &mut macro_obs);
+    if sim.is_8nation {
+        write_macro_features_v5(sim, country, &mut macro_obs);
+    } else {
+        write_macro_features(sim, country, &mut macro_obs);
+    }
 
     let req = PolicyRequest {
         country,
@@ -366,11 +371,16 @@ async fn query_nn_macro(
     } else {
         return None;
     };
-    let mut macro_obs = vec![0.0f32; MACRO_FEAT_DIM];
+    let mdim = if sim.is_8nation { MACRO_FEAT_DIM_V5 } else { MACRO_FEAT_DIM };
+    let mut macro_obs = vec![0.0f32; mdim];
     let mut focus_mask = vec![0u8; NUM_FOCUSES];
     let mut tech_mask = vec![0u8; NUM_TECHS];
     let mut decision_mask = vec![0u8; NUM_DECISIONS];
-    write_macro_features(sim, country, &mut macro_obs);
+    if sim.is_8nation {
+        write_macro_features_v5(sim, country, &mut macro_obs);
+    } else {
+        write_macro_features(sim, country, &mut macro_obs);
+    }
     write_macro_action_masks(sim, country, &mut focus_mask, &mut tech_mask, &mut decision_mask);
     let req = MacroRequest {
         country,
@@ -509,7 +519,7 @@ async fn step_with_controllers(
                         let (g_mut, e_mut) = (&mut sim.grand[cid], &mut sim.economy[cid]);
                         g_mut.try_select_focus(country, m.focus_id, sim.war_active, cur_year);
                         g_mut.try_select_research(m.tech_id);
-                        g_mut.try_enact_decision(e_mut, m.decision_id, sim.war_active);
+                        g_mut.try_enact_decision_v5(e_mut, country, m.decision_id, sim.war_active, sim.is_8nation);
                     }
                 }
                 if let Some(resp) = query_nn_policy(st, sim, country).await {

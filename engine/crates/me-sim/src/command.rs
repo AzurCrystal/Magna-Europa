@@ -86,10 +86,10 @@ impl Default for CommandChainState {
 }
 
 impl CommandChainState {
-    /// Historically grounded officer corps (GER: Manstein/Guderian/Rommel/Dietl; SOV: Zhukov/Rokossovsky/Konev/Vasilevsky).
+    /// Historically grounded officer corps across major nations (GER/ITA/ENG/FRA/USA/SOV/minors).
     pub fn new_historical(country: CountryId) -> Self {
-        let (fm, specs) = if country == COUNTRY_GER {
-            (
+        let (fm, specs) = match country {
+            NATION_GER => (
                 GeneralStats { attack: 4, defense: 4, planning: 5, logistics: 4, traits: TRAIT_LOGISTICS_WIZARD, xp: 0.0 },
                 [
                     (0, GeneralStats { attack: 4, defense: 4, planning: 4, logistics: 3, traits: 0, xp: 0.0 }),
@@ -99,9 +99,41 @@ impl CommandChainState {
                     (4, GeneralStats { attack: 3, defense: 5, planning: 3, logistics: 4, traits: TRAIT_FORTRESS_BUSTER, xp: 0.0 }),
                     (5, GeneralStats { attack: 4, defense: 3, planning: 4, logistics: 3, traits: TRAIT_TRICKSTER, xp: 0.0 }),
                 ],
-            )
-        } else {
-            (
+            ),
+            NATION_ENG => (
+                GeneralStats { attack: 4, defense: 4, planning: 5, logistics: 5, traits: TRAIT_LOGISTICS_WIZARD, xp: 0.0 },
+                [
+                    (0, GeneralStats { attack: 3, defense: 4, planning: 4, logistics: 4, traits: 0, xp: 0.0 }),
+                    (1, GeneralStats { attack: 4, defense: 4, planning: 5, logistics: 4, traits: TRAIT_PANZER_LEADER, xp: 0.0 }),
+                    (2, GeneralStats { attack: 3, defense: 4, planning: 4, logistics: 4, traits: TRAIT_MOUNTAINEER, xp: 0.0 }),
+                    (3, GeneralStats { attack: 4, defense: 4, planning: 4, logistics: 4, traits: TRAIT_TRICKSTER, xp: 0.0 }),
+                    (4, GeneralStats { attack: 3, defense: 5, planning: 4, logistics: 4, traits: TRAIT_FORTRESS_BUSTER, xp: 0.0 }),
+                    (5, GeneralStats { attack: 4, defense: 3, planning: 4, logistics: 4, traits: TRAIT_TRICKSTER, xp: 0.0 }),
+                ],
+            ),
+            NATION_USA => (
+                GeneralStats { attack: 4, defense: 4, planning: 5, logistics: 5, traits: TRAIT_LOGISTICS_WIZARD, xp: 0.0 },
+                [
+                    (0, GeneralStats { attack: 4, defense: 4, planning: 4, logistics: 5, traits: TRAIT_LOGISTICS_WIZARD, xp: 0.0 }),
+                    (1, GeneralStats { attack: 5, defense: 3, planning: 4, logistics: 4, traits: TRAIT_PANZER_LEADER | TRAIT_TRICKSTER, xp: 0.0 }),
+                    (2, GeneralStats { attack: 4, defense: 3, planning: 4, logistics: 4, traits: TRAIT_MOUNTAINEER, xp: 0.0 }),
+                    (3, GeneralStats { attack: 4, defense: 4, planning: 4, logistics: 5, traits: TRAIT_PANZER_LEADER, xp: 0.0 }),
+                    (4, GeneralStats { attack: 4, defense: 4, planning: 4, logistics: 4, traits: TRAIT_FORTRESS_BUSTER, xp: 0.0 }),
+                    (5, GeneralStats { attack: 4, defense: 4, planning: 5, logistics: 4, traits: TRAIT_TRICKSTER, xp: 0.0 }),
+                ],
+            ),
+            NATION_FRA => (
+                GeneralStats { attack: 3, defense: 5, planning: 4, logistics: 3, traits: TRAIT_FORTRESS_BUSTER, xp: 0.0 },
+                [
+                    (0, GeneralStats { attack: 3, defense: 5, planning: 3, logistics: 3, traits: 0, xp: 0.0 }),
+                    (1, GeneralStats { attack: 4, defense: 3, planning: 4, logistics: 3, traits: TRAIT_PANZER_LEADER, xp: 0.0 }),
+                    (2, GeneralStats { attack: 3, defense: 4, planning: 3, logistics: 3, traits: TRAIT_MOUNTAINEER, xp: 0.0 }),
+                    (3, GeneralStats { attack: 3, defense: 4, planning: 3, logistics: 3, traits: 0, xp: 0.0 }),
+                    (4, GeneralStats { attack: 2, defense: 5, planning: 3, logistics: 4, traits: TRAIT_FORTRESS_BUSTER, xp: 0.0 }),
+                    (5, GeneralStats { attack: 3, defense: 4, planning: 3, logistics: 3, traits: 0, xp: 0.0 }),
+                ],
+            ),
+            _ => (
                 GeneralStats { attack: 4, defense: 5, planning: 4, logistics: 4, traits: TRAIT_LOGISTICS_WIZARD, xp: 0.0 },
                 [
                     (0, GeneralStats { attack: 3, defense: 5, planning: 3, logistics: 4, traits: 0, xp: 0.0 }),
@@ -111,7 +143,7 @@ impl CommandChainState {
                     (4, GeneralStats { attack: 3, defense: 5, planning: 3, logistics: 4, traits: TRAIT_FORTRESS_BUSTER, xp: 0.0 }),
                     (5, GeneralStats { attack: 3, defense: 4, planning: 3, logistics: 3, traits: 0, xp: 0.0 }),
                 ],
-            )
+            ),
         };
         let mut armies = [ArmyGroup {
             id: 0,

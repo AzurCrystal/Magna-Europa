@@ -75,15 +75,17 @@ pub fn compute_battleplan_slot_for_unit(
         return (0, false);
     }
     let scenario = &state.scenario;
-    let cid = (country as usize).min(2);
-    let fog = &state.fog[cid];
-    let dt = state.designer[cid].templates.get(u.template_id as usize);
-    let max_org = dt.map_or(scenario.templates[u.template_id as usize].max_org, |t| t.max_org);
-    let max_hp = dt.map_or(scenario.templates[u.template_id as usize].max_hp, |t| t.max_hp);
-    let soft_a = dt.map_or(scenario.templates[u.template_id as usize].soft_attack, |t| t.soft_attack);
-    let brk_a = dt.map_or(scenario.templates[u.template_id as usize].breakthrough, |t| t.breakthrough);
-    let is_arm = dt.map_or(scenario.templates[u.template_id as usize].is_armor, |t| t.is_armor);
-    let role = dt.map_or(0, |t| t.role);
+    let is_8n = state.is_8nation;
+    let cid = (country as usize).min(MAX_NATIONS - 1);
+    let fac = (nation_faction(country, is_8n) as usize).min(2);
+    let fog = &state.fog[fac];
+    let dt = &state.designer[cid].templates[u.template_id as usize];
+    let max_org = dt.max_org;
+    let max_hp = dt.max_hp;
+    let soft_a = dt.soft_attack;
+    let brk_a = dt.breakthrough;
+    let is_arm = dt.is_armor;
+    let role = dt.role;
     let org_ratio = u.org / max_org.max(1.0);
 
     // Keep current move if still healthy & not ordered onto neutral territory
@@ -137,15 +139,15 @@ pub fn compute_battleplan_slot_for_unit(
                 let threshold = if is_arm { 0.72 } else { 0.95 };
                 if ratio >= threshold {
                     let live_fort = state.buildings.effective_fort(nb as usize);
-                    let terr_bonus = dt.map_or(0.0, |t| t.terrain_attack[(nb_p.terrain as usize).min(7)] * 25.0);
+                    let terr_bonus = dt.terrain_attack[(nb_p.terrain as usize).min(7)] * 25.0;
                     let sc = ratio * 25.0 + nb_off * 40.0 + nb_p.vp as f32 * 0.8 + terr_bonus - river_pen - live_fort * 8.0;
                     if best_attack.map_or(true, |(bs, _)| sc > bs) {
                         best_attack = Some((sc, (k + 1) as u8));
                     }
                 }
             }
-        } else if nb_kc == country {
-            // Friendly slide toward higher Layer 2 priority cells (offensive staging or defensive line)
+        } else if same_faction(nb_kc, country, is_8n) {
+            // Friendly/allied slide toward higher Layer 2 priority cells (offensive staging or defensive line)
             let nb_prio = nb_off.max(nb_def);
             let cur_prio = cur_off.max(cur_def);
             if nb_prio > cur_prio + 0.05 {
@@ -165,25 +167,48 @@ pub fn compute_battleplan_slot_for_unit(
         return (0, false);
     }
 
-    // Rear unit: move toward enemy capital / high Layer-2 priority frontier (using SR if far from front & on rail!)
-    let target_cap = if country == COUNTRY_GER {
-        if state.diplomacy.has_comintern && state.diplomacy.at_war[0][2] && state.diplomacy.capitulated[0] {
-            state.comintern_capital_prov
-        } else {
-            scenario.pol_capital_prov
+    // Rear unit: move toward nearest actively warring enemy capital (with allied coalition transit!)
+    let cur_p = &scenario.provinces[u.prov as usize];
+    let target_cap = if fac == FACTION_AXIS as usize {
+        let mut cands: [Option<u16>; 4] = [None; 4];
+        let mut nc = 0usize;
+        if state.diplomacy.at_war[0][1] {
+            if !state.diplomacy.capitulated[0] {
+                if let Some(p) = state.diplomacy.cap_provs[0] { cands[nc] = Some(p); nc += 1; }
+            }
+            if !state.diplomacy.capitulated[1] {
+                if let Some(p) = state.diplomacy.cap_provs[1] { cands[nc] = Some(p); nc += 1; }
+            }
+            if !state.diplomacy.capitulated[4] {
+                if let Some(p) = state.diplomacy.cap_provs[4] { cands[nc] = Some(p); nc += 1; }
+            }
         }
+        if state.diplomacy.has_comintern && state.diplomacy.at_war[0][2] && !state.diplomacy.capitulated[3] {
+            cands[nc] = Some(state.comintern_capital_prov);
+            nc += 1;
+        }
+        let mut best_c = scenario.pol_capital_prov;
+        let mut best_d = f32::MAX;
+        for cap_p in cands[..nc].iter().flatten() {
+            let cp = &scenario.provinces[*cap_p as usize];
+            let d = (cur_p.centroid_x - cp.centroid_x).hypot(cur_p.centroid_y - cp.centroid_y);
+            if d < best_d {
+                best_d = d;
+                best_c = *cap_p;
+            }
+        }
+        best_c
     } else {
         scenario.ger_capital_prov
     };
     let tx = scenario.provinces[target_cap as usize].centroid_x;
     let ty = scenario.provinces[target_cap as usize].centroid_y;
-    let cur_p = &scenario.provinces[u.prov as usize];
     let cur_d = (cur_p.centroid_x - tx).hypot(cur_p.centroid_y - ty);
 
     let mut best_march: Option<(f32, u8, bool)> = None;
     for (k, e) in nbs.iter().enumerate() {
         let nb = e.to;
-        if fog.known_controller[nb as usize] != country {
+        if !same_faction(fog.known_controller[nb as usize], country, is_8n) {
             continue;
         }
         let np = &scenario.provinces[nb as usize];

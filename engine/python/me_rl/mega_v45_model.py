@@ -138,6 +138,8 @@ def _sample_factorized_cd(
     cd_margin: float = 1.25,
 ) -> tuple[torch.Tensor, torch.Tensor]:
     """Cooldown-guarded FactorizedEventHead sampling (prevents deterministic machine-gun spam!)."""
+    gate_l = gate_l.float()
+    op_l = op_l.float()
     glp = F.log_softmax(gate_l, dim=-1)
     olp = F.log_softmax(op_l, dim=-1)
     if deterministic:
@@ -146,9 +148,12 @@ def _sample_factorized_cd(
         do_act = (gate_l[:, 1] > (gate_l[:, 0] + hold_margin)) & unlocked
         op_idx = op_l.argmax(dim=-1)
     else:
-        g_draw = torch.distributions.Categorical(logits=gate_l).sample()
+        # Pure Gumbel-max (mathematically identical to Categorical.sample(), zero CPU-GPU sync & 100% CUDAGraph-safe!)
+        u_g = torch.rand_like(gate_l).clamp_(1e-6, 1.0 - 1e-6)
+        g_draw = (gate_l - (-u_g.log()).log()).argmax(dim=-1)
         do_act = (g_draw == 1) & unlocked
-        op_idx = torch.distributions.Categorical(logits=op_l).sample()
+        u_o = torch.rand_like(op_l).clamp_(1e-6, 1.0 - 1e-6)
+        op_idx = (op_l - (-u_o.log()).log()).argmax(dim=-1)
     act = torch.where(do_act, op_idx + 1, torch.zeros_like(op_idx))
     lp_hold = glp[:, 0]
     lp_act = glp[:, 1] + olp.gather(-1, op_idx.unsqueeze(-1)).squeeze(-1)

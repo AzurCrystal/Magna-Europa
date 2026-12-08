@@ -4,14 +4,17 @@ use me_sim::{
     bot,
     economy::{
         compute_macro_archetype_policy, write_macro_action_masks, write_macro_features,
-        MACRO_FEAT_DIM,
+        write_macro_features_v5, MACRO_FEAT_DIM, MACRO_FEAT_DIM_V5,
     },
     grand_systems::{
         GrandSystemsState, MACRO_CONT_DIM, NUM_DECISIONS, NUM_FOCUSES, NUM_PROD_LINES, NUM_TECHS,
     },
     SimState, PROV_FEAT_DIM, UNIT_FEAT_DIM,
 };
-use numpy::{PyArray1, PyArray2, PyArrayMethods, PyReadonlyArray1, PyReadonlyArray2};
+use numpy::{
+    PyArray1, PyArray2, PyArrayMethods, PyReadonlyArray1, PyReadonlyArray2, PyReadonlyArray3,
+    PyReadwriteArray2, PyReadwriteArray3, PyUntypedArrayMethods,
+};
 use pyo3::prelude::*;
 use pyo3::types::PyDict;
 use rayon::prelude::*;
@@ -68,7 +71,7 @@ impl MeVecEnv {
         let bytes = fs::read(scenario_path).map_err(|e| {
             pyo3::exceptions::PyIOError::new_err(format!("Failed reading {}: {}", scenario_path, e))
         })?;
-        let sc: TheaterScenario = bincode::deserialize(&bytes).map_err(|e| {
+        let sc = TheaterScenario::from_bytes(&bytes).map_err(|e| {
             pyo3::exceptions::PyValueError::new_err(format!("Failed deserializing scenario: {}", e))
         })?;
         let scenario = Arc::new(sc);
@@ -134,6 +137,18 @@ impl MeVecEnv {
     #[getter]
     fn macro_feat_dim(&self) -> usize {
         MACRO_FEAT_DIM
+    }
+    #[getter]
+    fn macro_feat_dim_v5(&self) -> usize {
+        MACRO_FEAT_DIM_V5
+    }
+    #[getter]
+    fn is_8nation(&self) -> bool {
+        self.scenario.is_8nation()
+    }
+    #[getter]
+    fn num_nations(&self) -> usize {
+        self.scenario.num_nations()
     }
     #[getter]
     fn macro_cont_dim(&self) -> usize {
@@ -271,14 +286,42 @@ impl MeVecEnv {
         self.seed_counter += (e - s) as u64 * 17;
         let dr = self.domain_randomize;
         self.envs[s..e].par_iter_mut().enumerate().for_each(|(i, env)| {
-            let mb0 = env.micro_budget[0];
-            let mb1 = env.micro_budget[1];
+            let mb = env.micro_budget;
+            let rlm = env.rl_controlled_mask;
             env.doctrine_mode[0] = doctrine_ger.min(1);
             env.doctrine_mode[1] = doctrine_pol.min(1);
             env.reset(base_seed + i as u64 * 17, dr);
-            env.micro_budget[0] = mb0;
-            env.micro_budget[1] = mb1;
+            env.micro_budget = mb;
+            env.rl_controlled_mask = rlm;
         });
+    }
+
+    /// Set the bitmask of RL-controlled nations across all envs (`0xFF` = all 8 RL, `0b111` = 3-faction RL).
+    fn set_rl_controlled_mask(&mut self, mask: u8) {
+        for env in &mut self.envs {
+            env.set_rl_controlled_mask(mask);
+        }
+    }
+
+    /// Set per-env, per-nation micro_budget `[B, N]` (`1.0` = Full-Micro, `0.05..0.30` = Human-APM + Battleplan).
+    fn set_micro_budget_all<'py>(&mut self, budgets: PyReadonlyArray2<'py, f32>) -> PyResult<()> {
+        let shape = budgets.shape();
+        let b = self.envs.len();
+        if shape.len() != 2 || shape[0] != b {
+            return Err(pyo3::exceptions::PyValueError::new_err(format!(
+                "Expected budgets shape [{}, N]",
+                b
+            )));
+        }
+        let ncols = shape[1];
+        let s = budgets.as_slice()?;
+        for (i, env) in self.envs.iter_mut().enumerate() {
+            let row = &s[i * ncols..(i + 1) * ncols];
+            for c in 0..ncols.min(MAX_NATIONS) {
+                env.micro_budget[c] = row[c].clamp(0.0, 1.0);
+            }
+        }
+        Ok(())
     }
 
     /// Extract batched strict-FoW Actor + privileged Critic + per-unit tensors in parallel across CPU cores.
@@ -383,6 +426,12 @@ impl MeVecEnv {
     /// Releases the Python GIL during Rayon extraction; GPU builds exact Actor+Critic+Unit tensors in <0.2ms!
     fn get_compact_state<'py>(&self, py: Python<'py>) -> PyResult<Bound<'py, PyDict>> {
         pack_compact_from_sims(py, &self.scenario, &self.envs)
+    }
+
+    /// V5 8-Nation / 3-Faction Ultra-Compact Snapshot (exports all 3 coalition FogTrackers,
+    /// `reg_air_weather [B, R, 3]` incl. `comintern_air_sup`, `nation_flags [B, 8]`, & unit tensors!).
+    fn get_compact_state_v5<'py>(&self, py: Python<'py>) -> PyResult<Bound<'py, PyDict>> {
+        pack_compact_v5_from_sims(py, &self.scenario, &self.envs)
     }
 
     /// Replay real Magna Europa + Expert AI (`ME EAI`) saves inside `SimState` to extract exact
@@ -766,7 +815,7 @@ impl MeVecEnv {
         Ok(PyArray1::from_vec(py, data).reshape([b, MACRO_FEAT_DIM])?)
     }
 
-    /// Extract fused dual-country 32-dim Macro + Intel Ledger `[2*B, 32]` (first B = Side0, next B = Side1).
+    /// Extract fused dual-country 128-dim Macro + Intel Ledger `[2*B, 128]` (first B = Side0, next B = Side1).
     fn get_macro_obs_both<'py>(&self, py: Python<'py>) -> PyResult<Bound<'py, PyArray2<f32>>> {
         let b = self.envs.len();
         let data = py.allow_threads(|| {
@@ -779,6 +828,60 @@ impl MeVecEnv {
             out
         });
         Ok(PyArray1::from_vec(py, data).reshape([2 * b, MACRO_FEAT_DIM])?)
+    }
+
+    /// V5 Fused All-Nation 160-dim Macro + Allied Ledger + Dual-Opponent Fog Intel `[N*B, 160]`!
+    /// Slice `c*B .. (c+1)*B` corresponds to nation `c in 0..num_nations` across all `B` envs.
+    fn get_macro_obs_all<'py>(&self, py: Python<'py>) -> PyResult<Bound<'py, PyArray2<f32>>> {
+        let b = self.envs.len();
+        let nn = self.scenario.num_nations();
+        let data = py.allow_threads(|| {
+            let mut out = vec![0.0f32; nn * b * MACRO_FEAT_DIM_V5];
+            out.par_chunks_mut(MACRO_FEAT_DIM_V5).enumerate().for_each(|(idx, dst)| {
+                let c = (idx / b) as CountryId;
+                let ei = idx % b;
+                write_macro_features_v5(&self.envs[ei], c, dst);
+            });
+            out
+        });
+        Ok(PyArray1::from_vec(py, data).reshape([nn * b, MACRO_FEAT_DIM_V5])?)
+    }
+
+    /// V5 All-Nation discrete action masks (`focus_mask [N*B, 32]`, `tech_mask [N*B, 40]`,
+    /// `decision_mask [N*B, 19]`) plus `[B, N]` `active_mask` and `at_war_mask`!
+    fn get_macro_masks_all<'py>(&self, py: Python<'py>) -> PyResult<Bound<'py, PyDict>> {
+        let b = self.envs.len();
+        let nn = self.scenario.num_nations();
+        let (f_m, t_m, d_m, act_m, war_m) = py.allow_threads(|| {
+            let mut fm = vec![0u8; nn * b * NUM_FOCUSES];
+            let mut tm = vec![0u8; nn * b * NUM_TECHS];
+            let mut dm = vec![0u8; nn * b * NUM_DECISIONS];
+            fm.par_chunks_mut(NUM_FOCUSES)
+                .zip(tm.par_chunks_mut(NUM_TECHS))
+                .zip(dm.par_chunks_mut(NUM_DECISIONS))
+                .enumerate()
+                .for_each(|(idx, ((f_dst, t_dst), d_dst))| {
+                    let c = (idx / b) as CountryId;
+                    let ei = idx % b;
+                    write_macro_action_masks(&self.envs[ei], c, f_dst, t_dst, d_dst);
+                });
+            let mut act_m = vec![0u8; b * nn];
+            let mut war_m = vec![0u8; b * nn];
+            for (ei, env) in self.envs.iter().enumerate() {
+                for c in 0..nn {
+                    act_m[ei * nn + c] = if !env.diplomacy.nation_capitulated[c] { 1 } else { 0 };
+                    war_m[ei * nn + c] = if env.diplomacy.is_nation_at_war(c as CountryId, env.war_active) { 1 } else { 0 };
+                }
+            }
+            (fm, tm, dm, act_m, war_m)
+        });
+        let d = PyDict::new(py);
+        d.set_item("focus_mask", PyArray1::from_vec(py, f_m).reshape([nn * b, NUM_FOCUSES])?)?;
+        d.set_item("tech_mask", PyArray1::from_vec(py, t_m).reshape([nn * b, NUM_TECHS])?)?;
+        d.set_item("decision_mask", PyArray1::from_vec(py, d_m).reshape([nn * b, NUM_DECISIONS])?)?;
+        d.set_item("active_mask", PyArray1::from_vec(py, act_m).reshape([b, nn])?)?;
+        d.set_item("at_war_mask", PyArray1::from_vec(py, war_m).reshape([b, nn])?)?;
+        Ok(d)
     }
 
     /// Set per-env co-existing mode budget (`1.0` = 精细版 Full-Micro, `0.05..0.30` = 大脑版 Human-APM + Battleplan).
@@ -850,8 +953,11 @@ impl MeVecEnv {
                 b, MACRO_CONT_DIM, b
             )));
         }
-        let cid = (country as usize).min(1);
+        let cid = country as usize;
         for (i, env) in self.envs.iter_mut().enumerate() {
+            if cid >= env.num_nations || env.diplomacy.nation_capitulated[cid] {
+                continue;
+            }
             let row = &s[i * MACRO_CONT_DIM..(i + 1) * MACRO_CONT_DIM];
             env.economy[cid].set_macro_policy(
                 [row[0], row[1], row[2], row[3], row[4], row[5]],
@@ -860,30 +966,54 @@ impl MeVecEnv {
             );
             env.steer_sticky_lines_toward_weights(cid);
             let cur_year = GrandSystemsState::current_year_float(&env.scenario.start_date, env.hour);
+            let nation_war = env.diplomacy.is_nation_at_war(country, env.war_active);
             let (g_mut, e_mut) = (&mut env.grand[cid], &mut env.economy[cid]);
-            g_mut.try_select_focus(country, fids[i], env.war_active, cur_year);
+            g_mut.try_select_focus(country, fids[i], nation_war, cur_year);
             g_mut.try_select_research(tids[i]);
-            g_mut.try_enact_decision(e_mut, dids[i], env.war_active);
+            g_mut.try_enact_decision_v5(e_mut, country, dids[i], nation_war, env.is_8nation);
         }
         Ok(())
     }
 
     /// Apply one of 5 FULL-SYSTEM HOI4 Meta Archetype Bots per env (Focuses + Techs + Laws + Build + Prod + Recruit!).
+    /// When `only_peace=true`, envs already at war (`env.war_active`) are skipped untouched (prevents frozen-tick MIL churn!).
+    #[pyo3(signature = (country, archetypes, only_peace=false))]
     fn apply_macro_archetype<'py>(
         &mut self,
         country: u8,
         archetypes: PyReadonlyArray1<'py, u8>,
+        only_peace: bool,
     ) -> PyResult<()> {
         let arch = archetypes.as_slice()?;
-        let cid = (country as usize).min(1);
+        let cid = country as usize;
         for (i, env) in self.envs.iter_mut().enumerate() {
+            if (only_peace && env.war_active) || cid >= env.num_nations || env.diplomacy.nation_capitulated[cid] {
+                continue;
+            }
             let a = arch.get(i).copied().unwrap_or(0);
             let (bw, pw, rw) = compute_macro_archetype_policy(env, country, a);
             env.economy[cid].set_macro_policy(bw, pw, rw);
             env.steer_sticky_lines_toward_weights(cid);
             let cur_year = GrandSystemsState::current_year_float(&env.scenario.start_date, env.hour);
+            let nation_war = env.diplomacy.is_nation_at_war(country, env.war_active);
             let (g_mut, e_mut) = (&mut env.grand[cid], &mut env.economy[cid]);
-            g_mut.auto_play_archetype(e_mut, country, a, env.war_active, cur_year);
+            g_mut.auto_play_archetype(e_mut, country, a, nation_war, cur_year);
+        }
+        Ok(())
+    }
+
+    /// V5 Explicit Convoy-Gated Inter-Nation Lend-Lease Actions (`ops [B] u8`, `0=noop`, `1..=12=send eq/convoys`)!
+    fn apply_lend_lease_actions<'py>(
+        &mut self,
+        country: u8,
+        ops: PyReadonlyArray1<'py, u8>,
+    ) -> PyResult<()> {
+        let op_s = ops.as_slice()?;
+        for (i, env) in self.envs.iter_mut().enumerate() {
+            let op = op_s.get(i).copied().unwrap_or(0);
+            if op > 0 {
+                env.apply_lend_lease_op(country, op);
+            }
         }
         Ok(())
     }
@@ -986,8 +1116,11 @@ impl MeVecEnv {
                 b, b, nr
             )));
         }
-        let cid = (country as usize).min(1);
+        let cid = country as usize;
         for (i, env) in self.envs.iter_mut().enumerate() {
+            if cid >= env.num_nations {
+                continue;
+            }
             env.theater_directive[cid] = TheaterDirective {
                 grid_h: 16,
                 grid_w: 24,
@@ -1027,8 +1160,11 @@ impl MeVecEnv {
                 b, b, nr
             )));
         }
-        let cid = (country as usize).min(1);
+        let cid = country as usize;
         for (i, env) in self.envs.iter_mut().enumerate() {
+            if cid >= env.num_nations {
+                continue;
+            }
             let td = &mut env.theater_directive[cid];
             td.grid_h = 24;
             td.grid_w = 36;
@@ -1067,8 +1203,11 @@ impl MeVecEnv {
         let el = exp_line.as_slice()?;
         let so = sticky_op.as_slice()?;
         let dp = design_op.as_slice()?;
-        let cid = (country as usize).min(1);
+        let cid = country as usize;
         for (i, env) in self.envs.iter_mut().enumerate() {
+            if cid >= env.num_nations || env.diplomacy.nation_capitulated[cid] {
+                continue;
+            }
             let li = (el.get(i).copied().unwrap_or(0) as usize).min(me_sim::designer::MAX_PROD_LINES - 1);
             if env.sticky_prod[cid].lines[li].active {
                 env.sticky_prod[cid].expansion_line = li as u8;
@@ -1304,14 +1443,31 @@ impl MeVecEnv {
     }
 
     /// Fast-forward 1936->1939.8 Peace Buildup envs by `days` days (typically 14d per Layer 3 macro tick!).
-    /// Envs already at war are skipped untouched; returns `[B]` `war_active`, `reward_ger`, `reward_pol`.
-    #[pyo3(signature = (days=14))]
-    fn step_peace_days<'py>(&mut self, py: Python<'py>, days: u32) -> PyResult<Bound<'py, PyDict>> {
+    /// Envs already at war (or outside `env_indices` when specified) are skipped untouched.
+    #[pyo3(signature = (days=14, env_indices=None))]
+    fn step_peace_days<'py>(
+        &mut self,
+        py: Python<'py>,
+        days: u32,
+        env_indices: Option<Vec<usize>>,
+    ) -> PyResult<Bound<'py, PyDict>> {
+        let n_envs = self.envs.len();
+        let selected: Option<Vec<bool>> = env_indices.map(|idxs| {
+            let mut m = vec![false; n_envs];
+            for idx in idxs {
+                if idx < n_envs {
+                    m[idx] = true;
+                }
+            }
+            m
+        });
         let res: Vec<(f32, f32, u8)> = py.allow_threads(|| {
             self.envs
                 .par_iter_mut()
-                .map(|env| {
-                    if env.war_active || env.done {
+                .enumerate()
+                .map(|(i, env)| {
+                    let allowed = selected.as_ref().map_or(true, |m| m[i]);
+                    if !allowed || env.war_active || env.done {
                         (0.0, 0.0, if env.war_active { 1 } else { 0 })
                     } else {
                         let sr = env.step_macro_days(days);
@@ -1534,6 +1690,894 @@ impl MeVecEnv {
         });
         pack_mega_step_dict(py, results)
     }
+
+    /// V5 True 8-Nation / 3-Faction Multi-Nation Step!
+    /// - `actions [B, U]`, `sr_flags [B, U]`, `urgencies [B, U]`: merged per-unit commands (each unit belongs to 1 nation!)
+    /// - `bot_mask [B] u8`: bit `c == 1` -> nation `c` runs strict-FoW heuristic bot + macro archetype instead of RL actions
+    /// - `bot_archetypes [B, N] u8`: macro archetype (`0..5`) per nation when bit `c` is set in `bot_mask`
+    /// - `auto_reset`: if true, auto-reset finished envs (preserving `micro_budget` & `rl_controlled_mask`)!
+    #[pyo3(signature = (actions, sr_flags, urgencies, bot_mask, bot_archetypes, auto_reset=true))]
+    fn step_multi_nation<'py>(
+        &mut self,
+        py: Python<'py>,
+        actions: PyReadonlyArray2<'py, u8>,
+        sr_flags: PyReadonlyArray2<'py, u8>,
+        urgencies: PyReadonlyArray2<'py, f32>,
+        bot_mask: PyReadonlyArray1<'py, u8>,
+        bot_archetypes: PyReadonlyArray2<'py, u8>,
+        auto_reset: bool,
+    ) -> PyResult<Bound<'py, PyDict>> {
+        let b = self.envs.len();
+        let u = self.scenario.initial_units.len();
+        let nn = self.scenario.num_nations();
+        let act_s = actions.as_slice()?;
+        let sr_s = sr_flags.as_slice()?;
+        let urg_s = urgencies.as_slice()?;
+        let bm_s = bot_mask.as_slice()?;
+        let ba_s = bot_archetypes.as_slice()?;
+        if act_s.len() != b * u || sr_s.len() != b * u || urg_s.len() != b * u {
+            return Err(pyo3::exceptions::PyValueError::new_err(format!(
+                "Expected merged action/sr/urg shape [{}, {}]",
+                b, u
+            )));
+        }
+        if bm_s.len() != b || ba_s.len() < b * nn {
+            return Err(pyo3::exceptions::PyValueError::new_err(format!(
+                "Expected bot_mask [{}] and bot_archetypes [{}, {}]",
+                b, b, nn
+            )));
+        }
+
+        let step_h = self.step_hours;
+        let dr = self.domain_randomize;
+        let base_seed = self.seed_counter;
+        self.seed_counter += b as u64 * 41;
+        let ba_cols = bot_archetypes.shape()[1];
+
+        let (
+            fac_rew,
+            nat_rew,
+            dones,
+            winners,
+            win_facs,
+            ep_days,
+            ep_vp,
+            ep_enc,
+            ep_barb,
+            ep_usa,
+            ep_caps,
+            ep_libs,
+            ep_ll,
+            cur_hours,
+        ) = py.allow_threads(|| {
+            let mut fac_rew = vec![0.0f32; b * 3];
+            let mut nat_rew = vec![0.0f32; b * MAX_NATIONS];
+            let mut dones = vec![0u8; b];
+            let mut winners = vec![-1i8; b];
+            let mut win_facs = vec![-1i8; b];
+            let mut ep_days = vec![0u16; b];
+            let mut ep_vp = vec![0.0f32; b * 3];
+            let mut ep_enc = vec![0u16; b * 3];
+            let mut ep_barb = vec![0u8; b];
+            let mut ep_usa = vec![0u8; b];
+            let mut ep_caps = vec![0u8; b];
+            let mut ep_libs = vec![0u8; b];
+            let mut ep_ll = vec![0.0f32; b];
+            let mut cur_hours = vec![0u32; b];
+
+            let per_env: Vec<_> = self
+                .envs
+                .par_iter_mut()
+                .enumerate()
+                .map(|(i, env)| {
+                    let s = i * u;
+                    let bmask = bm_s[i];
+                    let is_8n = env.is_8nation;
+                    for c in 0..env.num_nations {
+                        if env.diplomacy.nation_capitulated[c] {
+                            continue;
+                        }
+                        let cid = c as CountryId;
+                        if (bmask & (1u8 << c)) != 0 {
+                            let arch = ba_s[i * ba_cols + c];
+                            if env.hour % 24 == 0 {
+                                let (bw, pw, rw) = compute_macro_archetype_policy(env, cid, arch);
+                                env.economy[c].set_macro_policy(bw, pw, rw);
+                                env.steer_sticky_lines_toward_weights(c);
+                                let cur_year = GrandSystemsState::current_year_float(&env.scenario.start_date, env.hour);
+                                let nat_war = env.diplomacy.is_nation_at_war(cid, env.war_active);
+                                let (g_mut, e_mut) = (&mut env.grand[c], &mut env.economy[c]);
+                                g_mut.auto_play_archetype(e_mut, cid, arch, nat_war, cur_year);
+                                let dec_order: &[u8] = if cid == NATION_GER {
+                                    &[7, 6, 4, 3, 8, 1, 2]
+                                } else if is_comintern_country(cid, env.is_8nation) {
+                                    &[7, 4, 5, 6, 3, 1, 2]
+                                } else {
+                                    &[5, 6, 4, 3, 1, 2]
+                                };
+                                for &act in dec_order {
+                                    if env.try_apply_real_decision(cid, act) {
+                                        break;
+                                    }
+                                }
+                            }
+                            let cmds = bot::compute_heuristic_commands_cached(env, cid);
+                            env.apply_commands(&cmds);
+                        } else {
+                            env.apply_dual_mode_actions(
+                                cid,
+                                &act_s[s..s + u],
+                                &sr_s[s..s + u],
+                                &urg_s[s..s + u],
+                            );
+                        }
+                    }
+                    let sr = env.step_hours(step_h);
+                    let fvps = env.faction_vp_held();
+                    let vp_r = [
+                        fvps[0] / env.faction_initial_vp[0].max(1.0),
+                        fvps[1] / env.faction_initial_vp[1].max(1.0),
+                        fvps[2] / env.faction_initial_vp[2].max(1.0),
+                    ];
+                    let enc = env.faction_enc_kills;
+                    let days = (env.hour / 24) as u16;
+                    let barb = if env.diplomacy.at_war[0][2] { 1u8 } else { 0u8 };
+                    let usa = if is_8n && env.diplomacy.nation_entered_war[NATION_USA as usize] { 1u8 } else { 0u8 };
+                    let mut cap_m = 0u8;
+                    let mut lib_m = 0u8;
+                    for c in 0..env.num_nations.min(8) {
+                        if env.diplomacy.nation_capitulated[c] { cap_m |= 1u8 << c; }
+                        if env.diplomacy.nation_liberated[c] { lib_m |= 1u8 << c; }
+                    }
+                    let ll_ic = env.major_mech.lend_lease_ic_delivered;
+                    let win_c: i8 = sr.winner.map_or(-1, |w| w as i8);
+                    let win_f: i8 = sr.winner.map_or(-1, |w| nation_faction(w, is_8n) as i8);
+                    let pre_reset_hour = env.hour;
+                    if sr.done && auto_reset {
+                        let mb = env.micro_budget;
+                        let rlm = env.rl_controlled_mask;
+                        env.reset(base_seed + i as u64 * 41, dr);
+                        env.micro_budget = mb;
+                        env.rl_controlled_mask = rlm;
+                    }
+                    (sr, win_c, win_f, days, vp_r, enc, barb, usa, cap_m, lib_m, ll_ic, pre_reset_hour)
+                })
+                .collect();
+
+            for (i, (sr, wc, wf, days, vp_r, enc, barb, usa, cap_m, lib_m, ll_ic, hr)) in per_env.into_iter().enumerate() {
+                fac_rew[i * 3..i * 3 + 3].copy_from_slice(&sr.faction_rewards);
+                nat_rew[i * MAX_NATIONS..(i + 1) * MAX_NATIONS].copy_from_slice(&sr.nation_rewards);
+                dones[i] = if sr.done { 1 } else { 0 };
+                winners[i] = wc;
+                win_facs[i] = wf;
+                ep_days[i] = days;
+                ep_vp[i * 3..i * 3 + 3].copy_from_slice(&vp_r);
+                ep_enc[i * 3..i * 3 + 3].copy_from_slice(&enc);
+                ep_barb[i] = barb;
+                ep_usa[i] = usa;
+                ep_caps[i] = cap_m;
+                ep_libs[i] = lib_m;
+                ep_ll[i] = ll_ic;
+                cur_hours[i] = hr;
+            }
+            (fac_rew, nat_rew, dones, winners, win_facs, ep_days, ep_vp, ep_enc, ep_barb, ep_usa, ep_caps, ep_libs, ep_ll, cur_hours)
+        });
+
+        let d = PyDict::new(py);
+        d.set_item("faction_rewards", PyArray1::from_vec(py, fac_rew).reshape([b, 3])?)?;
+        d.set_item("nation_rewards", PyArray1::from_vec(py, nat_rew).reshape([b, MAX_NATIONS])?)?;
+        d.set_item("done", PyArray1::from_vec(py, dones))?;
+        d.set_item("winner", PyArray1::from_vec(py, winners))?;
+        d.set_item("winner_faction", PyArray1::from_vec(py, win_facs))?;
+        d.set_item("ep_days", PyArray1::from_vec(py, ep_days))?;
+        d.set_item("ep_fac_vp_ratios", PyArray1::from_vec(py, ep_vp).reshape([b, 3])?)?;
+        d.set_item("ep_fac_enc_kills", PyArray1::from_vec(py, ep_enc).reshape([b, 3])?)?;
+        d.set_item("ep_barbarossa", PyArray1::from_vec(py, ep_barb))?;
+        d.set_item("ep_usa_entered", PyArray1::from_vec(py, ep_usa))?;
+        d.set_item("ep_caps_mask", PyArray1::from_vec(py, ep_caps))?;
+        d.set_item("ep_libs_mask", PyArray1::from_vec(py, ep_libs))?;
+        d.set_item("ep_lend_lease_ic", PyArray1::from_vec(py, ep_ll))?;
+        d.set_item("cur_hours", PyArray1::from_vec(py, cur_hours))?;
+        Ok(d)
+    }
+
+    /// Pool B Self-Played Fast-Forward (`1939.9 -> 1941.6` Barbarossa / `1941.12` USA Entry) in Rust!
+    /// Advances `env_indices` up to `days` days (stopping early when `hour >= target_hour` or `done`),
+    /// using live Battleplan directives (`use_battleplan=true`) or strict-FoW heuristic commanders + weekly macro!
+    #[pyo3(signature = (env_indices, days=660, target_hour=47232, use_battleplan=true))]
+    fn fast_forward_war_days<'py>(
+        &mut self,
+        py: Python<'py>,
+        env_indices: Vec<usize>,
+        days: u32,
+        target_hour: u32,
+        use_battleplan: bool,
+    ) -> PyResult<Bound<'py, PyDict>> {
+        let n_envs = self.envs.len();
+        let mut selected = vec![false; n_envs];
+        for idx in env_indices {
+            if idx < n_envs {
+                selected[idx] = true;
+            }
+        }
+        let u_len = self.scenario.initial_units.len();
+        let (hours_out, barb_out, done_out) = py.allow_threads(|| {
+            let zeros_u = vec![0u8; u_len];
+            let zeros_f = vec![0.0f32; u_len];
+            self.envs
+                .par_iter_mut()
+                .enumerate()
+                .for_each(|(i, env)| {
+                    if !selected[i] || env.done {
+                        return;
+                    }
+                    let saved_mb = env.micro_budget;
+                    if use_battleplan {
+                        env.micro_budget = [0.0; MAX_NATIONS];
+                    }
+                    for d_i in 0..days {
+                        if env.done || env.hour >= target_hour {
+                            break;
+                        }
+                        if !env.war_active {
+                            env.step_macro_days(1);
+                            continue;
+                        }
+                        let cur_year = GrandSystemsState::current_year_float(&env.scenario.start_date, env.hour);
+                        for c in 0..env.num_nations {
+                            if env.diplomacy.nation_capitulated[c] {
+                                continue;
+                            }
+                            let cid = c as CountryId;
+                            if d_i % 7 == 0 {
+                                let arch = if is_comintern_country(cid, env.is_8nation) { 5 } else { 0 };
+                                let (bw, pw, rw) = compute_macro_archetype_policy(env, cid, arch);
+                                env.economy[c].set_macro_policy(bw, pw, rw);
+                                env.steer_sticky_lines_toward_weights(c);
+                                let nat_war = env.diplomacy.is_nation_at_war(cid, env.war_active);
+                                let (g_mut, e_mut) = (&mut env.grand[c], &mut env.economy[c]);
+                                g_mut.auto_play_archetype(e_mut, cid, arch, nat_war, cur_year);
+                                let dec_order: &[u8] = if cid == NATION_GER {
+                                    &[7, 6, 4, 3, 8, 1, 2]
+                                } else if is_comintern_country(cid, env.is_8nation) {
+                                    &[7, 4, 5, 6, 3, 1, 2]
+                                } else {
+                                    &[5, 6, 4, 3, 1, 2]
+                                };
+                                for &act in dec_order {
+                                    if env.try_apply_real_decision(cid, act) {
+                                        break;
+                                    }
+                                }
+                            }
+                            if use_battleplan {
+                                env.apply_dual_mode_actions(cid, &zeros_u, &zeros_u, &zeros_f);
+                            } else {
+                                let cmds = bot::compute_heuristic_commands_cached(env, cid);
+                                env.apply_commands(&cmds);
+                            }
+                        }
+                        env.step_hours(24);
+                    }
+                    env.micro_budget = saved_mb;
+                });
+            let hrs: Vec<u32> = self.envs.iter().map(|e| e.hour).collect();
+            let brb: Vec<u8> = self.envs.iter().map(|e| if e.diplomacy.at_war[0][2] { 1 } else { 0 }).collect();
+            let dns: Vec<u8> = self.envs.iter().map(|e| if e.done { 1 } else { 0 }).collect();
+            (hrs, brb, dns)
+        });
+        let d = PyDict::new(py);
+        d.set_item("hour", PyArray1::from_vec(py, hours_out))?;
+        d.set_item("barbarossa_active", PyArray1::from_vec(py, barb_out))?;
+        d.set_item("done", PyArray1::from_vec(py, done_out))?;
+        Ok(d)
+    }
+
+    /// Export complete V5 8-Nation & 3-Faction Telemetry Dashboard across all envs!
+    fn get_v5_telemetry<'py>(&self, py: Python<'py>) -> PyResult<Bound<'py, PyDict>> {
+        let b = self.envs.len();
+        let mut civ = vec![0u32; b * MAX_NATIONS];
+        let mut mil = vec![0u32; b * MAX_NATIONS];
+        let mut dy = vec![0.0f32; b * MAX_NATIONS];
+        let mut ships = vec![0.0f32; b * MAX_NATIONS];
+        let mut divs = vec![0u16; b * MAX_NATIONS];
+        let mut foc = vec![0u8; b * MAX_NATIONS];
+        let mut tech = vec![0u8; b * MAX_NATIONS];
+        let mut ll_sent = vec![0.0f32; b * MAX_NATIONS];
+        let mut ll_recv = vec![0.0f32; b * MAX_NATIONS];
+        let mut cap = vec![0u8; b * MAX_NATIONS];
+        let mut lib = vec![0u8; b * MAX_NATIONS];
+        let mut entered = vec![0u8; b * MAX_NATIONS];
+        let mut cas = vec![0u32; b * MAX_NATIONS];
+        let mut fac_vp = vec![0.0f32; b * 3];
+        let mut fac_conv = vec![0.0f32; b * 3];
+        let mut fac_enc = vec![0u16; b * 3];
+        let mut barb = vec![0u8; b];
+        let mut cur_year = vec![0.0f32; b];
+
+        for (i, e) in self.envs.iter().enumerate() {
+            let base = i * MAX_NATIONS;
+            let mut dcnt = [0u16; MAX_NATIONS];
+            for u in &e.units {
+                if u.alive && (u.country as usize) < MAX_NATIONS {
+                    dcnt[u.country as usize] += 1;
+                }
+            }
+            for c in 0..e.num_nations.min(MAX_NATIONS) {
+                civ[base + c] = e.economy[c].civ_factories;
+                mil[base + c] = e.economy[c].mil_factories;
+                dy[base + c] = e.naval.dockyards[c];
+                ships[base + c] = e.naval.total_ships(c);
+                divs[base + c] = dcnt[c];
+                foc[base + c] = e.grand[c].focus_done_mask.count_ones() as u8;
+                tech[base + c] = e.grand[c].tech_done_mask.count_ones() as u8;
+                ll_sent[base + c] = e.major_mech.lend_lease_sent_ic[c];
+                ll_recv[base + c] = e.major_mech.lend_lease_recv_ic[c];
+                cap[base + c] = if e.diplomacy.nation_capitulated[c] { 1 } else { 0 };
+                lib[base + c] = if e.diplomacy.nation_liberated[c] { 1 } else { 0 };
+                entered[base + c] = if e.diplomacy.nation_entered_war[c] { 1 } else { 0 };
+                cas[base + c] = e.nation_casualties[c];
+            }
+            let fv = e.faction_vp_held();
+            for f in 0..3 {
+                fac_vp[i * 3 + f] = fv[f] / e.faction_initial_vp[f].max(1.0);
+                fac_conv[i * 3 + f] = e.naval.faction_convoy_eff[f];
+                fac_enc[i * 3 + f] = e.faction_enc_kills[f];
+            }
+            barb[i] = if e.diplomacy.at_war[0][2] { 1 } else { 0 };
+            cur_year[i] = GrandSystemsState::current_year_float(&e.scenario.start_date, e.hour);
+        }
+
+        let d = PyDict::new(py);
+        d.set_item("civ", PyArray1::from_vec(py, civ).reshape([b, MAX_NATIONS])?)?;
+        d.set_item("mil", PyArray1::from_vec(py, mil).reshape([b, MAX_NATIONS])?)?;
+        d.set_item("dockyards", PyArray1::from_vec(py, dy).reshape([b, MAX_NATIONS])?)?;
+        d.set_item("ships", PyArray1::from_vec(py, ships).reshape([b, MAX_NATIONS])?)?;
+        d.set_item("divs", PyArray1::from_vec(py, divs).reshape([b, MAX_NATIONS])?)?;
+        d.set_item("focuses", PyArray1::from_vec(py, foc).reshape([b, MAX_NATIONS])?)?;
+        d.set_item("techs", PyArray1::from_vec(py, tech).reshape([b, MAX_NATIONS])?)?;
+        d.set_item("lend_lease_sent", PyArray1::from_vec(py, ll_sent).reshape([b, MAX_NATIONS])?)?;
+        d.set_item("lend_lease_recv", PyArray1::from_vec(py, ll_recv).reshape([b, MAX_NATIONS])?)?;
+        d.set_item("capitulated", PyArray1::from_vec(py, cap).reshape([b, MAX_NATIONS])?)?;
+        d.set_item("liberated", PyArray1::from_vec(py, lib).reshape([b, MAX_NATIONS])?)?;
+        d.set_item("entered_war", PyArray1::from_vec(py, entered).reshape([b, MAX_NATIONS])?)?;
+        d.set_item("casualties", PyArray1::from_vec(py, cas).reshape([b, MAX_NATIONS])?)?;
+        d.set_item("fac_vp_ratio", PyArray1::from_vec(py, fac_vp).reshape([b, 3])?)?;
+        d.set_item("fac_convoy_eff", PyArray1::from_vec(py, fac_conv).reshape([b, 3])?)?;
+        d.set_item("fac_enc_kills", PyArray1::from_vec(py, fac_enc).reshape([b, 3])?)?;
+        d.set_item("barbarossa_active", PyArray1::from_vec(py, barb))?;
+        d.set_item("cur_year", PyArray1::from_vec(py, cur_year))?;
+        Ok(d)
+    }
+
+    /// Turbo V5 Batched Single-Call FFI: apply ALL 8 nations' Layer 3 actions in parallel via Rayon (1 call vs 40!).
+    /// Shapes follow `[N*B, ...]` (`c*B + i`), with `skip_mask` skipping nations controlled by bots.
+    /// When `only_peace=true`, envs already at war (`env.war_active`) are skipped untouched (prevents frozen-tick MIL churn!).
+    #[allow(clippy::too_many_arguments)]
+    #[pyo3(signature = (macro_vec, focus_ids, tech_ids, decision_ids, exp_lines, sticky_ops, design_ops, m2_ops, m3_ops, ll_ops, skip_mask, only_peace=false))]
+    fn apply_l3_all_nations<'py>(
+        &mut self,
+        py: Python<'py>,
+        macro_vec: PyReadonlyArray2<'py, f32>,
+        focus_ids: PyReadonlyArray1<'py, u8>,
+        tech_ids: PyReadonlyArray1<'py, u8>,
+        decision_ids: PyReadonlyArray1<'py, u8>,
+        exp_lines: PyReadonlyArray1<'py, u8>,
+        sticky_ops: PyReadonlyArray1<'py, u8>,
+        design_ops: PyReadonlyArray1<'py, u8>,
+        m2_ops: PyReadonlyArray2<'py, u8>,
+        m3_ops: PyReadonlyArray2<'py, u8>,
+        ll_ops: PyReadonlyArray1<'py, u8>,
+        skip_mask: u8,
+        only_peace: bool,
+    ) -> PyResult<()> {
+        let b = self.envs.len();
+        let nn = self.scenario.num_nations();
+        let mv = macro_vec.as_slice()?;
+        let fa = focus_ids.as_slice()?;
+        let ta = tech_ids.as_slice()?;
+        let da = decision_ids.as_slice()?;
+        let ex = exp_lines.as_slice()?;
+        let so = sticky_ops.as_slice()?;
+        let ds = design_ops.as_slice()?;
+        let m2 = m2_ops.as_slice()?;
+        let m3 = m3_ops.as_slice()?;
+        let ll = ll_ops.as_slice()?;
+        let nb = nn * b;
+        if mv.len() != nb * MACRO_CONT_DIM || fa.len() != nb || m2.len() != nb * 4 || m3.len() != nb * 2 || ll.len() != nb {
+            return Err(pyo3::exceptions::PyValueError::new_err("Invalid apply_l3_all_nations tensor shapes"));
+        }
+        py.allow_threads(|| {
+            self.envs.par_iter_mut().enumerate().for_each(|(i, env)| {
+                if only_peace && env.war_active {
+                    return;
+                }
+                let cur_year = GrandSystemsState::current_year_float(&env.scenario.start_date, env.hour);
+                for c in 0..env.num_nations.min(nn) {
+                    if (skip_mask & (1u8 << c)) != 0 || env.diplomacy.nation_capitulated[c] {
+                        continue;
+                    }
+                    let idx = c * b + i;
+                    let country = c as CountryId;
+                    let row = &mv[idx * MACRO_CONT_DIM..(idx + 1) * MACRO_CONT_DIM];
+                    env.economy[c].set_macro_policy(
+                        [row[0], row[1], row[2], row[3], row[4], row[5]],
+                        [row[6], row[7], row[8], row[9], row[10], row[11], row[12], row[13]],
+                        [row[14], row[15], row[16]],
+                    );
+                    env.steer_sticky_lines_toward_weights(c);
+                    let nation_war = env.diplomacy.is_nation_at_war(country, env.war_active);
+                    {
+                        let (g_mut, e_mut) = (&mut env.grand[c], &mut env.economy[c]);
+                        g_mut.try_select_focus(country, fa[idx], nation_war, cur_year);
+                        g_mut.try_select_research(ta[idx]);
+                        g_mut.try_enact_decision_v5(e_mut, country, da[idx], nation_war, env.is_8nation);
+                    }
+                    let li = (ex[idx] as usize).min(me_sim::designer::MAX_PROD_LINES - 1);
+                    if env.sticky_prod[c].lines[li].active {
+                        env.sticky_prod[c].expansion_line = li as u8;
+                    }
+                    let sop = so[idx];
+                    if (1..=10).contains(&sop) {
+                        let target_l = sop - 1;
+                        let donor = env.sticky_prod[c]
+                            .lines
+                            .iter()
+                            .enumerate()
+                            .filter(|&(j, l)| j as u8 != target_l && l.active && l.assigned_mils >= 4)
+                            .max_by_key(|(_, l)| l.assigned_mils)
+                            .map(|(j, _)| j as u8);
+                        if let Some(from_l) = donor {
+                            let eb = env.grand[c].prod_eff_base();
+                            let ec = env.grand[c].prod_eff_cap();
+                            env.sticky_prod[c].transfer_mils(from_l, target_l, 5, eb, ec);
+                        }
+                    } else if (11..=20).contains(&sop) {
+                        let target_l = sop - 11;
+                        let eq = env.sticky_prod[c].lines[target_l as usize].equip_type;
+                        let tier = env.latest_tech_tier_for_equip(c, eq);
+                        env.sticky_prod[c].upgrade_or_open_line(target_l, eq, tier, &env.grand[c]);
+                    }
+                    let dop = ds[idx];
+                    if dop > 0 && env.grand[c].army_xp >= 10.0 {
+                        let n_tmpl = env.designer[c].templates.len();
+                        if n_tmpl >= 2 {
+                            let slot = if dop % 2 == 0 { (n_tmpl - 1) as u8 } else { (n_tmpl - 2) as u8 };
+                            if dop <= 14 {
+                                env.designer[c].try_mutate(&mut env.grand[c], slot, 0, dop - 1);
+                            } else if dop <= 22 {
+                                env.designer[c].try_mutate(&mut env.grand[c], slot, 2, dop - 15);
+                            }
+                        }
+                    }
+                    let m2b = idx * 4;
+                    env.apply_m2_rl_actions(country, m2[m2b], m2[m2b + 1], m2[m2b + 2], m2[m2b + 3]);
+                    let m3b = idx * 2;
+                    env.apply_m3_rl_actions(country, m3[m3b], m3[m3b + 1]);
+                    if ll[idx] > 0 {
+                        env.apply_lend_lease_op(country, ll[idx]);
+                    }
+                }
+            });
+        });
+        Ok(())
+    }
+
+    /// Turbo V5 Batched Single-Call FFI: apply ALL 8 nations' Layer 2 `24x36x4` directives in parallel (1 call vs 8!).
+    /// `dir_maps`: `[B, N, 3456]` (`4 * 864`), `air_prios`: `[B, N, R]`, `cp_acts`: `[B, N, 6]`.
+    fn apply_l2_all_nations<'py>(
+        &mut self,
+        py: Python<'py>,
+        dir_maps: PyReadonlyArray3<'py, f32>,
+        air_prios: PyReadonlyArray3<'py, f32>,
+        cp_acts: PyReadonlyArray3<'py, u8>,
+        skip_mask: u8,
+    ) -> PyResult<()> {
+        let b = self.envs.len();
+        let nn = self.scenario.num_nations();
+        let nr = self.scenario.regions.len();
+        let dm = dir_maps.as_slice()?;
+        let ap = air_prios.as_slice()?;
+        let cp = cp_acts.as_slice()?;
+        if dm.len() != b * nn * 3456 || ap.len() != b * nn * nr || cp.len() != b * nn * 6 {
+            return Err(pyo3::exceptions::PyValueError::new_err("Invalid apply_l2_all_nations tensor shapes"));
+        }
+        py.allow_threads(|| {
+            self.envs.par_iter_mut().enumerate().for_each(|(i, env)| {
+                for c in 0..env.num_nations.min(nn) {
+                    if (skip_mask & (1u8 << c)) != 0 {
+                        continue;
+                    }
+                    let base_d = (i * nn + c) * 3456;
+                    let td = &mut env.theater_directive[c];
+                    td.grid_h = 24;
+                    td.grid_w = 36;
+                    td.offensive_map.clear();
+                    td.offensive_map.extend_from_slice(&dm[base_d..base_d + 864]);
+                    td.defensive_map.clear();
+                    td.defensive_map.extend_from_slice(&dm[base_d + 864..base_d + 1728]);
+                    td.armor_map.clear();
+                    td.armor_map.extend_from_slice(&dm[base_d + 1728..base_d + 2592]);
+                    td.spec_map.clear();
+                    td.spec_map.extend_from_slice(&dm[base_d + 2592..base_d + 3456]);
+                    let base_a = (i * nn + c) * nr;
+                    env.air_region_priority[c].copy_from_slice(&ap[base_a..base_a + nr]);
+                    let base_c = (i * nn + c) * 6;
+                    for aid in 0..6 {
+                        let ab = cp[base_c + aid];
+                        if ab > 0 && ab <= 4 {
+                            env.command[c].try_activate_ability(aid as u8, ab - 1);
+                        }
+                    }
+                }
+            });
+        });
+        Ok(())
+    }
+
+    /// Zero-Alloc Pinned-Buffer Direct Write for `compact_v5` (eliminates 14 per-step heap allocs + enables 0.77ms PCIe DMA!).
+    #[allow(clippy::too_many_arguments)]
+    fn write_compact_v5_into<'py>(
+        &self,
+        py: Python<'py>,
+        mut controllers: PyReadwriteArray2<'py, u8>,
+        mut prov_supply: PyReadwriteArray2<'py, u8>,
+        mut prov_encircled: PyReadwriteArray2<'py, u8>,
+        mut fog_visible: PyReadwriteArray3<'py, u8>,
+        mut fog_known_ctrl: PyReadwriteArray3<'py, u8>,
+        mut belief_str: PyReadwriteArray3<'py, u8>,
+        mut belief_arm_age: PyReadwriteArray3<'py, u8>,
+        mut reg_air_weather: PyReadwriteArray3<'py, f32>,
+        mut env_scalars: PyReadwriteArray2<'py, f32>,
+        mut nation_flags: PyReadwriteArray2<'py, u8>,
+        mut doctrine_modes: PyReadwriteArray2<'py, u8>,
+        mut unit_provs: PyReadwriteArray2<'py, i32>,
+        mut unit_base: PyReadwriteArray3<'py, f32>,
+        mut unit_meta: PyReadwriteArray3<'py, u8>,
+    ) -> PyResult<()> {
+        let n = self.scenario.provinces.len();
+        let r = self.scenario.regions.len();
+        let u = self.scenario.initial_units.len();
+        let ctrl_s = controllers.as_slice_mut()?;
+        let sup_s = prov_supply.as_slice_mut()?;
+        let enc_s = prov_encircled.as_slice_mut()?;
+        let fvis_s = fog_visible.as_slice_mut()?;
+        let fkctrl_s = fog_known_ctrl.as_slice_mut()?;
+        let bstr_s = belief_str.as_slice_mut()?;
+        let baa_s = belief_arm_age.as_slice_mut()?;
+        let raw_s = reg_air_weather.as_slice_mut()?;
+        let esc_s = env_scalars.as_slice_mut()?;
+        let nf_s = nation_flags.as_slice_mut()?;
+        let dm_s = doctrine_modes.as_slice_mut()?;
+        let up_s = unit_provs.as_slice_mut()?;
+        let ub_s = unit_base.as_slice_mut()?;
+        let um_s = unit_meta.as_slice_mut()?;
+
+        py.allow_threads(|| {
+            fill_compact_v5_slices(
+                &self.envs, n, r, u,
+                ctrl_s, sup_s, enc_s, fvis_s, fkctrl_s, bstr_s, baa_s,
+                raw_s, esc_s, nf_s, dm_s, up_s, ub_s, um_s,
+            );
+        });
+        Ok(())
+    }
+}
+
+#[allow(clippy::too_many_arguments)]
+fn fill_compact_v5_slices(
+    sims: &[SimState],
+    n: usize,
+    r: usize,
+    u: usize,
+    controllers: &mut [u8],
+    prov_supply: &mut [u8],
+    prov_encircled: &mut [u8],
+    fog_visible: &mut [u8],
+    fog_known_ctrl: &mut [u8],
+    belief_str: &mut [u8],
+    belief_arm_age: &mut [u8],
+    reg_air_weather: &mut [f32],
+    env_scalars: &mut [f32],
+    nation_flags: &mut [u8],
+    doctrine_modes: &mut [u8],
+    unit_provs: &mut [i32],
+    unit_base: &mut [f32],
+    unit_meta: &mut [u8],
+) {
+    controllers
+        .par_chunks_mut(n)
+        .zip(prov_supply.par_chunks_mut(n))
+        .zip(prov_encircled.par_chunks_mut(n))
+        .zip(fog_visible.par_chunks_mut(3 * n))
+        .zip(fog_known_ctrl.par_chunks_mut(3 * n))
+        .zip(belief_str.par_chunks_mut(3 * n))
+        .zip(belief_arm_age.par_chunks_mut(3 * n))
+        .zip(reg_air_weather.par_chunks_mut(r * 3))
+        .zip(env_scalars.par_chunks_mut(12))
+        .zip(nation_flags.par_chunks_mut(MAX_NATIONS))
+        .zip(doctrine_modes.par_chunks_mut(MAX_NATIONS))
+        .zip(unit_provs.par_chunks_mut(u))
+        .zip(unit_base.par_chunks_mut(u * 12))
+        .zip(unit_meta.par_chunks_mut(u * 4))
+        .enumerate()
+        .for_each(
+            |(i, (((((((((((((ctrl, sup), enc), fvis), fkctrl), bstr), baa), raw), esc), nf), dm), up), ub), um))| {
+                let env = &sims[i];
+                ctrl.copy_from_slice(&env.controllers);
+                for j in 0..n {
+                    sup[j] = (env.prov_supply_ratio[j].clamp(0.0, 1.0) * 255.0) as u8;
+                    enc[j] = if env.prov_encircled[j] { 1 } else { 0 };
+                }
+                for f in 0..3 {
+                    let fg = &env.fog[f];
+                    let off = f * n;
+                    fvis[off..off + n].copy_from_slice(&fg.visible);
+                    fkctrl[off..off + n].copy_from_slice(&fg.known_controller);
+                    for j in 0..n {
+                        bstr[off + j] = ((fg.belief_enemy_strength[j] / 1200.0).clamp(0.0, 1.0) * 255.0) as u8;
+                        let a = ((fg.belief_enemy_armor[j] / 6.0).clamp(0.0, 1.0) * 15.0) as u8;
+                        let h = (fg.hours_since_seen[j] / 16).min(15) as u8;
+                        baa[off + j] = (a << 4) | h;
+                    }
+                }
+                for (ri, rs) in env.regions.iter().enumerate() {
+                    raw[ri * 3] = rs.ger_air_sup;
+                    raw[ri * 3 + 1] = rs.comintern_air_sup;
+                    raw[ri * 3 + 2] = rs.weather as f32 / 3.0;
+                }
+                let cur_year = GrandSystemsState::current_year_float(&env.scenario.start_date, env.hour);
+                esc[0] = env.hour as f32;
+                esc[1] = env.fog[0].army_intel;
+                esc[2] = env.fog[1].army_intel;
+                esc[3] = env.fog[2].army_intel;
+                esc[4] = if env.war_active { 1.0 } else { 0.0 };
+                esc[5] = if env.diplomacy.at_war[0][1] { 1.0 } else { 0.0 };
+                esc[6] = if env.diplomacy.at_war[0][2] { 1.0 } else { 0.0 };
+                esc[7] = if env.diplomacy.at_war[1][2] { 1.0 } else { 0.0 };
+                esc[8] = if env.is_8nation && env.diplomacy.nation_entered_war[NATION_USA as usize] { 1.0 } else { 0.0 };
+                esc[9] = if env.is_8nation { 1.0 } else { 0.0 };
+                esc[10] = env.scenario.max_days as f32;
+                esc[11] = cur_year;
+
+                for c in 0..MAX_NATIONS {
+                    let mut fl = 0u8;
+                    if c < env.num_nations {
+                        if !env.diplomacy.nation_capitulated[c] { fl |= 1; }
+                        if env.diplomacy.nation_entered_war[c] { fl |= 2; }
+                        if env.diplomacy.is_nation_at_war(c as CountryId, env.war_active) { fl |= 4; }
+                        if env.diplomacy.nation_liberated[c] { fl |= 8; }
+                    }
+                    nf[c] = fl;
+                    dm[c] = env.doctrine_mode[c];
+                }
+
+                for (uid, unit) in env.units.iter().enumerate() {
+                    up[uid] = unit.prov as i32;
+                    let mb = uid * 4;
+                    um[mb] = unit.country;
+                    let active = unit.alive && !unit.retreating;
+                    um[mb + 1] = if active { 1 } else { 0 };
+                    um[mb + 3] = if unit.alive { 1 } else { 0 };
+                    let mut slot = 0u8;
+                    if active {
+                        if let Some(tp) = unit.target_prov {
+                            if let Some(k) = env.scenario.neighbors(unit.prov).iter().position(|e| e.to == tp) {
+                                slot = (k + 1) as u8;
+                            }
+                        }
+                    }
+                    um[mb + 2] = slot;
+
+                    let fb = uid * 12;
+                    if unit.alive {
+                        let uc = (unit.country as usize).min(MAX_NATIONS - 1);
+                        let t = &env.designer[uc].templates[unit.template_id as usize];
+                        ub[fb] = unit.org / t.max_org.max(1.0);
+                        ub[fb + 1] = unit.hp / t.max_hp.max(1.0);
+                        ub[fb + 2] = unit.supply_ratio;
+                        ub[fb + 3] = if unit.encircled { 1.0 } else { 0.0 };
+                        ub[fb + 4] = if t.is_armor { 1.0 } else { 0.0 };
+                        ub[fb + 5] = if t.is_motorized { 1.0 } else { 0.0 };
+                        ub[fb + 6] = t.speed_kmh / 12.0;
+                        ub[fb + 7] = (t.soft_attack + t.breakthrough) / 250.0;
+                        ub[fb + 8] = unit.entrenchment / 10.0;
+                        ub[fb + 9] = unit.planning / 0.30;
+                        ub[fb + 10] = if unit.target_prov.is_some() { 1.0 } else { 0.0 };
+                        ub[fb + 11] = unit.move_progress.clamp(0.0, 1.0);
+                    } else {
+                        ub[fb..fb + 12].fill(0.0);
+                    }
+                }
+            },
+        );
+}
+
+fn pack_compact_v5_from_sims<'py>(
+    py: Python<'py>,
+    scenario: &TheaterScenario,
+    sims: &[SimState],
+) -> PyResult<Bound<'py, PyDict>> {
+    let b = sims.len();
+    let n = scenario.provinces.len();
+    let r = scenario.regions.len();
+    let u = scenario.initial_units.len();
+
+    let (
+        controllers,
+        prov_supply,
+        prov_encircled,
+        fog_visible,
+        fog_known_ctrl,
+        belief_str,
+        belief_arm_age,
+        reg_air_weather,
+        env_scalars,
+        nation_flags,
+        doctrine_modes,
+        unit_provs,
+        unit_base,
+        unit_meta,
+    ) = py.allow_threads(|| {
+        let mut controllers = vec![0u8; b * n];
+        let mut prov_supply = vec![0u8; b * n];
+        let mut prov_encircled = vec![0u8; b * n];
+        let mut fog_visible = vec![0u8; b * 3 * n];
+        let mut fog_known_ctrl = vec![0u8; b * 3 * n];
+        let mut belief_str = vec![0u8; b * 3 * n];
+        let mut belief_arm_age = vec![0u8; b * 3 * n];
+        let mut reg_air_weather = vec![0.0f32; b * r * 3];
+        let mut env_scalars = vec![0.0f32; b * 12];
+        let mut nation_flags = vec![0u8; b * MAX_NATIONS];
+        let mut doctrine_modes = vec![0u8; b * MAX_NATIONS];
+        let mut unit_provs = vec![0i32; b * u];
+        let mut unit_base = vec![0.0f32; b * u * 12];
+        let mut unit_meta = vec![0u8; b * u * 4];
+
+        controllers
+            .par_chunks_mut(n)
+            .zip(prov_supply.par_chunks_mut(n))
+            .zip(prov_encircled.par_chunks_mut(n))
+            .zip(fog_visible.par_chunks_mut(3 * n))
+            .zip(fog_known_ctrl.par_chunks_mut(3 * n))
+            .zip(belief_str.par_chunks_mut(3 * n))
+            .zip(belief_arm_age.par_chunks_mut(3 * n))
+            .zip(reg_air_weather.par_chunks_mut(r * 3))
+            .zip(env_scalars.par_chunks_mut(12))
+            .zip(nation_flags.par_chunks_mut(MAX_NATIONS))
+            .zip(doctrine_modes.par_chunks_mut(MAX_NATIONS))
+            .zip(unit_provs.par_chunks_mut(u))
+            .zip(unit_base.par_chunks_mut(u * 12))
+            .zip(unit_meta.par_chunks_mut(u * 4))
+            .enumerate()
+            .for_each(
+                |(i, (((((((((((((ctrl, sup), enc), fvis), fkctrl), bstr), baa), raw), esc), nf), dm), up), ub), um))| {
+                    let env = &sims[i];
+                    ctrl.copy_from_slice(&env.controllers);
+                    for j in 0..n {
+                        sup[j] = (env.prov_supply_ratio[j].clamp(0.0, 1.0) * 255.0) as u8;
+                        enc[j] = if env.prov_encircled[j] { 1 } else { 0 };
+                    }
+                    for f in 0..3 {
+                        let fg = &env.fog[f];
+                        let off = f * n;
+                        fvis[off..off + n].copy_from_slice(&fg.visible);
+                        fkctrl[off..off + n].copy_from_slice(&fg.known_controller);
+                        for j in 0..n {
+                            bstr[off + j] = ((fg.belief_enemy_strength[j] / 1200.0).clamp(0.0, 1.0) * 255.0) as u8;
+                            let a = ((fg.belief_enemy_armor[j] / 6.0).clamp(0.0, 1.0) * 15.0) as u8;
+                            let h = (fg.hours_since_seen[j] / 16).min(15) as u8;
+                            baa[off + j] = (a << 4) | h;
+                        }
+                    }
+                    for (ri, rs) in env.regions.iter().enumerate() {
+                        raw[ri * 3] = rs.ger_air_sup;
+                        raw[ri * 3 + 1] = rs.comintern_air_sup;
+                        raw[ri * 3 + 2] = rs.weather as f32 / 3.0;
+                    }
+                    let cur_year = GrandSystemsState::current_year_float(&env.scenario.start_date, env.hour);
+                    esc[0] = env.hour as f32;
+                    esc[1] = env.fog[0].army_intel;
+                    esc[2] = env.fog[1].army_intel;
+                    esc[3] = env.fog[2].army_intel;
+                    esc[4] = if env.war_active { 1.0 } else { 0.0 };
+                    esc[5] = if env.diplomacy.at_war[0][1] { 1.0 } else { 0.0 };
+                    esc[6] = if env.diplomacy.at_war[0][2] { 1.0 } else { 0.0 };
+                    esc[7] = if env.diplomacy.at_war[1][2] { 1.0 } else { 0.0 };
+                    esc[8] = if env.is_8nation && env.diplomacy.nation_entered_war[NATION_USA as usize] { 1.0 } else { 0.0 };
+                    esc[9] = if env.is_8nation { 1.0 } else { 0.0 };
+                    esc[10] = env.scenario.max_days as f32;
+                    esc[11] = cur_year;
+
+                    for c in 0..MAX_NATIONS {
+                        let mut fl = 0u8;
+                        if c < env.num_nations {
+                            if !env.diplomacy.nation_capitulated[c] { fl |= 1; }
+                            if env.diplomacy.nation_entered_war[c] { fl |= 2; }
+                            if env.diplomacy.is_nation_at_war(c as CountryId, env.war_active) { fl |= 4; }
+                            if env.diplomacy.nation_liberated[c] { fl |= 8; }
+                        }
+                        nf[c] = fl;
+                        dm[c] = env.doctrine_mode[c];
+                    }
+
+                    for (uid, unit) in env.units.iter().enumerate() {
+                        up[uid] = unit.prov as i32;
+                        let mb = uid * 4;
+                        um[mb] = unit.country;
+                        let active = unit.alive && !unit.retreating;
+                        um[mb + 1] = if active { 1 } else { 0 };
+                        um[mb + 3] = if unit.alive { 1 } else { 0 };
+                        let mut slot = 0u8;
+                        if active {
+                            if let Some(tp) = unit.target_prov {
+                                if let Some(k) = env
+                                    .scenario
+                                    .neighbors(unit.prov)
+                                    .iter()
+                                    .position(|e| e.to == tp)
+                                {
+                                    slot = (k + 1) as u8;
+                                }
+                            }
+                        }
+                        um[mb + 2] = slot;
+
+                        if unit.alive {
+                            let uc = (unit.country as usize).min(MAX_NATIONS - 1);
+                            let t = &env.designer[uc].templates[unit.template_id as usize];
+                            let fb = uid * 12;
+                            ub[fb] = unit.org / t.max_org.max(1.0);
+                            ub[fb + 1] = unit.hp / t.max_hp.max(1.0);
+                            ub[fb + 2] = unit.supply_ratio;
+                            ub[fb + 3] = if unit.encircled { 1.0 } else { 0.0 };
+                            ub[fb + 4] = if t.is_armor { 1.0 } else { 0.0 };
+                            ub[fb + 5] = if t.is_motorized { 1.0 } else { 0.0 };
+                            ub[fb + 6] = t.speed_kmh / 12.0;
+                            ub[fb + 7] = (t.soft_attack + t.breakthrough) / 250.0;
+                            ub[fb + 8] = unit.entrenchment / 10.0;
+                            ub[fb + 9] = unit.planning / 0.30;
+                            ub[fb + 10] = if unit.target_prov.is_some() { 1.0 } else { 0.0 };
+                            ub[fb + 11] = unit.move_progress.clamp(0.0, 1.0);
+                        }
+                    }
+                },
+            );
+
+        (
+            controllers,
+            prov_supply,
+            prov_encircled,
+            fog_visible,
+            fog_known_ctrl,
+            belief_str,
+            belief_arm_age,
+            reg_air_weather,
+            env_scalars,
+            nation_flags,
+            doctrine_modes,
+            unit_provs,
+            unit_base,
+            unit_meta,
+        )
+    });
+
+    let dict = PyDict::new(py);
+    dict.set_item("controllers", PyArray1::from_vec(py, controllers).reshape([b, n])?)?;
+    dict.set_item("prov_supply", PyArray1::from_vec(py, prov_supply).reshape([b, n])?)?;
+    dict.set_item("prov_encircled", PyArray1::from_vec(py, prov_encircled).reshape([b, n])?)?;
+    dict.set_item("fog_visible", PyArray1::from_vec(py, fog_visible).reshape([b, 3, n])?)?;
+    dict.set_item("fog_known_ctrl", PyArray1::from_vec(py, fog_known_ctrl).reshape([b, 3, n])?)?;
+    dict.set_item("belief_str", PyArray1::from_vec(py, belief_str).reshape([b, 3, n])?)?;
+    dict.set_item("belief_arm_age", PyArray1::from_vec(py, belief_arm_age).reshape([b, 3, n])?)?;
+    dict.set_item("reg_air_weather", PyArray1::from_vec(py, reg_air_weather).reshape([b, r, 3])?)?;
+    dict.set_item("env_scalars", PyArray1::from_vec(py, env_scalars).reshape([b, 12])?)?;
+    dict.set_item("nation_flags", PyArray1::from_vec(py, nation_flags).reshape([b, MAX_NATIONS])?)?;
+    dict.set_item("doctrine_modes", PyArray1::from_vec(py, doctrine_modes).reshape([b, MAX_NATIONS])?)?;
+    dict.set_item("unit_provs", PyArray1::from_vec(py, unit_provs).reshape([b, u])?)?;
+    dict.set_item("unit_base", PyArray1::from_vec(py, unit_base).reshape([b, u, 12])?)?;
+    dict.set_item("unit_meta", PyArray1::from_vec(py, unit_meta).reshape([b, u, 4])?)?;
+    Ok(dict)
 }
 
 fn pack_compact_from_sims<'py>(
@@ -1659,10 +2703,11 @@ fn pack_compact_from_sims<'py>(
                         um[mb + 2] = slot;
 
                         if unit.alive {
-                            let t = &env.scenario.templates[unit.template_id as usize];
+                            let uc = (unit.country as usize).min(MAX_NATIONS - 1);
+                            let t = &env.designer[uc].templates[unit.template_id as usize];
                             let fb = uid * 12;
-                            ub[fb] = unit.org / t.max_org;
-                            ub[fb + 1] = unit.hp / t.max_hp;
+                            ub[fb] = unit.org / t.max_org.max(1.0);
+                            ub[fb + 1] = unit.hp / t.max_hp.max(1.0);
                             ub[fb + 2] = unit.supply_ratio;
                             ub[fb + 3] = if unit.encircled { 1.0 } else { 0.0 };
                             ub[fb + 4] = if t.is_armor { 1.0 } else { 0.0 };

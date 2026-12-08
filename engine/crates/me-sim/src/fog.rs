@@ -350,7 +350,8 @@ impl FogTracker {
         );
     }
 
-    /// Update strict Fog of War across `dt_hours` (`1` for hourly replay, `4` for batched RL steps).
+    /// Update strict Fog of War across `dt_hours` (`1` for hourly replay, `4/6` for batched RL steps).
+    /// Supports both legacy 2/3-faction (`is_8nation = false`) and V5 8-Nation shared-faction vision!
     #[allow(clippy::too_many_arguments)]
     pub fn update_dt(
         &mut self,
@@ -363,11 +364,52 @@ impl FogTracker {
         rng: &mut SmallRng,
         dt_hours: u16,
     ) {
+        self.update_dt_faction(
+            scenario,
+            controllers,
+            friendly_unit_provs,
+            active_combat_provs,
+            enemy_power,
+            enemy_armor,
+            rng,
+            dt_hours,
+            false,
+        );
+    }
+
+    /// Coalition-aware Fog of War update (`self.country` is Faction ID `0/1/2` in 8-nation mode, so allies share vision & radar!).
+    #[allow(clippy::too_many_arguments)]
+    pub fn update_dt_faction(
+        &mut self,
+        scenario: &TheaterScenario,
+        controllers: &[CountryId],
+        friendly_unit_provs: &[u16],
+        active_combat_provs: &[u16],
+        enemy_power: &[f32],
+        enemy_armor: &[f32],
+        rng: &mut SmallRng,
+        dt_hours: u16,
+        is_8nation: bool,
+    ) {
         let dt = dt_hours.max(1);
         let decay = if dt == 1 { 0.992f32 } else { 0.992f32.powi(dt as i32) };
         let n = controllers.len();
+        let fac = self.country;
+        let mut own_lut = [false; 32];
+        for c in 0..32u8 {
+            own_lut[c as usize] = if is_8nation {
+                nation_faction(c, true) == fac
+            } else {
+                c == fac
+            };
+        }
+        let is_own = |c: CountryId| -> bool {
+            let idx = c as usize;
+            idx < 32 && own_lut[idx]
+        };
+        self.known_controller.copy_from_slice(controllers);
         for i in 0..n {
-            self.visible[i] = if controllers[i] == self.country { 1 } else { 0 };
+            self.visible[i] = if is_own(controllers[i]) { 1 } else { 0 };
         }
         for &p in friendly_unit_provs {
             self.visible[p as usize] = 1;
@@ -375,9 +417,9 @@ impl FogTracker {
                 self.visible[e.to as usize] = 1;
             }
         }
-        // Precomputed O(covered) radar fog lift (uses live `radar_footprints` updated on Radar construction!)
+        // Precomputed O(covered) radar fog lift (shared across same-faction allies!)
         for (_, rep_p, _, covered) in &self.radar_footprints {
-            if controllers[*rep_p as usize] == self.country {
+            if is_own(controllers[*rep_p as usize]) {
                 for &cp in covered {
                     self.visible[cp as usize] = 1;
                 }
@@ -396,23 +438,24 @@ impl FogTracker {
         let armor_visible = self.army_intel >= 0.30;
 
         for i in 0..n {
-            self.known_controller[i] = controllers[i];
-            if controllers[i] == COUNTRY_NEUTRAL {
+            let ci = controllers[i];
+            if ci == COUNTRY_NEUTRAL {
                 self.belief_enemy_strength[i] = 0.0;
                 self.belief_enemy_armor[i] = 0.0;
                 continue;
             }
             if self.visible[i] == 1 {
-                if self.is_combat_tile[i] == 1 || controllers[i] == self.country {
-                    self.belief_enemy_strength[i] = enemy_power[i];
+                let ep = enemy_power[i];
+                if self.is_combat_tile[i] == 1 || is_own(ci) {
+                    self.belief_enemy_strength[i] = ep;
                     self.belief_enemy_armor[i] = enemy_armor[i];
-                } else if enemy_power[i] > 0.0 {
+                } else if ep > 0.0 {
                     let jitter = if noise_frac > 0.0 {
                         1.0 + rng.gen_range(-noise_frac..=noise_frac)
                     } else {
                         1.0
                     };
-                    let obs_pwr = (enemy_power[i] * jitter).max(1.0);
+                    let obs_pwr = (ep * jitter).max(1.0);
                     self.belief_enemy_strength[i] = if self.hours_since_seen[i] > 0 {
                         obs_pwr
                     } else {
@@ -431,16 +474,12 @@ impl FogTracker {
             } else {
                 self.hours_since_seen[i] = self.hours_since_seen[i].saturating_add(dt).min(720);
                 if self.belief_enemy_strength[i] > 0.0 {
-                    self.belief_enemy_strength[i] *= decay;
-                    if self.belief_enemy_strength[i] < 0.02 {
-                        self.belief_enemy_strength[i] = 0.0;
-                    }
+                    let ns = self.belief_enemy_strength[i] * decay;
+                    self.belief_enemy_strength[i] = if ns < 0.02 { 0.0 } else { ns };
                 }
                 if self.belief_enemy_armor[i] > 0.0 {
-                    self.belief_enemy_armor[i] *= decay;
-                    if self.belief_enemy_armor[i] < 0.01 {
-                        self.belief_enemy_armor[i] = 0.0;
-                    }
+                    let na = self.belief_enemy_armor[i] * decay;
+                    self.belief_enemy_armor[i] = if na < 0.01 { 0.0 } else { na };
                 }
             }
         }

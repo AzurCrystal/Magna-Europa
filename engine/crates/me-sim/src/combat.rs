@@ -56,7 +56,7 @@ impl CombatScratch {
         self.touched_combat_provs.clear();
     }
 
-    pub fn mark_active_combats(&mut self, combats: &[ActiveCombat], units: &[Division]) {
+    pub fn mark_active_combats(&mut self, combats: &[ActiveCombat], units: &[Division], is_8nation: bool) {
         self.clear_combat_flags();
         self.ensure_units(units.len());
         for c in combats {
@@ -66,7 +66,7 @@ impl CombatScratch {
                 self.touched_combat_provs.push(c.defender_prov);
             }
         }
-        // O(U) fast check for every division using O(1) `prov_has_combat` lookup first!
+        // O(U) fast check for every division using O(1) `prov_has_combat` lookup first (coalition-aware!)
         for (uid, u) in units.iter().enumerate() {
             if !u.alive {
                 self.unit_in_combat[uid] = 0;
@@ -77,7 +77,7 @@ impl CombatScratch {
             if !at_def && !at_tgt {
                 self.unit_in_combat[uid] = 0;
             } else {
-                self.unit_in_combat[uid] = if is_unit_in_combat(combats, uid as u16, u) { 1 } else { 0 };
+                self.unit_in_combat[uid] = if is_unit_in_combat_coalition(combats, u, is_8nation) { 1 } else { 0 };
             }
         }
     }
@@ -95,8 +95,9 @@ pub fn resolve_combats_hour(state: &mut SimState) {
         return;
     }
     let scenario = state.scenario.clone();
+    let is_8n = state.is_8nation;
     let mut finished_indices: Vec<usize> = Vec::new();
-    let mut retreat_events: Vec<(u16, u16)> = Vec::new(); // (unit_id, defender_prov)
+    let mut retreat_events: Vec<(u16, u16, u8)> = Vec::new(); // (unit_id, defender_prov, attacker_faction)
 
     // Build O(U) intrusive per-province unit & attacker lists in reverse order so iteration is exact 0..U-1!
     let n_u = state.units.len();
@@ -131,6 +132,16 @@ pub fn resolve_combats_hour(state: &mut SimState) {
     let mut def_ids: Vec<u16> = Vec::with_capacity(16);
     let mut att_provs: Vec<u16> = Vec::with_capacity(8);
 
+    // Precompute exact per-nation combat/M3/fuel modifiers ONCE per tick so coalition divisions use their OWN nation's tech & fuel!
+    let mut nat_mods = [crate::grand_systems::DerivedCombatMods::default(); MAX_NATIONS];
+    let mut nat_m3_cbt = [1.0f32; MAX_NATIONS];
+    let mut nat_fuel_mod = [1.0f32; MAX_NATIONS];
+    for c in 0..state.num_nations.min(MAX_NATIONS) {
+        nat_mods[c] = state.grand[c].derived_combat_mods(&state.economy[c]);
+        nat_m3_cbt[c] = state.major_mech.derived_bonus_mults(c as CountryId, is_8n).1;
+        nat_fuel_mod[c] = 0.35 + 0.65 * state.economy[c].fuel_ratio;
+    }
+
     for ci in 0..state.combats.len() {
         let def_prov = state.combats[ci].defender_prov;
         let att_country = state.combats[ci].attacker_country;
@@ -139,6 +150,8 @@ pub fn resolve_combats_hour(state: &mut SimState) {
             finished_indices.push(ci);
             continue;
         }
+        let att_fac = (nation_faction(att_country, is_8n) as usize).min(2);
+        let def_fac = (nation_faction(def_country, is_8n) as usize).min(2);
 
         att_ids.clear();
         def_ids.clear();
@@ -148,7 +161,7 @@ pub fn resolve_combats_hour(state: &mut SimState) {
         while cur_d != u16::MAX {
             let uid = cur_d as usize;
             let u = &state.units[uid];
-            if u.alive && !u.retreating && u.country == def_country && u.prov == def_prov {
+            if u.alive && !u.retreating && same_faction(u.country, def_country, is_8n) && u.prov == def_prov {
                 def_ids.push(cur_d);
             }
             cur_d = state.combat_scratch.unit_next_prov[uid];
@@ -157,7 +170,12 @@ pub fn resolve_combats_hour(state: &mut SimState) {
         while cur_a != u16::MAX {
             let uid = cur_a as usize;
             let u = &state.units[uid];
-            if u.alive && !u.retreating && u.country == att_country && u.target_prov == Some(def_prov) && u.org > 0.5 {
+            if u.alive
+                && !u.retreating
+                && same_faction(u.country, att_country, is_8n)
+                && u.target_prov == Some(def_prov)
+                && u.org > 0.5
+            {
                 if scenario.neighbors(u.prov).iter().any(|e| e.to == def_prov) {
                     att_ids.push(cur_a);
                     if !att_provs.contains(&u.prov) {
@@ -180,18 +198,23 @@ pub fn resolve_combats_hour(state: &mut SimState) {
 
         // 12-hour HOI4 combat tactic swap (`TACTIC_SWAP_FREQUENCEY = 12`)
         if state.combats[ci].hours_active % 12 == 0 {
-            let att_c = (att_country as usize).min(2);
-            let def_c = (def_country as usize).min(2);
-            let att_has_armor = att_ids
-                .iter()
-                .any(|&id| state.designer[att_c].templates[state.units[id as usize].template_id as usize].is_armor);
+            let att_has_armor = att_ids.iter().any(|&id| {
+                let u = &state.units[id as usize];
+                state.designer[(u.country as usize).min(MAX_NATIONS - 1)].templates[u.template_id as usize].is_armor
+            });
             let att_rec = att_ids
                 .iter()
-                .map(|&id| state.designer[att_c].templates[state.units[id as usize].template_id as usize].recon)
+                .map(|&id| {
+                    let u = &state.units[id as usize];
+                    state.designer[(u.country as usize).min(MAX_NATIONS - 1)].templates[u.template_id as usize].recon
+                })
                 .fold(0.0f32, f32::max);
             let def_rec = def_ids
                 .iter()
-                .map(|&id| state.designer[def_c].templates[state.units[id as usize].template_id as usize].recon)
+                .map(|&id| {
+                    let u = &state.units[id as usize];
+                    state.designer[(u.country as usize).min(MAX_NATIONS - 1)].templates[u.template_id as usize].recon
+                })
                 .fold(0.0f32, f32::max);
             let (at, dt) =
                 roll_combat_tactics(att_has_armor, att_rec, def_rec, terrain_type, &mut state.rng);
@@ -231,41 +254,38 @@ pub fn resolve_combats_hour(state: &mut SimState) {
             }
         }
 
-        // Fill initial front if newly started combat (using live DynamicTemplate combat_width!)
-        let att_c = (att_country as usize).min(2);
-        let def_c = (def_country as usize).min(2);
+        // Fill initial front if newly started combat (using each division's own nation DynamicTemplate!)
+        let att_c = (att_country as usize).min(MAX_NATIONS - 1);
+        let def_c = (def_country as usize).min(MAX_NATIONS - 1);
         let mut att_w: f32 = att_engaged
             .iter()
-            .map(|&id| state.designer[att_c].templates[state.units[id as usize].template_id as usize].combat_width)
+            .map(|&id| {
+                let u = &state.units[id as usize];
+                state.designer[(u.country as usize).min(MAX_NATIONS - 1)].templates[u.template_id as usize].combat_width
+            })
             .sum();
         let mut def_w: f32 = def_engaged
             .iter()
-            .map(|&id| state.designer[def_c].templates[state.units[id as usize].template_id as usize].combat_width)
+            .map(|&id| {
+                let u = &state.units[id as usize];
+                state.designer[(u.country as usize).min(MAX_NATIONS - 1)].templates[u.template_id as usize].combat_width
+            })
             .sum();
 
-        let att_mods = if (att_country as usize) < 3 {
-            state.grand[att_country as usize].derived_combat_mods(&state.economy[att_country as usize])
-        } else {
-            crate::grand_systems::DerivedCombatMods::default()
-        };
-        let def_mods = if (def_country as usize) < 3 {
-            state.grand[def_country as usize].derived_combat_mods(&state.economy[def_country as usize])
-        } else {
-            crate::grand_systems::DerivedCombatMods::default()
-        };
-        let att_m3_cbt = state.major_mech.derived_bonus_mults(att_country).1;
-        let def_m3_cbt = state.major_mech.derived_bonus_mults(def_country).1;
+        let att_mods = nat_mods[att_c];
+        let def_mods = nat_mods[def_c];
 
         let is_new = state.combats[ci].hours_active == 0;
         for uid in att_reserves {
-            let tmpl = &state.designer[att_c].templates[state.units[uid as usize].template_id as usize];
+            let uc = (state.units[uid as usize].country as usize).min(MAX_NATIONS - 1);
+            let tmpl = &state.designer[uc].templates[state.units[uid as usize].template_id as usize];
             let w = tmpl.combat_width;
             if att_w + w <= combat_width * 1.15 || att_engaged.is_empty() {
                 let reinforce_chance = if is_new {
                     1.0
                 } else {
                     let sup = state.units[uid as usize].supply_ratio;
-                    (0.06 + 0.04 * sup + att_mods.reinforce_rate_add + tmpl.reinforce_bonus).clamp(0.01, 0.30)
+                    (0.02 + 0.02 * sup + nat_mods[uc].reinforce_rate_add + tmpl.reinforce_bonus).clamp(0.01, 0.30)
                 };
                 if is_new || state.rng.gen::<f32>() < reinforce_chance {
                     att_engaged.push(uid);
@@ -274,14 +294,15 @@ pub fn resolve_combats_hour(state: &mut SimState) {
             }
         }
         for uid in def_reserves {
-            let tmpl = &state.designer[def_c].templates[state.units[uid as usize].template_id as usize];
+            let uc = (state.units[uid as usize].country as usize).min(MAX_NATIONS - 1);
+            let tmpl = &state.designer[uc].templates[state.units[uid as usize].template_id as usize];
             let w = tmpl.combat_width;
             if def_w + w <= combat_width * 1.15 || def_engaged.is_empty() {
                 let reinforce_chance = if is_new {
                     1.0
                 } else {
                     let sup = state.units[uid as usize].supply_ratio;
-                    (0.06 + 0.04 * sup + def_mods.reinforce_rate_add + tmpl.reinforce_bonus).clamp(0.01, 0.30)
+                    (0.02 + 0.02 * sup + nat_mods[uc].reinforce_rate_add + tmpl.reinforce_bonus).clamp(0.01, 0.30)
                 };
                 if is_new || state.rng.gen::<f32>() < reinforce_chance {
                     def_engaged.push(uid);
@@ -298,35 +319,47 @@ pub fn resolve_combats_hour(state: &mut SimState) {
         // Overstacking penalty: exact HOI4 COMBAT_OVER_WIDTH_PENALTY = -1.0 per %, max -0.33
         let att_over = ((att_w - combat_width).max(0.0) / combat_width).min(0.33);
         let def_over = ((def_w - combat_width).max(0.0) / combat_width).min(0.33);
-        // Live mutable physical fort level (dynamically constructed & damaged during battle!)
-        let fort_lvl = state.buildings.effective_fort(def_prov as usize) + def_mods.fort_extra_lvl;
-        if fort_lvl > 0.01 && !att_engaged.is_empty() {
+        // Live mutable physical fort level ONLY (no global magic forts!), with HOI4 multi-direction flanking (-1/extra dir, floor 1)
+        let raw_fort_lvl = state.buildings.effective_fort(def_prov as usize);
+        let extra_att_dirs = att_provs.len().saturating_sub(1) as f32;
+        let fort_lvl = if raw_fort_lvl > 0.01 {
+            (raw_fort_lvl - extra_att_dirs).max(1.0)
+        } else {
+            0.0
+        };
+        if raw_fort_lvl > 0.01 && !att_engaged.is_empty() {
             state.buildings.damage_fort_in_combat(def_prov as usize, 0.008 * (att_engaged.len() as f32).min(6.0));
         }
 
         // HOI4 NIntel + Decryption/Intel Agency + M2 Active 30-day Cipher Decryption Surge combat bonus!
-        let att_intel_bonus = state.fog[att_country as usize]
-            .combat_intel_bonus(state.fog[def_country as usize].army_intel)
-            + state.fog[att_country as usize].active_decrypt_combat_bonus()
+        let att_intel_bonus = state.fog[att_fac]
+            .combat_intel_bonus(state.fog[def_fac].army_intel)
+            + state.fog[att_fac].active_decrypt_combat_bonus()
             + att_mods.decryption_combat_bonus;
-        let def_intel_bonus = state.fog[def_country as usize]
-            .combat_intel_bonus(state.fog[att_country as usize].army_intel)
-            + state.fog[def_country as usize].active_decrypt_combat_bonus()
+        let def_intel_bonus = state.fog[def_fac]
+            .combat_intel_bonus(state.fog[att_fac].army_intel)
+            + state.fog[def_fac].active_decrypt_combat_bonus()
             + def_mods.decryption_combat_bonus;
 
-        // Record dynamic combat intel gained by both participants
+        // Record dynamic combat intel gained by both factions (using live DynamicTemplate recon!)
         let att_avg_recon = att_engaged
             .iter()
-            .map(|&id| scenario.templates[state.units[id as usize].template_id as usize].recon)
+            .map(|&id| {
+                let u = &state.units[id as usize];
+                state.designer[(u.country as usize).min(MAX_NATIONS - 1)].templates[u.template_id as usize].recon
+            })
             .sum::<f32>()
             / att_engaged.len().max(1) as f32;
         let def_avg_recon = def_engaged
             .iter()
-            .map(|&id| scenario.templates[state.units[id as usize].template_id as usize].recon)
+            .map(|&id| {
+                let u = &state.units[id as usize];
+                state.designer[(u.country as usize).min(MAX_NATIONS - 1)].templates[u.template_id as usize].recon
+            })
             .sum::<f32>()
             / def_engaged.len().max(1) as f32;
-        state.fog[att_country as usize].record_combat_intel(def_engaged.len(), att_avg_recon);
-        state.fog[def_country as usize].record_combat_intel(att_engaged.len(), def_avg_recon);
+        state.fog[att_fac].record_combat_intel(def_engaged.len(), att_avg_recon);
+        state.fog[def_fac].record_combat_intel(att_engaged.len(), def_avg_recon);
 
         // Exact HOI4 v1.20.1 4-tier graduated piercing damage multiplier:
         // PIERCING_THRESHOLDS = {1.00, 0.75, 0.50, 0.00} -> {1.00, 0.80, 0.65, 0.50}
@@ -359,49 +392,67 @@ pub fn resolve_combats_hour(state: &mut SimState) {
             3 => -0.40, // Mud
             _ => 0.0,
         };
-        let att_air_sup = match att_country {
-            COUNTRY_GER => reg_state.ger_air_sup,
-            COUNTRY_COMINTERN => reg_state.comintern_air_sup,
+        let att_air_sup = match att_fac as u8 {
+            FACTION_AXIS => reg_state.ger_air_sup,
+            FACTION_COMINTERN => reg_state.comintern_air_sup,
             _ => 1.0 - reg_state.ger_air_sup,
         };
-        let def_air_sup = match def_country {
-            COUNTRY_GER => reg_state.ger_air_sup,
-            COUNTRY_COMINTERN => reg_state.comintern_air_sup,
+        let def_air_sup = match def_fac as u8 {
+            FACTION_AXIS => reg_state.ger_air_sup,
+            FACTION_COMINTERN => reg_state.comintern_air_sup,
             _ => 1.0 - reg_state.ger_air_sup,
         };
-        let att_fuel_mod = if (att_country as usize) < 3 {
-            0.35 + 0.65 * state.economy[att_country as usize].fuel_ratio
-        } else {
-            1.0
+        // Exact `common/terrain/00_terrain.txt` `enemy_army_bonus_air_superiority_factor` + real per-division `aa_power`!
+        let terrain_air_sup_factor = match terrain_type {
+            TerrainType::Urban => 0.50,
+            TerrainType::Jungle => 0.75,
+            TerrainType::Forest | TerrainType::Mountain => 0.90,
+            TerrainType::Hills => 0.95,
+            _ => 1.00,
         };
-        let def_fuel_mod = if (def_country as usize) < 3 {
-            0.35 + 0.65 * state.economy[def_country as usize].fuel_ratio
-        } else {
-            1.0
-        };
+        let att_div_aa = att_engaged
+            .iter()
+            .map(|&id| {
+                let u = &state.units[id as usize];
+                state.designer[(u.country as usize).min(MAX_NATIONS - 1)].templates[u.template_id as usize].aa_power
+            })
+            .sum::<f32>()
+            / att_engaged.len().max(1) as f32;
+        let def_div_aa = def_engaged
+            .iter()
+            .map(|&id| {
+                let u = &state.units[id as usize];
+                state.designer[(u.country as usize).min(MAX_NATIONS - 1)].templates[u.template_id as usize].aa_power
+            })
+            .sum::<f32>()
+            / def_engaged.len().max(1) as f32;
+        let att_aa_air_mit = (att_mods.aa_air_pen_mitigation + att_div_aa * 0.012).clamp(0.0, 0.75);
+        let def_aa_air_mit = (def_mods.aa_air_pen_mitigation + def_div_aa * 0.012).clamp(0.0, 0.75);
+        let att_aa_cas_mit = (att_mods.aa_cas_mitigation + att_div_aa * 0.015).clamp(0.0, 0.75);
+        let def_aa_cas_mit = (def_mods.aa_cas_mitigation + def_div_aa * 0.015).clamp(0.0, 0.75);
 
         // Enemy air superiority penalizes defense up to -35% (`ENEMY_AIR_SUPERIORITY_IMPACT = -0.35`),
-        // mitigated by AA Tech + Divisional Anti-Air Line!
+        // mitigated by Terrain cover + real Divisional AA (`aa_power`) + AA Tech!
         let def_enemy_air_pen =
-            -0.35 * ((att_air_sup - 0.5).max(0.0) * 2.0) * (1.0 - def_mods.aa_air_pen_mitigation);
+            -0.35 * ((att_air_sup - 0.5).max(0.0) * 2.0) * terrain_air_sup_factor * (1.0 - def_aa_air_mit);
         let att_enemy_air_pen =
-            -0.35 * ((def_air_sup - 0.5).max(0.0) * 2.0) * (1.0 - att_mods.aa_air_pen_mitigation);
+            -0.35 * ((def_air_sup - 0.5).max(0.0) * 2.0) * terrain_air_sup_factor * (1.0 - att_aa_air_mit);
 
         // Friendly CAS air support bonus (`AIR_SUPPORT_BASE = +0.25`) + direct CAS bombing (`0.035`),
-        // reduced by opponent AA Tech + AA Production Line counter-build!
-        let att_cas_pool = match att_country {
-            COUNTRY_GER => reg_state.ger_cas_power,
-            COUNTRY_COMINTERN => reg_state.comintern_cas_power,
+        // reduced by opponent real Divisional AA (`aa_power`) + AA Tech!
+        let att_cas_pool = match att_fac as u8 {
+            FACTION_AXIS => reg_state.ger_cas_power,
+            FACTION_COMINTERN => reg_state.comintern_cas_power,
             _ => reg_state.pol_cas_power,
         };
-        let def_cas_pool = match def_country {
-            COUNTRY_GER => reg_state.ger_cas_power,
-            COUNTRY_COMINTERN => reg_state.comintern_cas_power,
+        let def_cas_pool = match def_fac as u8 {
+            FACTION_AXIS => reg_state.ger_cas_power,
+            FACTION_COMINTERN => reg_state.comintern_cas_power,
             _ => reg_state.pol_cas_power,
         };
         let max_cas_planes = def_w * 3.0; // `LAND_AIR_COMBAT_MAX_PLANES_PER_ENEMY_WIDTH = 3`
-        let att_cas_active = att_cas_pool.min(max_cas_planes * 15.0) * (1.0 - def_mods.aa_cas_mitigation);
-        let def_cas_active = def_cas_pool.min(att_w * 3.0 * 15.0) * (1.0 - att_mods.aa_cas_mitigation);
+        let att_cas_active = att_cas_pool.min(max_cas_planes * 15.0) * (1.0 - def_aa_cas_mit);
+        let def_cas_active = def_cas_pool.min(att_w * 3.0 * 15.0) * (1.0 - att_aa_cas_mit);
         let att_cas_bonus = (att_cas_active / (def_w * 18.0).max(100.0)).min(1.0) * 0.25;
         let def_cas_bonus = (def_cas_active / (att_w * 18.0).max(100.0)).min(1.0) * 0.25;
 
@@ -434,10 +485,10 @@ pub fn resolve_combats_hour(state: &mut SimState) {
             let did = def_engaged[target_idx];
             let a = &state.units[aid as usize];
             let d = &state.units[did as usize];
-            let ta = &state.designer[(a.country as usize).min(2)].templates[a.template_id as usize];
-            let td = &state.designer[(d.country as usize).min(2)].templates[d.template_id as usize];
-            let a_cmd = state.command[(a.country as usize).min(2)].unit_bonus(a.army_id, ta.is_armor, corps_cap);
-            let d_cmd = state.command[(d.country as usize).min(2)].unit_bonus(d.army_id, td.is_armor, corps_cap);
+            let ta = &state.designer[(a.country as usize).min(MAX_NATIONS - 1)].templates[a.template_id as usize];
+            let td = &state.designer[(d.country as usize).min(MAX_NATIONS - 1)].templates[d.template_id as usize];
+            let a_cmd = state.command[(a.country as usize).min(MAX_NATIONS - 1)].unit_bonus(a.army_id, ta.is_armor, corps_cap);
+            let d_cmd = state.command[(d.country as usize).min(MAX_NATIONS - 1)].unit_bonus(d.army_id, td.is_armor, corps_cap);
 
             // Edge river penalty + Engineer/Marine template river bonus + Makeshift Bridges CP ability!
             let river_pen = scenario
@@ -459,6 +510,10 @@ pub fn resolve_combats_hour(state: &mut SimState) {
             let exp_mod = (a.experience - 0.25) * 0.5;
             let plan_mod = a.planning;
 
+            let a_c = (a.country as usize).min(MAX_NATIONS - 1);
+            let d_c = (d.country as usize).min(MAX_NATIONS - 1);
+            let a_mods = &nat_mods[a_c];
+            let d_mods = &nat_mods[d_c];
             let att_mult = ((1.0
                 + terrain.attack_modifier
                 + tmpl_terr_mod
@@ -474,7 +529,7 @@ pub fn resolve_combats_hour(state: &mut SimState) {
                 + weather_att_pen
                 + att_cas_bonus
                 - att_over)
-                * a_cmd.attack_mult * att_m3_cbt)
+                * a_cmd.attack_mult * nat_m3_cbt[a_c])
                 .max(0.10);
 
             let def_mult = ((1.0
@@ -486,20 +541,20 @@ pub fn resolve_combats_hour(state: &mut SimState) {
                 + tac_def_mod
                 + def_enemy_air_pen
                 - def_over)
-                * d_cmd.defense_mult * def_m3_cbt)
+                * d_cmd.defense_mult * nat_m3_cbt[d_c])
                 .max(0.10);
 
-            // Real per-division equipment & manpower fill directly governs effective combat power!
-            let str_a = ((a.hp / ta.max_hp.max(1.0)).clamp(0.1, 1.0) * a.equip.combat_strength_mult()).clamp(0.10, 1.0);
-            let str_d = ((d.hp / td.max_hp.max(1.0)).clamp(0.1, 1.0) * d.equip.combat_strength_mult()).clamp(0.10, 1.0);
-            let a_fuel = if ta.is_armor || ta.is_motorized { att_fuel_mod } else { 1.0 };
-            let d_fuel = if td.is_armor || td.is_motorized { def_fuel_mod } else { 1.0 };
-            let raw_att = (ta.soft_attack * att_mods.soft_attack_mult * (1.0 - td.hardness)
-                + ta.hard_attack * att_mods.hard_attack_mult * td.hardness)
+            // Real per-division strength = min(HP ratio, equipment fill) — no double penalty!
+            let str_a = (a.hp / ta.max_hp.max(1.0)).min(a.equip.combat_strength_mult()).clamp(0.10, 1.0);
+            let str_d = (d.hp / td.max_hp.max(1.0)).min(d.equip.combat_strength_mult()).clamp(0.10, 1.0);
+            let a_fuel = if ta.is_armor || ta.is_motorized { nat_fuel_mod[a_c] } else { 1.0 };
+            let d_fuel = if td.is_armor || td.is_motorized { nat_fuel_mod[d_c] } else { 1.0 };
+            let raw_att = (ta.soft_attack * a_mods.soft_attack_mult * (1.0 - td.hardness)
+                + ta.hard_attack * a_mods.hard_attack_mult * td.hardness)
                 * str_a
                 * att_mult
                 * a_fuel;
-            let eff_def = td.defense * def_mods.defense_mult * str_d * def_mult * d_fuel;
+            let eff_def = td.defense * d_mods.defense_mult * str_d * def_mult * d_fuel;
 
             // HOI4 10% defended hits + 40% undefended critical hits
             let defended = raw_att.min(eff_def);
@@ -507,10 +562,10 @@ pub fn resolve_combats_hour(state: &mut SimState) {
             let hits = defended * 0.10 + crit * 0.40;
 
             // Exact HOI4 Armor vs Piercing scaled by live per-division tank/equipment fill!
-            let eff_armor_a = ta.armor * att_mods.armor_mult * a.equip.armor_fill_mult(ta);
-            let eff_armor_d = td.armor * def_mods.armor_mult * d.equip.armor_fill_mult(td);
-            let eff_piercing_a = ta.piercing * att_mods.piercing_mult * a.equip.equip_ratio;
-            let eff_piercing_d = td.piercing * def_mods.piercing_mult * d.equip.equip_ratio;
+            let eff_armor_a = ta.armor * a_mods.armor_mult * a.equip.armor_fill_mult(ta);
+            let eff_armor_d = td.armor * d_mods.armor_mult * d.equip.armor_fill_mult(td);
+            let eff_piercing_a = ta.piercing * a_mods.piercing_mult * a.equip.equip_ratio;
+            let eff_piercing_d = td.piercing * d_mods.piercing_mult * d.equip.equip_ratio;
             let armor_org_bonus = if eff_armor_a > eff_piercing_d { 1.40 } else { 1.0 };
             let pierce_factor = piercing_mult(eff_piercing_a, eff_armor_d);
 
@@ -527,11 +582,15 @@ pub fn resolve_combats_hour(state: &mut SimState) {
             let aid = att_engaged[target_idx];
             let d = &state.units[did as usize];
             let a = &state.units[aid as usize];
-            let td = &state.designer[(d.country as usize).min(2)].templates[d.template_id as usize];
-            let ta = &state.designer[(a.country as usize).min(2)].templates[a.template_id as usize];
-            let d_cmd = state.command[(d.country as usize).min(2)].unit_bonus(d.army_id, td.is_armor, corps_cap);
-            let a_cmd = state.command[(a.country as usize).min(2)].unit_bonus(a.army_id, ta.is_armor, corps_cap);
+            let td = &state.designer[(d.country as usize).min(MAX_NATIONS - 1)].templates[d.template_id as usize];
+            let ta = &state.designer[(a.country as usize).min(MAX_NATIONS - 1)].templates[a.template_id as usize];
+            let d_cmd = state.command[(d.country as usize).min(MAX_NATIONS - 1)].unit_bonus(d.army_id, td.is_armor, corps_cap);
+            let a_cmd = state.command[(a.country as usize).min(MAX_NATIONS - 1)].unit_bonus(a.army_id, ta.is_armor, corps_cap);
 
+            let d_c = (d.country as usize).min(MAX_NATIONS - 1);
+            let a_c = (a.country as usize).min(MAX_NATIONS - 1);
+            let d_mods = &nat_mods[d_c];
+            let a_mods = &nat_mods[a_c];
             let def_mult = ((1.0
                 + d.entrenchment * 0.02
                 + (if d.encircled { -0.30 } else { 0.0 })
@@ -541,7 +600,7 @@ pub fn resolve_combats_hour(state: &mut SimState) {
                 + tac_def_mod
                 + def_cas_bonus
                 - def_over)
-                * d_cmd.defense_mult * def_m3_cbt)
+                * d_cmd.defense_mult * nat_m3_cbt[d_c])
                 .max(0.10);
 
             let att_brk_mult = ((1.0
@@ -551,28 +610,28 @@ pub fn resolve_combats_hour(state: &mut SimState) {
                 + (if a.encircled { -0.30 } else { 0.0 })
                 - 0.33 * (1.0 - a.supply_ratio)
                 - att_over)
-                * a_cmd.attack_mult * att_m3_cbt)
+                * a_cmd.attack_mult * nat_m3_cbt[a_c])
                 .max(0.10);
 
-            let str_d = ((d.hp / td.max_hp.max(1.0)).clamp(0.1, 1.0) * d.equip.combat_strength_mult()).clamp(0.10, 1.0);
-            let str_a = ((a.hp / ta.max_hp.max(1.0)).clamp(0.1, 1.0) * a.equip.combat_strength_mult()).clamp(0.10, 1.0);
-            let a_fuel = if ta.is_armor || ta.is_motorized { att_fuel_mod } else { 1.0 };
-            let d_fuel = if td.is_armor || td.is_motorized { def_fuel_mod } else { 1.0 };
-            let raw_fire = (td.soft_attack * def_mods.soft_attack_mult * (1.0 - ta.hardness)
-                + td.hard_attack * def_mods.hard_attack_mult * ta.hardness)
+            let str_d = (d.hp / td.max_hp.max(1.0)).min(d.equip.combat_strength_mult()).clamp(0.10, 1.0);
+            let str_a = (a.hp / ta.max_hp.max(1.0)).min(a.equip.combat_strength_mult()).clamp(0.10, 1.0);
+            let a_fuel = if ta.is_armor || ta.is_motorized { nat_fuel_mod[a_c] } else { 1.0 };
+            let d_fuel = if td.is_armor || td.is_motorized { nat_fuel_mod[d_c] } else { 1.0 };
+            let raw_fire = (td.soft_attack * d_mods.soft_attack_mult * (1.0 - ta.hardness)
+                + td.hard_attack * d_mods.hard_attack_mult * ta.hardness)
                 * str_d
                 * def_mult
                 * d_fuel;
-            let eff_brk = ta.breakthrough * att_mods.breakthrough_mult * str_a * att_brk_mult * a_fuel;
+            let eff_brk = ta.breakthrough * a_mods.breakthrough_mult * str_a * att_brk_mult * a_fuel;
 
             let blocked = raw_fire.min(eff_brk);
             let crit = (raw_fire - eff_brk).max(0.0);
             let hits = blocked * 0.10 + crit * 0.40;
 
-            let eff_armor_d = td.armor * def_mods.armor_mult * d.equip.armor_fill_mult(td);
-            let eff_armor_a = ta.armor * att_mods.armor_mult * a.equip.armor_fill_mult(ta);
-            let eff_piercing_d = td.piercing * def_mods.piercing_mult * d.equip.equip_ratio;
-            let eff_piercing_a = ta.piercing * att_mods.piercing_mult * a.equip.equip_ratio;
+            let eff_armor_d = td.armor * d_mods.armor_mult * d.equip.armor_fill_mult(td);
+            let eff_armor_a = ta.armor * a_mods.armor_mult * a.equip.armor_fill_mult(ta);
+            let eff_piercing_d = td.piercing * d_mods.piercing_mult * d.equip.equip_ratio;
+            let eff_piercing_a = ta.piercing * a_mods.piercing_mult * a.equip.equip_ratio;
             let armor_org_bonus = if eff_armor_d > eff_piercing_a { 1.40 } else { 1.0 };
             let pierce_factor = piercing_mult(eff_piercing_d, eff_armor_a);
 
@@ -591,25 +650,21 @@ pub fn resolve_combats_hour(state: &mut SimState) {
         let mut any_def_still_fighting = false;
 
         for &uid in &att_engaged {
-            let cid = (state.units[uid as usize].country as usize).min(2);
+            let u_country = state.units[uid as usize].country;
+            let cid = (u_country as usize).min(MAX_NATIONS - 1);
             let tid = state.units[uid as usize].template_id as usize;
             let tmpl = state.designer[cid].templates[tid].clone();
             let u = &mut state.units[uid as usize];
             let d_hp = hp_dmg[uid as usize].min(u.hp - 0.5).max(0.0);
             u.org = (u.org - org_dmg[uid as usize]).max(0.0);
             u.hp = (u.hp - d_hp).max(0.5);
-            u.planning = (u.planning - 0.008).max(0.0);
+            let plan_decay = if u.used_battleplan { 0.01 / 24.0 } else { 0.03 / 24.0 };
+            u.planning = (u.planning - plan_decay).max(0.0);
             if d_hp > 0.0 {
                 // Exact HOI4 combat equipment loss (`EQUIPMENT_COMBAT_LOSS_FACTOR = 0.70`)
                 u.equip.apply_loss(&tmpl, (d_hp / tmpl.max_hp.max(1.0)) * 0.70, 0.0);
             }
             let lost_mp = ((d_hp / tmpl.max_hp.max(1.0)) * tmpl.manpower as f32) as u32;
-            match u.country {
-                COUNTRY_GER => state.ger_casualties += lost_mp,
-                COUNTRY_POL => state.pol_casualties += lost_mp,
-                COUNTRY_COMINTERN => state.comintern_casualties += lost_mp,
-                _ => {}
-            }
             if u.org <= 0.5 {
                 // Attacker stops attacking
                 u.target_prov = None;
@@ -617,10 +672,12 @@ pub fn resolve_combats_hour(state: &mut SimState) {
             }
             att_org_sum += u.org;
             att_max_sum += tmpl.max_org;
+            state.record_combat_casualties(u_country, def_fac as u8, lost_mp);
         }
 
         for &uid in &def_engaged {
-            let cid = (state.units[uid as usize].country as usize).min(2);
+            let u_country = state.units[uid as usize].country;
+            let cid = (u_country as usize).min(MAX_NATIONS - 1);
             let tid = state.units[uid as usize].template_id as usize;
             let tmpl = state.designer[cid].templates[tid].clone();
             let u = &mut state.units[uid as usize];
@@ -631,26 +688,21 @@ pub fn resolve_combats_hour(state: &mut SimState) {
                 u.equip.apply_loss(&tmpl, (d_hp / tmpl.max_hp.max(1.0)) * 0.70, 0.0);
             }
             let lost_mp = ((d_hp / tmpl.max_hp.max(1.0)) * tmpl.manpower as f32) as u32;
-            match u.country {
-                COUNTRY_GER => state.ger_casualties += lost_mp,
-                COUNTRY_POL => state.pol_casualties += lost_mp,
-                COUNTRY_COMINTERN => state.comintern_casualties += lost_mp,
-                _ => {}
-            }
             if u.org <= 0.5 {
-                retreat_events.push((uid, def_prov));
+                retreat_events.push((uid, def_prov, att_fac as u8));
             } else {
                 any_def_still_fighting = true;
             }
             def_org_sum += u.org;
             def_max_sum += tmpl.max_org;
+            state.record_combat_casualties(u_country, att_fac as u8, lost_mp);
         }
 
         // Reinforce meme! If all engaged defenders broke, unengaged reserves in same tile also retreat!
         if !any_def_still_fighting {
             for &uid in &def_ids {
                 if !def_engaged.contains(&uid) {
-                    retreat_events.push((uid, def_prov));
+                    retreat_events.push((uid, def_prov, att_fac as u8));
                 }
             }
             finished_indices.push(ci);
@@ -675,13 +727,13 @@ pub fn resolve_combats_hour(state: &mut SimState) {
         c.hours_active += 1;
     }
 
-    // Handle retreats and ENCIRCLEMENT DESTRUCTION (包饺子歼灭!)
-    for (uid, from_prov) in retreat_events {
+    // Handle retreats and ENCIRCLEMENT DESTRUCTION (包饺子歼灭 with exact killer-faction attribution!)
+    for (uid, from_prov, killer_fac) in retreat_events {
         let country = state.units[uid as usize].country;
-        // Find best adjacent friendly province (not currently under enemy control)
+        // Find best adjacent same-faction province (allied territory is legal retreat!)
         let mut best_retreat: Option<(f32, u16)> = None;
         for e in scenario.neighbors(from_prov) {
-            if state.controllers[e.to as usize] == country {
+            if same_faction(state.controllers[e.to as usize], country, is_8n) {
                 let score = state.prov_supply_cap[e.to as usize]
                     + if state.prov_encircled[e.to as usize] {
                         -10.0
@@ -703,7 +755,7 @@ pub fn resolve_combats_hour(state: &mut SimState) {
             u.planning = 0.0;
         } else {
             // Completely surrounded with zero retreat path -> DESTROYED IN POCKET!
-            destroy_unit_encircled(state, uid);
+            destroy_unit_encircled_by(state, uid, Some(killer_fac));
         }
     }
 
@@ -724,43 +776,68 @@ pub fn resolve_combats_hour(state: &mut SimState) {
 }
 
 pub fn destroy_unit_encircled(state: &mut SimState, uid: u16) {
-    let u = &mut state.units[uid as usize];
-    if !u.alive {
-        return;
-    }
-    u.alive = false;
-    u.target_prov = None;
-    let t = &state.scenario.templates[u.template_id as usize];
-    let rem_mp = ((u.hp / t.max_hp) * t.manpower as f32) as u32;
-    match u.country {
-        COUNTRY_GER => {
-            state.ger_casualties += rem_mp;
-            state.pol_encircled_kills += 1;
+    destroy_unit_encircled_by(state, uid, None);
+}
+
+pub fn destroy_unit_encircled_by(state: &mut SimState, uid: u16, killer_fac_opt: Option<u8>) {
+    let (u_country, u_prov, rem_mp) = {
+        let u = &mut state.units[uid as usize];
+        if !u.alive {
+            return;
         }
-        COUNTRY_POL => {
-            state.pol_casualties += rem_mp;
-            state.ger_encircled_kills += 1;
+        u.alive = false;
+        u.target_prov = None;
+        let cid = (u.country as usize).min(MAX_NATIONS - 1);
+        let (max_hp, mp) = state
+            .designer[cid]
+            .templates
+            .get(u.template_id as usize)
+            .map(|t| (t.max_hp.max(1.0), t.manpower))
+            .unwrap_or_else(|| {
+                let t = &state.scenario.templates[u.template_id as usize];
+                (t.max_hp.max(1.0), t.manpower)
+            });
+        let rem_mp = ((u.hp / max_hp) * mp as f32) as u32;
+        (u.country, u.prov, rem_mp)
+    };
+    let is_8n = state.is_8nation;
+    let victim_fac = nation_faction(u_country, is_8n);
+    // Infer killer faction from adjacent warring controllers if not explicitly supplied (e.g. starvation pocket)
+    let killer_fac = killer_fac_opt.unwrap_or_else(|| {
+        for e in state.scenario.neighbors(u_prov) {
+            let nc = state.controllers[e.to as usize];
+            let nf = nation_faction(nc, is_8n);
+            if nf < 3 && nf != victim_fac && state.diplomacy.factions_at_war(victim_fac, nf, state.war_active) {
+                return nf;
+            }
         }
-        COUNTRY_COMINTERN => {
-            state.comintern_casualties += rem_mp;
-            state.ger_encircled_kills += 1;
+        if victim_fac == FACTION_AXIS {
+            FACTION_ALLIES
+        } else {
+            FACTION_AXIS
         }
-        _ => {}
-    }
+    });
+    state.record_combat_casualties(u_country, killer_fac, rem_mp);
+    state.record_encirclement_kill(victim_fac, Some(killer_fac));
 }
 
 /// Ensure every active attack into an enemy-held defended province has an ActiveCombat entry (`O(U + C)`!).
 pub fn spawn_missing_combats(state: &mut SimState) {
+    let is_8n = state.is_8nation;
     state.combat_scratch.touched_unit_provs.clear();
     for u in &state.units {
-        if !u.alive || u.retreating || (u.country as usize) >= 3 {
+        if !u.alive || u.retreating {
+            continue;
+        }
+        let fac = nation_faction(u.country, is_8n) as usize;
+        if fac >= 3 {
             continue;
         }
         let p = u.prov as usize;
         if state.combat_scratch.prov_def_mask[p] == 0 {
             state.combat_scratch.touched_unit_provs.push(u.prov);
         }
-        state.combat_scratch.prov_def_mask[p] |= 1u8 << (u.country as usize);
+        state.combat_scratch.prov_def_mask[p] |= 1u8 << fac;
     }
     state.combat_scratch.clear_combat_flags();
     for c in &state.combats {
@@ -779,17 +856,21 @@ pub fn spawn_missing_combats(state: &mut SimState) {
         let Some(dst) = u.target_prov else {
             continue;
         };
-        if state.controllers[dst as usize] == u.country {
+        if same_faction(state.controllers[dst as usize], u.country, is_8n) {
             continue;
         }
         let dmask = state.combat_scratch.prov_def_mask[dst as usize];
         if dmask == 0 || state.combat_scratch.prov_has_combat[dst as usize] != 0 {
             continue;
         }
-        // Check O(1) bitmask if any warring enemy defends `dst`
-        let has_def = ((dmask & 1) != 0 && state.diplomacy.is_at_war(u.country, COUNTRY_GER, state.war_active))
-            || ((dmask & 2) != 0 && state.diplomacy.is_at_war(u.country, COUNTRY_POL, state.war_active))
-            || ((dmask & 4) != 0 && state.diplomacy.is_at_war(u.country, COUNTRY_COMINTERN, state.war_active));
+        let u_fac = nation_faction(u.country, is_8n);
+        if u_fac >= 3 {
+            continue;
+        }
+        // Check O(1) faction bitmask if any warring enemy defends `dst`
+        let has_def = ((dmask & 1) != 0 && state.diplomacy.factions_at_war(u_fac, FACTION_AXIS, state.war_active))
+            || ((dmask & 2) != 0 && state.diplomacy.factions_at_war(u_fac, FACTION_ALLIES, state.war_active))
+            || ((dmask & 4) != 0 && state.diplomacy.factions_at_war(u_fac, FACTION_COMINTERN, state.war_active));
         if has_def {
             state.combat_scratch.prov_has_combat[dst as usize] = 1;
             state.combat_scratch.touched_combat_provs.push(dst);
@@ -827,5 +908,13 @@ pub fn is_unit_in_combat(combats: &[ActiveCombat], _uid: u16, u: &Division) -> b
     combats.iter().any(|c| {
         (c.defender_prov == u.prov && u.country != c.attacker_country)
             || (u.target_prov == Some(c.defender_prov) && u.country == c.attacker_country)
+    })
+}
+
+/// Coalition-aware helper to test if a division is currently engaged in an active combat.
+pub fn is_unit_in_combat_coalition(combats: &[ActiveCombat], u: &Division, is_8nation: bool) -> bool {
+    combats.iter().any(|c| {
+        (c.defender_prov == u.prov && !same_faction(u.country, c.attacker_country, is_8nation))
+            || (u.target_prov == Some(c.defender_prov) && same_faction(u.country, c.attacker_country, is_8nation))
     })
 }

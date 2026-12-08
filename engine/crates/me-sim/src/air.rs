@@ -165,54 +165,75 @@ pub fn auto_retarget_air_wings(state: &mut SimState) {
         return;
     }
 
-    // Score each region by active combat intensity + frontline province density
-    let mut combat_score = vec![0.0f32; n_reg];
+    // Score each region PER FACTION by active combat intensity + genuinely hostile frontline density!
+    let is_8n_s = state.is_8nation;
+    let mut combat_score = [vec![0.0f32; n_reg], vec![0.0f32; n_reg], vec![0.0f32; n_reg]];
     for c in &state.combats {
         let ri = state.scenario.provinces[c.defender_prov as usize].region_local_id as usize;
-        combat_score[ri] += 10.0 + (c.attacker_count as f32 + c.defender_count as f32);
+        let intensity = 10.0 + (c.attacker_count as f32 + c.defender_count as f32);
+        let af = nation_faction(c.attacker_country, is_8n_s) as usize;
+        let df = nation_faction(state.controllers[c.defender_prov as usize], is_8n_s) as usize;
+        if af < 3 { combat_score[af][ri] += intensity; }
+        if df < 3 && df != af { combat_score[df][ri] += intensity; }
     }
     for (i, p) in state.scenario.provinces.iter().enumerate() {
         let ctrl = state.controllers[i];
-        let on_front = state
-            .scenario
-            .neighbors(i as u16)
-            .iter()
-            .any(|e| state.controllers[e.to as usize] != ctrl);
-        if on_front {
-            combat_score[p.region_local_id as usize] += 0.25;
+        let cf = nation_faction(ctrl, is_8n_s) as usize;
+        if cf >= 3 { continue; }
+        let on_hostile_front = state.scenario.neighbors(i as u16).iter().any(|e| {
+            let nc = state.controllers[e.to as usize];
+            let nf = nation_faction(nc, is_8n_s);
+            nf < 3 && nf != cf as u8
+                && (state.diplomacy.factions_at_war(cf as u8, nf, state.war_active) || !state.war_active)
+        });
+        if on_hostile_front {
+            combat_score[cf][p.region_local_id as usize] += 0.25;
         }
     }
 
-    // Track current per-state plane counts so forward-basing respects 200 planes/airbase-level capacity!
+    // Track current per-state plane counts & pre-filter active airbase states (~150 vs 2,858 states!)
     let mut state_planes = vec![0.0f32; ns];
     for w in &state.air_wings {
         if w.count >= 1.0 && (w.home_state_local as usize) < ns {
             state_planes[w.home_state_local as usize] += w.count;
         }
     }
+    let mut airbase_states: Vec<(usize, CountryId, f32)> = Vec::with_capacity(256);
+    for si in 0..ns {
+        let cap = state.buildings.states[si].airbase_capacity();
+        if cap >= 50.0 {
+            let rep = state.state_rep_prov[si] as usize;
+            let s_ctrl = state.controllers.get(rep).copied().unwrap_or(COUNTRY_NEUTRAL);
+            airbase_states.push((si, s_ctrl, cap));
+        }
+    }
 
     let sc = state.scenario.clone();
+    let is_8n = state.is_8nation;
     for w in &mut state.air_wings {
         if w.count < 1.0 {
             continue;
         }
-        let cid = (w.country as usize).min(2);
+        let cid = (w.country as usize).min(MAX_NATIONS - 1);
         let l2_prio = &state.air_region_priority[cid];
         let use_l2 = l2_prio.len() == n_reg && l2_prio.iter().any(|&v| v > 1e-4);
 
         // 1. Check if current airbase was captured OR severely overcrowded (>1.35x capacity) -> rebase!
+        // Allies share airbases seamlessly (e.g. USA USAAF basing in UK/FRA, Luftwaffe in ITA/AXM)!
         let cur_si = (w.home_state_local as usize).min(ns - 1);
         let cur_rep = state.state_rep_prov[cur_si] as usize;
-        let base_friendly = state.controllers.get(cur_rep).copied().unwrap_or(COUNTRY_NEUTRAL) == w.country;
+        let base_ctrl = state.controllers.get(cur_rep).copied().unwrap_or(COUNTRY_NEUTRAL);
+        let base_friendly = same_faction(base_ctrl, w.country, is_8n);
         let cur_cap = state.buildings.states[cur_si].airbase_capacity();
         let cur_overcrowded = cur_cap < 50.0 || state_planes[cur_si] > cur_cap * 1.35;
 
-        // Pick desired target strategic region (even if currently out of range, to pull forward-basing!)
+        // Pick desired target strategic region for this wing's own faction!
+        let w_fac = (nation_faction(w.country, is_8n) as usize).min(2);
         let reg_score = |ri: usize| -> f32 {
             if use_l2 {
-                l2_prio[ri] * 100.0 + combat_score[ri] * 0.25
+                l2_prio[ri] * 100.0 + combat_score[w_fac][ri] * 0.25
             } else {
-                combat_score[ri]
+                combat_score[w_fac][ri]
             }
         };
         let mut desired_r = w.region_local;
@@ -230,20 +251,16 @@ pub fn auto_retarget_air_wings(state: &mut SimState) {
             let target_reg = &sc.regions[desired_r as usize];
             let mut best_si = w.home_state_local;
             let mut best_bscore = -1e9f32;
-            for si in 0..ns {
-                let rep = state.state_rep_prov[si] as usize;
-                if state.controllers.get(rep).copied().unwrap_or(COUNTRY_NEUTRAL) != w.country {
-                    continue;
-                }
-                let cap = state.buildings.states[si].airbase_capacity();
-                if cap < 50.0 {
+            for &(si, s_ctrl, cap) in &airbase_states {
+                if !same_faction(s_ctrl, w.country, is_8n) {
                     continue;
                 }
                 let free = cap - state_planes[si];
                 let st = &sc.states[si];
                 let dist = (target_reg.centroid_x - st.centroid_x).hypot(target_reg.centroid_y - st.centroid_y);
                 let cov = if dist <= w.range_px { 1.0 } else if dist <= w.range_px * 1.35 { w.range_px / dist } else { 0.0 };
-                let score = cov * 100.0 - dist * 0.05 + if free >= w.count { 25.0 } else { -40.0 };
+                let own_pref = if s_ctrl == w.country { 6.0 } else { 0.0 };
+                let score = cov * 100.0 + own_pref - dist * 0.05 + if free >= w.count { 25.0 } else { -40.0 };
                 if score > best_bscore {
                     best_bscore = score;
                     best_si = si as u16;
@@ -300,27 +317,50 @@ pub fn resolve_air_4h_tick(state: &mut SimState, is_night: bool) {
 
     let base_crowd = compute_airbase_crowd_mult(state);
     let pix_scale = state.scenario.defines.air_region_superiority_pixel_scale;
-    let am = [
-        state.grand[0].derived_air_mods(&state.economy[0]),
-        state.grand[1].derived_air_mods(&state.economy[1]),
-        state.grand[2].derived_air_mods(&state.economy[2]),
-    ];
-    // M3 Goering Inner Circle + Jet Engine Special Project (`+22%` air speed/agility/attack!)
-    let air_m3 = [
-        state.major_mech.derived_bonus_mults(COUNTRY_GER).2,
-        state.major_mech.derived_bonus_mults(COUNTRY_POL).2,
-        state.major_mech.derived_bonus_mults(COUNTRY_COMINTERN).2,
-    ];
+    let is_8n = state.is_8nation;
+    let num_n = state.num_nations;
+    let am_n: [crate::grand_systems::DerivedAirMods; MAX_NATIONS] = std::array::from_fn(|i| {
+        if i < num_n {
+            state.grand[i].derived_air_mods(&state.economy[i])
+        } else {
+            crate::grand_systems::DerivedAirMods::default()
+        }
+    });
+    let air_m3_n: [f32; MAX_NATIONS] = std::array::from_fn(|i| {
+        if i < num_n {
+            state.major_mech.derived_bonus_mults(i as CountryId, is_8n).2
+        } else {
+            1.0
+        }
+    });
+    // Aggregate faction-level radar detection & AA shootdown (best of active allies in faction!)
+    let mut fac_radar_det = [0.0f32; 3];
+    let mut fac_aa_shoot = [0.0f32; 3];
+    let mut fac_has_mag = [false; 3];
+    for ni in 0..num_n {
+        let f = nation_faction(ni as CountryId, is_8n) as usize;
+        if f < 3 && !state.diplomacy.nation_capitulated[ni] {
+            fac_radar_det[f] = fac_radar_det[f].max(am_n[ni].radar_detection_bonus);
+            fac_aa_shoot[f] = fac_aa_shoot[f].max(am_n[ni].state_aa_shootdown);
+            if state.major_mech.projects[ni].has(0) {
+                fac_has_mag[f] = true;
+            }
+        }
+    }
+
     let sc = state.scenario.clone();
     let active_factions = if state.diplomacy.has_comintern { 3 } else { 2 };
 
-    // Determine dominant faction presence per region for targeted Logistics/Strategic bombing
-    let mut reg_owner_cnt = vec![[0u16; 3]; n_reg];
+    // Determine dominant nation & faction presence per region for targeted Logistics/Strategic bombing
+    let mut reg_fac_cnt = vec![[0u16; 3]; n_reg];
+    let mut reg_nat_cnt = vec![[0u16; MAX_NATIONS]; n_reg];
     for (pid, p) in sc.provinces.iter().enumerate() {
-        let c = state.controllers[pid] as usize;
-        if c < 3 {
-            reg_owner_cnt[p.region_local_id as usize][c] =
-                reg_owner_cnt[p.region_local_id as usize][c].saturating_add(1);
+        let c = state.controllers[pid];
+        let f = nation_faction(c, is_8n) as usize;
+        if f < 3 && (c as usize) < MAX_NATIONS {
+            let ri = p.region_local_id as usize;
+            reg_fac_cnt[ri][f] = reg_fac_cnt[ri][f].saturating_add(1);
+            reg_nat_cnt[ri][c as usize] = reg_nat_cnt[ri][c as usize].saturating_add(1);
         }
     }
 
@@ -337,6 +377,10 @@ pub fn resolve_air_4h_tick(state: &mut SimState, is_night: bool) {
         let mut strat_dmg = [0.0f32; 3];
         let mut recon = [0.0f32; 3];
         let mut int_bonus = [1.0f32; 3];
+        let mut log_lead_nat = [0u8; 3];
+        let mut log_lead_val = [0.0f32; 3];
+        let mut strat_lead_nat = [0u8; 3];
+        let mut strat_lead_val = [0.0f32; 3];
 
         let weather_eff = match state.regions[ri].weather {
             0 => 1.0,
@@ -345,17 +389,29 @@ pub fn resolve_air_4h_tick(state: &mut SimState, is_night: bool) {
             _ => 0.92,
         };
 
-        for w in &state.air_wings {
-            if w.count < 1.0 || w.region_local as usize != ri || (w.country as usize) >= active_factions {
+        let mut active_fighters: Vec<(usize, usize, f32)> = Vec::new();
+        for (wi, w) in state.air_wings.iter().enumerate() {
+            if w.count < 1.0 || w.region_local as usize != ri {
                 continue;
             }
-            let c = w.country as usize;
+            let ni = w.country as usize;
+            if ni >= num_n {
+                continue;
+            }
+            // Capitulated or pre-entry neutral/isolationist USA wings do not fly active combat missions!
+            if state.diplomacy.nation_capitulated[ni] || (is_8n && w.country == NATION_USA && !state.diplomacy.nation_entered_war[ni]) {
+                continue;
+            }
+            let f = nation_faction(w.country, is_8n) as usize;
+            if f >= active_factions {
+                continue;
+            }
             let cov = range_coverage_factor(&sc, w.home_state_local, ri as u16, w.range_px);
             if cov <= 0.0 {
                 continue;
             }
             let crowd = base_crowd.get(w.home_state_local as usize).copied().unwrap_or(1.0);
-            let fuel_eff = 0.25 + 0.75 * state.economy[c].fuel_ratio;
+            let fuel_eff = 0.25 + 0.75 * state.economy[ni].fuel_ratio;
             let eff_n = w.count * w.efficiency * weather_eff * fuel_eff * cov * crowd;
             let is_intercept = w.mission == AirMission::Interception;
             let is_strat = w.mission == AirMission::StrategicBombing;
@@ -363,50 +419,65 @@ pub fn resolve_air_4h_tick(state: &mut SimState, is_night: bool) {
             match w.role {
                 AirRole::Fighter => {
                     let int_def = if is_intercept { 1.25 } else { 1.0 };
-                    if is_intercept { int_bonus[c] = 1.25; }
-                    f_cnt[c] += eff_n;
-                    f_att[c] += eff_n * w.air_attack * am[c].fighter_attack_mult * air_m3[c];
-                    f_def[c] += eff_n * w.air_defense * am[c].fighter_defense_mult * int_def;
-                    f_agi[c] += eff_n * w.agility * am[c].fighter_agility_mult * air_m3[c];
-                    f_spd[c] += eff_n * w.speed * air_m3[c];
+                    if is_intercept { int_bonus[f] = 1.25; }
+                    f_cnt[f] += eff_n;
+                    f_att[f] += eff_n * w.air_attack * am_n[ni].fighter_attack_mult * air_m3_n[ni];
+                    f_def[f] += eff_n * w.air_defense * am_n[ni].fighter_defense_mult * int_def;
+                    f_agi[f] += eff_n * w.agility * am_n[ni].fighter_agility_mult * air_m3_n[ni];
+                    f_spd[f] += eff_n * w.speed * air_m3_n[ni];
+                    active_fighters.push((wi, f, eff_n));
                 }
                 AirRole::Cas => {
-                    cas_cnt[c] += eff_n;
-                    if is_log {
-                        log_dmg[c] += eff_n * w.ground_attack * am[c].cas_attack_mult * 0.85;
+                    cas_cnt[f] += eff_n;
+                    let ld = if is_log {
+                        eff_n * w.ground_attack * am_n[ni].cas_attack_mult * 0.85
                     } else {
-                        cas_pwr[c] += eff_n * w.ground_attack * am[c].cas_attack_mult * 0.85;
-                        log_dmg[c] += eff_n * w.ground_attack * am[c].cas_attack_mult * 0.15;
+                        cas_pwr[f] += eff_n * w.ground_attack * am_n[ni].cas_attack_mult * 0.85;
+                        eff_n * w.ground_attack * am_n[ni].cas_attack_mult * 0.15
+                    };
+                    log_dmg[f] += ld;
+                    if ld > log_lead_val[f] {
+                        log_lead_val[f] = ld;
+                        log_lead_nat[f] = w.country;
                     }
                 }
                 AirRole::TacBomber => {
-                    cas_cnt[c] += eff_n * 0.5;
+                    cas_cnt[f] += eff_n * 0.5;
                     if is_strat {
-                        strat_dmg[c] += eff_n * w.ground_attack * 0.85;
+                        let sd = eff_n * w.ground_attack * 0.85;
+                        strat_dmg[f] += sd;
+                        if sd > strat_lead_val[f] {
+                            strat_lead_val[f] = sd;
+                            strat_lead_nat[f] = w.country;
+                        }
                     } else {
-                        cas_pwr[c] += eff_n * w.ground_attack * am[c].cas_attack_mult * 0.45;
-                        log_dmg[c] += eff_n * w.ground_attack * am[c].cas_attack_mult * 0.40;
-                        strat_dmg[c] += eff_n * w.ground_attack * 0.15;
+                        cas_pwr[f] += eff_n * w.ground_attack * am_n[ni].cas_attack_mult * 0.45;
+                        let ld = eff_n * w.ground_attack * am_n[ni].cas_attack_mult * 0.40;
+                        let sd = eff_n * w.ground_attack * 0.15;
+                        log_dmg[f] += ld;
+                        strat_dmg[f] += sd;
+                        if ld > log_lead_val[f] { log_lead_val[f] = ld; log_lead_nat[f] = w.country; }
+                        if sd > strat_lead_val[f] { strat_lead_val[f] = sd; strat_lead_nat[f] = w.country; }
                     }
                 }
-                AirRole::Recon => recon[c] += eff_n,
+                AirRole::Recon => recon[f] += eff_n,
             }
         }
 
         // Exact HOI4 detection probability (`DETECT_CHANCE_FROM_OCCUPATION=0.10`, `AIRCRAFTS=0.80/3000`, `NIGHT=-0.20` + Radar + Cavity Magnetron!)
         let night_det = if is_night { -0.20 } else { 0.0 };
         let mut det = [0.0f32; 3];
-        for c in 0..active_factions {
-            let mag = if state.major_mech.projects[c].has(0) { 0.15 } else { 0.0 };
-            det[c] = (0.15 + 0.80 * (f_cnt[c] / 3000.0).min(1.0) + am[c].radar_detection_bonus + mag + night_det)
+        for f in 0..active_factions {
+            let mag = if fac_has_mag[f] { 0.15 } else { 0.0 };
+            det[f] = (0.15 + 0.80 * (f_cnt[f] / 3000.0).min(1.0) + fac_radar_det[f] + mag + night_det)
                 .clamp(0.05, 0.96);
         }
 
-        // Fighter-vs-Fighter air combat ONLY between warring faction pairs (`diplomacy.is_at_war`)!
+        // Fighter-vs-Fighter air combat ONLY between warring faction pairs!
         let mut losses = [0.0f32; 3];
         for a in 0..active_factions {
             for b in (a + 1)..active_factions {
-                if !state.diplomacy.is_at_war(a as CountryId, b as CountryId, state.war_active) {
+                if !state.diplomacy.factions_at_war(a as u8, b as u8, state.war_active) {
                     continue;
                 }
                 if f_cnt[a] <= 1.0 || f_cnt[b] <= 1.0 {
@@ -434,23 +505,19 @@ pub fn resolve_air_4h_tick(state: &mut SimState, is_night: bool) {
                 losses[a] += (b_eng * (ba / ad) * b_agi_red * b_spd_bon * 0.2 * 0.015).min(f_cnt[a] * 0.12);
             }
         }
-        for c in 0..active_factions {
-            if losses[c] > 0.0 && f_cnt[c] > 0.0 {
-                let cid = c as CountryId;
-                for w in &mut state.air_wings {
-                    if w.count < 1.0 || w.region_local as usize != ri || w.role != AirRole::Fighter || w.country != cid {
-                        continue;
-                    }
-                    w.count = (w.count - losses[c] * (w.count * w.efficiency * weather_eff / f_cnt[c])).max(0.0);
-                }
+        // Distribute fighter losses EXACTLY across participating active wings (`sum(share) == 1.0`, zero grounded/neutral/out-of-range losses!)
+        for &(wi, f, eff_n) in &active_fighters {
+            if losses[f] > 0.0 && f_cnt[f] > 0.0 {
+                let w = &mut state.air_wings[wi];
+                w.count = (w.count - losses[f] * (eff_n / f_cnt[f])).max(0.0);
             }
         }
 
         // Air Superiority Ratio using ME's `AIR_REGION_SUPERIORITY_PIXEL_SCALE = 0.02`
         let area_denom = (state.scenario.regions[ri].pixel_area as f32 * pix_scale).max(40.0);
         let mut sup_pts = [0.0f32; 3];
-        for c in 0..active_factions {
-            sup_pts[c] = (f_cnt[c] + cas_cnt[c] * 0.5) / area_denom;
+        for f in 0..active_factions {
+            sup_pts[f] = (f_cnt[f] + cas_cnt[f] * 0.5) / area_denom;
         }
         let enemy_sup_of_ger = sup_pts[1]
             + if state.diplomacy.at_war[0][2] { sup_pts[2] } else { 0.0 };
@@ -467,51 +534,55 @@ pub fn resolve_air_4h_tick(state: &mut SimState, is_night: bool) {
 
         // Disruption & State AA reduce CAS/Logistics/Strat effectiveness against warring enemy skies
         let mut cas_eff = [1.0f32; 3];
-        for c in 0..active_factions {
+        for f in 0..active_factions {
             let mut host_f = 0.0f32;
             let mut max_aa = 0.0f32;
             for e in 0..active_factions {
-                if e != c && state.diplomacy.is_at_war(c as CountryId, e as CountryId, state.war_active) {
+                if e != f && state.diplomacy.factions_at_war(f as u8, e as u8, state.war_active) {
                     host_f += f_cnt[e] * int_bonus[e];
-                    max_aa = max_aa.max(am[e].state_aa_shootdown);
+                    max_aa = max_aa.max(fac_aa_shoot[e]);
                 }
             }
-            cas_eff[c] = (1.0 - (host_f / (f_cnt[c] + cas_cnt[c] + 25.0)).clamp(0.0, 0.78))
+            cas_eff[f] = (1.0 - (host_f / (f_cnt[f] + cas_cnt[f] + 25.0)).clamp(0.0, 0.78))
                 * (1.0 - max_aa)
                 * if is_night { 0.10 } else { 1.0 };
         }
 
-        // M2/M3 Real Logistics Strike & Strategic Bombing (only against warring targets holding tiles in region `ri`!)
+        // M2/M3 Real Logistics Strike & Strategic Bombing (against dominant warring target nation in region `ri`!)
         for a in 0..active_factions {
             if log_dmg[a] <= 1.0 && strat_dmg[a] <= 2.0 {
                 continue;
             }
-            // Pick warring enemy with most provinces in this strategic region
-            let target_opt = (0..active_factions)
-                .filter(|&b| b != a && state.diplomacy.is_at_war(a as CountryId, b as CountryId, state.war_active) && reg_owner_cnt[ri][b] > 0)
-                .max_by_key(|&b| reg_owner_cnt[ri][b]);
-            let Some(b) = target_opt else {
+            let target_fac_opt = (0..active_factions)
+                .filter(|&b| b != a && state.diplomacy.factions_at_war(a as u8, b as u8, state.war_active) && reg_fac_cnt[ri][b] > 0)
+                .max_by_key(|&b| reg_fac_cnt[ri][b]);
+            let Some(b_fac) = target_fac_opt else {
                 continue;
             };
+            let target_nat = (0..num_n)
+                .filter(|&ni| nation_faction(ni as CountryId, is_8n) as usize == b_fac && reg_nat_cnt[ri][ni] > 0)
+                .max_by_key(|&ni| reg_nat_cnt[ri][ni])
+                .unwrap_or(b_fac);
             if log_dmg[a] > 1.0 {
                 let eff_l = log_dmg[a] * cas_eff[a];
-                match b {
+                match b_fac {
                     0 => state.regions[ri].supply_disruption_ger = (state.regions[ri].supply_disruption_ger + eff_l * 0.00018).min(0.45),
                     1 => state.regions[ri].supply_disruption_pol = (state.regions[ri].supply_disruption_pol + eff_l * 0.00018).min(0.45),
                     _ => state.regions[ri].supply_disruption_comintern = (state.regions[ri].supply_disruption_comintern + eff_l * 0.00018).min(0.45),
                 }
                 let train_kill_ic = (eff_l * 0.015).min(45.0);
                 let truck_kill_ic = (eff_l * 0.025).min(60.0);
-                state.sticky_prod[b].stockpiles_ic[EQ_TRAIN] =
-                    (state.sticky_prod[b].stockpiles_ic[EQ_TRAIN] - train_kill_ic).max(0.0);
-                state.sticky_prod[b].stockpiles_ic[EQ_TRUCK] =
-                    (state.sticky_prod[b].stockpiles_ic[EQ_TRUCK] - truck_kill_ic).max(0.0);
+                state.sticky_prod[target_nat].stockpiles_ic[EQ_TRAIN] =
+                    (state.sticky_prod[target_nat].stockpiles_ic[EQ_TRAIN] - train_kill_ic).max(0.0);
+                state.sticky_prod[target_nat].stockpiles_ic[EQ_TRUCK] =
+                    (state.sticky_prod[target_nat].stockpiles_ic[EQ_TRUCK] - truck_kill_ic).max(0.0);
                 if eff_l > 120.0 {
+                    let att_nat = if is_8n { log_lead_nat[a] } else { a as CountryId };
                     let hits = state.buildings.apply_logistics_rail_damage(
                         &sc,
                         &state.controllers,
-                        a as CountryId,
-                        b as CountryId,
+                        att_nat,
+                        target_nat as CountryId,
                         ri as u16,
                         eff_l * 0.0009,
                     );
@@ -523,12 +594,13 @@ pub fn resolve_air_4h_tick(state: &mut SimState, is_night: bool) {
             if strat_dmg[a] > 2.0 {
                 let eff_s = strat_dmg[a] * cas_eff[a] * 0.00035;
                 if eff_s > 0.01 {
+                    let att_nat = if is_8n { strat_lead_nat[a] } else { a as CountryId };
                     state.buildings.apply_strategic_bombing_damage(
                         &sc,
                         &state.controllers,
                         &state.state_rep_prov,
-                        a as CountryId,
-                        b as CountryId,
+                        att_nat,
+                        target_nat as CountryId,
                         ri as u16,
                         eff_s,
                     );

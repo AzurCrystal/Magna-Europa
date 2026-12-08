@@ -75,7 +75,7 @@ fn get_arg(args: &[String], flag: &str) -> Option<String> {
 
 fn load_scenario(path: &Path) -> Result<Arc<TheaterScenario>> {
     let bytes = fs::read(path).with_context(|| format!("reading {}", path.display()))?;
-    let sc: TheaterScenario = bincode::deserialize(&bytes)?;
+    let sc = TheaterScenario::from_bytes(&bytes)?;
     Ok(Arc::new(sc))
 }
 
@@ -396,6 +396,7 @@ fn cmd_verify_formulas(args: &[String]) -> Result<()> {
     // 13. DT-13 (M3): True 3-Faction Staged Diplomacy (1939.9 Axis<->Allies ONLY, Comintern PEACE) + 62 Nations
     let mut dip = me_sim::diplomacy::DiplomacyState::default();
     dip.has_comintern = true;
+    dip.num_nations = 3;
     dip.declare_war(COUNTRY_GER, COUNTRY_POL);
     let war_01 = dip.is_at_war(COUNTRY_GER, COUNTRY_POL, true);
     let peace_02 = !dip.is_at_war(COUNTRY_GER, COUNTRY_COMINTERN, true);
@@ -413,11 +414,11 @@ fn cmd_verify_formulas(args: &[String]) -> Result<()> {
 
     // 14. DT-14 (M3): Convoy Efficiency -> UK Imperial Rubber Throttling & MEFO / Special Projects
     let mut mm = me_sim::major_mechanics::MajorMechanicsState::new();
-    let rub_full = mm.neutral_and_imperial_resources(COUNTRY_POL, 1.0, 0.5, true)[5] as f64;
-    let rub_half = mm.neutral_and_imperial_resources(COUNTRY_POL, 0.5, 0.5, true)[5] as f64;
+    let rub_full = mm.neutral_and_imperial_resources(COUNTRY_POL, 1.0, 0.5, true, false)[5] as f64;
+    let rub_half = mm.neutral_and_imperial_resources(COUNTRY_POL, 0.5, 0.5, true, false)[5] as f64;
     let rub_ratio = rub_half / rub_full.max(1e-5);
     mm.projects[0].completed_mask |= 1 << 1; // Jet Engine (+22% air mult!)
-    let jet_air = mm.derived_bonus_mults(COUNTRY_GER).2 as f64;
+    let jet_air = mm.derived_bonus_mults(COUNTRY_GER, false).2 as f64;
     let dt14_err = ((rub_ratio - 0.50).abs() / 0.50) * 100.0;
     checks.push(DiffCheck {
         id: "DT-14".into(),
@@ -1274,6 +1275,7 @@ fn cmd_replay_save(args: &[String]) -> Result<()> {
             retreating: false,
             strat_redeploy: sd.strat_redeploy,
             alive: true,
+            dormant_neutral: false,
             equip: me_sim::designer::DivisionEquipState::full(),
             army_id: 0,
             used_battleplan: false,

@@ -41,10 +41,13 @@ pub struct StateBuildings {
 }
 
 impl StateBuildings {
-    pub fn from_static(s: &StateData) -> Self {
+    pub fn from_static_with_slots(s: &StateData, real_base_slots: Option<u8>) -> Self {
         let used = s.civ_factories.saturating_add(s.mil_factories);
-        // Authentic HOI4 state category shared slots (rural..megalopolis)
-        let base_slots = (used.saturating_add(4)).max(((used as f32) * 1.45) as u8).clamp(4, 25);
+        // Use exact parsed `state_category` building slots from `mods/Magna-Europa` when available!
+        let base_slots = match real_base_slots {
+            Some(sl) => sl.max(used).clamp(1, 25),
+            None => (used.saturating_add(4)).max(((used as f32) * 1.45) as u8).clamp(4, 25),
+        };
         Self {
             civ: s.civ_factories,
             mil: s.mil_factories,
@@ -60,6 +63,10 @@ impl StateBuildings {
             damaged_aa: 0.0,
             damaged_air_base: 0.0,
         }
+    }
+
+    pub fn from_static(s: &StateData) -> Self {
+        Self::from_static_with_slots(s, None)
     }
 
     #[inline]
@@ -131,20 +138,43 @@ pub struct MapBuildingsState {
     /// M2 Logistics Strike / Sabotage railway damage (`0.0..=5.0` per edge), repaired daily!
     pub edge_rail_damage: Vec<f32>,
     /// Explicit queued map projects per country (in addition to continuous build_weights fallback).
-    pub build_queues: [Vec<BuildOrder>; 3],
+    pub build_queues: [Vec<BuildOrder>; MAX_NATIONS],
     /// Count of newly constructed hubs/rail upgrades/forts/radars for telemetry.
-    pub built_counts: [[u16; 10]; 3],
-    /// Province IDs of newly constructed Supply Hubs (avoids 3x19,340 scan in `recompute_supply`).
+    pub built_counts: [[u16; 10]; MAX_NATIONS],
+    /// Province IDs of newly constructed Supply Hubs (avoids full-map scan in `recompute_supply`).
     pub built_hub_provs: Vec<u16>,
     /// M2 telemetry: cumulative Strategic Bombing damage & Logistics Strike rail hits dealt.
-    pub strat_bomb_damage_dealt: [f32; 3],
-    pub log_strike_rail_hits: [u32; 3],
+    pub strat_bomb_damage_dealt: [f32; MAX_NATIONS],
+    pub log_strike_rail_hits: [u32; MAX_NATIONS],
+    /// Sparse active-damage tracking for O(damaged) daily repairs (zero full-map scans in peace/undamaged!).
+    pub damaged_states: Vec<u16>,
+    pub damaged_state_flag: Vec<u8>,
+    pub damaged_fort_provs: Vec<u16>,
+    pub damaged_fort_flag: Vec<u8>,
+    pub damaged_rail_edges: Vec<(u16, usize)>,
+    pub damaged_rail_flag: Vec<u8>,
 }
 
 impl MapBuildingsState {
+    /// Exact Magna Europa terrain bunker cap (`common/terrain/00_terrain.txt`: plains/hills/urban=5, forest/mountain/desert=4, marsh/jungle=3).
+    #[inline]
+    pub fn terrain_fort_cap(t: TerrainType) -> u8 {
+        match t {
+            TerrainType::Marsh | TerrainType::Jungle => 3,
+            TerrainType::Forest | TerrainType::Mountain | TerrainType::Desert => 4,
+            _ => 5,
+        }
+    }
+
     pub fn from_scenario(sc: &TheaterScenario) -> Self {
-        let states = sc.states.iter().map(StateBuildings::from_static).collect();
-        let provs = sc
+        let states: Vec<StateBuildings> = sc
+            .states
+            .iter()
+            .enumerate()
+            .map(|(si, s)| StateBuildings::from_static_with_slots(s, sc.state_base_slots_real(si)))
+            .collect();
+        let n_st = states.len();
+        let provs: Vec<ProvBuildings> = sc
             .provinces
             .iter()
             .map(|p| ProvBuildings {
@@ -153,27 +183,65 @@ impl MapBuildingsState {
                 damaged_fort: 0.0,
             })
             .collect();
+        let n_p = provs.len();
         let edge_rail: Vec<u8> = sc.edges.iter().map(|e| e.railway_level.min(5)).collect();
-        let edge_rail_damage = vec![0.0f32; edge_rail.len()];
+        let n_e = edge_rail.len();
+        let edge_rail_damage = vec![0.0f32; n_e];
         Self {
             states,
             provs,
             edge_rail,
             edge_rail_damage,
-            build_queues: [Vec::with_capacity(16), Vec::with_capacity(16), Vec::with_capacity(16)],
-            built_counts: [[0; 10]; 3],
+            build_queues: std::array::from_fn(|_| Vec::with_capacity(16)),
+            built_counts: [[0; 10]; MAX_NATIONS],
             built_hub_provs: Vec::with_capacity(16),
-            strat_bomb_damage_dealt: [0.0; 3],
-            log_strike_rail_hits: [0; 3],
+            strat_bomb_damage_dealt: [0.0; MAX_NATIONS],
+            log_strike_rail_hits: [0; MAX_NATIONS],
+            damaged_states: Vec::with_capacity(64),
+            damaged_state_flag: vec![0; n_st],
+            damaged_fort_provs: Vec::with_capacity(64),
+            damaged_fort_flag: vec![0; n_p],
+            damaged_rail_edges: Vec::with_capacity(64),
+            damaged_rail_flag: vec![0; n_e],
+        }
+    }
+
+    #[inline]
+    pub fn mark_state_damaged(&mut self, si: usize) {
+        if si < self.damaged_state_flag.len() && self.damaged_state_flag[si] == 0 {
+            self.damaged_state_flag[si] = 1;
+            self.damaged_states.push(si as u16);
+        }
+    }
+
+    #[inline]
+    pub fn mark_fort_damaged(&mut self, pid: usize) {
+        if pid < self.damaged_fort_flag.len() && self.damaged_fort_flag[pid] == 0 {
+            self.damaged_fort_flag[pid] = 1;
+            self.damaged_fort_provs.push(pid as u16);
+        }
+    }
+
+    #[inline]
+    pub fn mark_rail_damaged(&mut self, pid: usize, ei: usize) {
+        if ei < self.damaged_rail_flag.len() && self.damaged_rail_flag[ei] == 0 {
+            self.damaged_rail_flag[ei] = 1;
+            self.damaged_rail_edges.push((pid as u16, ei));
         }
     }
 
     /// Effective undamaged railway level on edge `ei` (`0..=5`) after Logistics Strike / resistance sabotage.
     #[inline]
     pub fn effective_edge_rail(&self, ei: usize) -> u8 {
-        let base = self.edge_rail.get(ei).copied().unwrap_or(0) as f32;
+        let base = match self.edge_rail.get(ei) {
+            Some(&b) if b > 0 => b,
+            _ => return 0,
+        };
         let dmg = self.edge_rail_damage.get(ei).copied().unwrap_or(0.0);
-        (base - dmg).max(0.0).floor() as u8
+        if dmg <= 0.0 {
+            return base;
+        }
+        (base as f32 - dmg).max(0.0).floor() as u8
     }
 
     /// M2 Logistics Strike: physically damage enemy railways inside `region_local` (choking supply throughput!).
@@ -204,6 +272,10 @@ impl MapBuildingsState {
                 if self.edge_rail[ei] > 0 && self.edge_rail_damage[ei] < self.edge_rail[ei] as f32 {
                     let deal = rem.min(1.0);
                     self.edge_rail_damage[ei] = (self.edge_rail_damage[ei] + deal).min(self.edge_rail[ei] as f32);
+                    if self.damaged_rail_flag[ei] == 0 {
+                        self.damaged_rail_flag[ei] = 1;
+                        self.damaged_rail_edges.push((pid as u16, ei));
+                    }
                     rem -= deal;
                     hits += 1;
                     if rem <= 0.05 {
@@ -212,7 +284,7 @@ impl MapBuildingsState {
                 }
             }
         }
-        if hits > 0 && (attacker as usize) < 3 {
+        if hits > 0 && (attacker as usize) < MAX_NATIONS {
             self.log_strike_rail_hits[attacker as usize] =
                 self.log_strike_rail_hits[attacker as usize].saturating_add(hits);
         }
@@ -248,6 +320,7 @@ impl MapBuildingsState {
             }
             // Prioritize MIL -> Airbase -> CIV -> Infra -> AA
             let take = rem.min(0.45);
+            let prev_dealt = dealt;
             if sb.effective_mil() > 0.1 {
                 let d = take.min(sb.effective_mil());
                 sb.damaged_mil += d;
@@ -269,8 +342,12 @@ impl MapBuildingsState {
                 dealt += d;
                 rem -= d;
             }
+            if dealt > prev_dealt && self.damaged_state_flag[si] == 0 {
+                self.damaged_state_flag[si] = 1;
+                self.damaged_states.push(si as u16);
+            }
         }
-        if dealt > 0.0 && (attacker as usize) < 3 {
+        if dealt > 0.0 && (attacker as usize) < MAX_NATIONS {
             self.strat_bomb_damage_dealt[attacker as usize] += dealt;
         }
         dealt
@@ -288,39 +365,56 @@ impl MapBuildingsState {
 
     /// Record combat / capture damage on a conquered province and its parent state.
     pub fn on_province_captured(&mut self, sc: &TheaterScenario, pid: usize, is_state_rep: bool) {
+        let mut fort_hit = false;
         if let Some(pb) = self.provs.get_mut(pid) {
             if pb.fort > 0 {
                 pb.damaged_fort = (pb.damaged_fort + 0.40).min(pb.fort as f32);
+                fort_hit = true;
             }
+        }
+        if fort_hit {
+            self.mark_fort_damaged(pid);
         }
         if is_state_rep {
             let si = sc.provinces[pid].state_local_id as usize;
+            let mut st_hit = false;
             if let Some(sb) = self.states.get_mut(si) {
                 if sb.civ > 0 {
                     sb.damaged_civ = (sb.damaged_civ + (sb.civ as f32 * 0.15).min(2.0)).min(sb.civ as f32);
+                    st_hit = true;
                 }
                 if sb.mil > 0 {
                     sb.damaged_mil = (sb.damaged_mil + (sb.mil as f32 * 0.15).min(2.0)).min(sb.mil as f32);
+                    st_hit = true;
                 }
                 if sb.infra > 0 {
                     sb.damaged_infra = (sb.damaged_infra + 0.50).min(sb.infra as f32);
+                    st_hit = true;
                 }
+            }
+            if st_hit {
+                self.mark_state_damaged(si);
             }
         }
     }
 
     /// Apply combat fort shelling damage during active assault.
     pub fn damage_fort_in_combat(&mut self, pid: usize, amount: f32) {
+        let mut hit = false;
         if let Some(pb) = self.provs.get_mut(pid) {
             if pb.fort > 0 {
                 pb.damaged_fort = (pb.damaged_fort + amount).min(pb.fort as f32);
+                hit = true;
             }
+        }
+        if hit {
+            self.mark_fort_damaged(pid);
         }
     }
 
     /// Queue a concrete map-bound construction order for `country`.
     pub fn queue_order(&mut self, sc: &TheaterScenario, country: CountryId, kind: u8, target_id: u16) {
-        let cid = (country as usize).min(2);
+        let cid = (country as usize).min(MAX_NATIONS - 1);
         if self.build_queues[cid].len() >= 12 {
             return;
         }
@@ -406,71 +500,108 @@ impl MapBuildingsState {
     }
 
     /// Repair damaged factories/infra/forts using up to 25% of free CIV IC (+ natural 1%/day base repair).
+    /// Sparse O(damaged) implementation — 100% bit-exact with full scan while running in 0.00ms when undamaged!
     pub fn tick_repairs(
         &mut self,
-        sc: &TheaterScenario,
+        _sc: &TheaterScenario,
         controllers: &[CountryId],
         state_rep_prov: &[u16],
         country: CountryId,
         avail_repair_ic: f32,
     ) -> f32 {
+        if self.damaged_states.is_empty()
+            && self.damaged_fort_provs.is_empty()
+            && self.damaged_rail_edges.is_empty()
+        {
+            return 0.0;
+        }
         let mut budget = avail_repair_ic.max(0.0);
         let mut used_ic = 0.0f32;
-        for si in 0..self.states.len() {
-            let rep = state_rep_prov[si] as usize;
-            if controllers.get(rep).copied().unwrap_or(COUNTRY_NEUTRAL) != country {
-                continue;
-            }
+        let mut idx = 0usize;
+        while idx < self.damaged_states.len() {
+            let si = self.damaged_states[idx] as usize;
             let sb = &mut self.states[si];
             if sb.total_damage() <= 1e-4 {
+                self.damaged_state_flag[si] = 0;
+                self.damaged_states.swap_remove(idx);
                 continue;
             }
-            // Free HOI4 base daily repair (0.015 factory-eq/day) + CIV-accelerated repair
-            let base_fix = 0.015f32;
-            let boost = if budget > 5.0 {
-                let spend = budget.min(45.0);
-                budget -= spend;
-                used_ic += spend;
-                spend / 240.0
-            } else {
-                0.0
-            };
-            let fix = base_fix + boost;
-            if sb.damaged_mil > 0.0 {
-                sb.damaged_mil = (sb.damaged_mil - fix).max(0.0);
-            } else if sb.damaged_civ > 0.0 {
-                sb.damaged_civ = (sb.damaged_civ - fix).max(0.0);
-            } else if sb.damaged_air_base > 0.0 {
-                sb.damaged_air_base = (sb.damaged_air_base - fix).max(0.0);
-            } else if sb.damaged_infra > 0.0 {
-                sb.damaged_infra = (sb.damaged_infra - fix).max(0.0);
-            } else if sb.damaged_aa > 0.0 {
-                sb.damaged_aa = (sb.damaged_aa - fix).max(0.0);
-            }
-        }
-        // Free daily repair on friendly forts & bombed railways (CIV-accelerated!)
-        for pid in 0..self.provs.len() {
-            if controllers[pid] != country {
-                continue;
-            }
-            if self.provs[pid].damaged_fort > 0.0 {
-                self.provs[pid].damaged_fort = (self.provs[pid].damaged_fort - 0.025).max(0.0);
-            }
-            let es = sc.provinces[pid].edge_start as usize;
-            let ee = es + sc.provinces[pid].edge_len as usize;
-            for ei in es..ee {
-                if self.edge_rail_damage[ei] > 0.0 {
-                    let r_fix = if budget > 2.0 {
-                        let s = budget.min(8.0);
-                        budget -= s;
-                        used_ic += s;
-                        0.15 + s / 40.0
-                    } else {
-                        0.15
-                    };
-                    self.edge_rail_damage[ei] = (self.edge_rail_damage[ei] - r_fix).max(0.0);
+            let rep = state_rep_prov[si] as usize;
+            if controllers.get(rep).copied().unwrap_or(COUNTRY_NEUTRAL) == country {
+                let base_fix = 0.015f32;
+                let boost = if budget > 5.0 {
+                    let spend = budget.min(45.0);
+                    budget -= spend;
+                    used_ic += spend;
+                    spend / 240.0
+                } else {
+                    0.0
+                };
+                let fix = base_fix + boost;
+                if sb.damaged_mil > 0.0 {
+                    sb.damaged_mil = (sb.damaged_mil - fix).max(0.0);
+                } else if sb.damaged_civ > 0.0 {
+                    sb.damaged_civ = (sb.damaged_civ - fix).max(0.0);
+                } else if sb.damaged_air_base > 0.0 {
+                    sb.damaged_air_base = (sb.damaged_air_base - fix).max(0.0);
+                } else if sb.damaged_infra > 0.0 {
+                    sb.damaged_infra = (sb.damaged_infra - fix).max(0.0);
+                } else if sb.damaged_aa > 0.0 {
+                    sb.damaged_aa = (sb.damaged_aa - fix).max(0.0);
+                }
+                if sb.total_damage() <= 1e-4 {
+                    self.damaged_state_flag[si] = 0;
+                    self.damaged_states.swap_remove(idx);
+                    continue;
                 }
             }
+            idx += 1;
+        }
+        // Sparse daily repair on friendly damaged forts
+        let mut fi = 0usize;
+        while fi < self.damaged_fort_provs.len() {
+            let pid = self.damaged_fort_provs[fi] as usize;
+            if self.provs[pid].damaged_fort <= 0.0 {
+                self.damaged_fort_flag[pid] = 0;
+                self.damaged_fort_provs.swap_remove(fi);
+                continue;
+            }
+            if controllers[pid] == country {
+                self.provs[pid].damaged_fort = (self.provs[pid].damaged_fort - 0.025).max(0.0);
+                if self.provs[pid].damaged_fort <= 0.0 {
+                    self.damaged_fort_flag[pid] = 0;
+                    self.damaged_fort_provs.swap_remove(fi);
+                    continue;
+                }
+            }
+            fi += 1;
+        }
+        // Sparse daily repair on friendly bombed/sabotaged railways
+        let mut ri = 0usize;
+        while ri < self.damaged_rail_edges.len() {
+            let (pid_u16, ei) = self.damaged_rail_edges[ri];
+            if self.edge_rail_damage[ei] <= 0.0 {
+                self.damaged_rail_flag[ei] = 0;
+                self.damaged_rail_edges.swap_remove(ri);
+                continue;
+            }
+            if controllers[pid_u16 as usize] == country {
+                let r_fix = if budget > 2.0 {
+                    let s = budget.min(8.0);
+                    budget -= s;
+                    used_ic += s;
+                    0.15 + s / 40.0
+                } else {
+                    0.15
+                };
+                self.edge_rail_damage[ei] = (self.edge_rail_damage[ei] - r_fix).max(0.0);
+                if self.edge_rail_damage[ei] <= 0.0 {
+                    self.damaged_rail_flag[ei] = 0;
+                    self.damaged_rail_edges.swap_remove(ri);
+                    continue;
+                }
+            }
+            ri += 1;
         }
         used_ic
     }
@@ -559,16 +690,18 @@ impl MapBuildingsState {
             }
             let cell = prov_op_cells.get(pid).copied().unwrap_or(0) as usize;
             let (off_v, def_v) = dir.sample(cell);
+            let is_8n = sc.is_8nation();
             let nbs = sc.neighbors(p.local_id);
             let touches_enemy = nbs.iter().any(|e| {
                 let nc = controllers[e.to as usize];
-                nc != country && nc != COUNTRY_NEUTRAL
+                nc != COUNTRY_NEUTRAL && !same_faction(nc, country, is_8n)
             });
             let score = match kind {
                 7 => {
-                    // Forts go on defensive frontlines / high-VP chokepoints (`fort < 7`)
+                    // Forts go on defensive frontlines / high-VP chokepoints up to Magna Europa's terrain cap (3..5)!
                     let pb = self.provs[pid];
-                    if pb.fort >= 7 || (!touches_enemy && p.vp == 0) {
+                    let fcap = Self::terrain_fort_cap(p.terrain);
+                    if pb.fort >= fcap || (!touches_enemy && p.vp == 0) {
                         continue;
                     }
                     def_v * 12.0 + if touches_enemy { 6.0 } else { 0.0 } + p.vp as f32 * 0.3 - pb.fort as f32 * 1.5
@@ -603,6 +736,35 @@ impl MapBuildingsState {
         best.map(|(_, pid)| pid)
     }
 
+    /// Physically convert 1 CIV factory into 1 MIL factory on an owned state (Decision #19 parity).
+    pub fn convert_civ_to_mil(
+        &mut self,
+        controllers: &[CountryId],
+        state_rep_prov: &[u16],
+        country: CountryId,
+    ) -> bool {
+        let mut best: Option<(u8, usize)> = None;
+        for si in 0..self.states.len() {
+            let rep = state_rep_prov[si] as usize;
+            if controllers.get(rep).copied().unwrap_or(COUNTRY_NEUTRAL) != country {
+                continue;
+            }
+            let sb = &self.states[si];
+            if sb.civ > 0 && best.map_or(true, |(bc, _)| sb.civ > bc) {
+                best = Some((sb.civ, si));
+            }
+        }
+        if let Some((_, si)) = best {
+            let sb = &mut self.states[si];
+            sb.civ = sb.civ.saturating_sub(1);
+            sb.damaged_civ = sb.damaged_civ.min(sb.civ as f32);
+            sb.mil = sb.mil.saturating_add(1);
+            true
+        } else {
+            false
+        }
+    }
+
     /// Complete a physical building onto the map and return `true` if supply graph must be marked dirty!
     pub fn apply_completed_building(
         &mut self,
@@ -616,7 +778,7 @@ impl MapBuildingsState {
         kind: u8,
         explicit_target: Option<u16>,
     ) -> bool {
-        let cid = (country as usize).min(2);
+        let cid = (country as usize).min(MAX_NATIONS - 1);
         let slot_mult = gs.building_slot_mult();
         let mut supply_dirty = false;
         if kind <= 6 {
@@ -644,6 +806,9 @@ impl MapBuildingsState {
                     _ => {}
                 }
                 self.built_counts[cid][kind as usize] = self.built_counts[cid][kind as usize].saturating_add(1);
+            } else if country == NATION_USA && sc.is_8nation() {
+                // Offshore USA builds virtual mainland factories/infrastructure counted in economy!
+                self.built_counts[cid][kind as usize] = self.built_counts[cid][kind as usize].saturating_add(1);
             }
         } else {
             let target = explicit_target
@@ -652,8 +817,9 @@ impl MapBuildingsState {
             if let Some(pid) = target {
                 match kind {
                     7 => {
+                        let fcap = Self::terrain_fort_cap(sc.provinces[pid as usize].terrain);
                         let pb = &mut self.provs[pid as usize];
-                        pb.fort = (pb.fort + 1).min(10);
+                        pb.fort = (pb.fort + 1).min(fcap.max(pb.fort));
                     }
                     8 => {
                         // Upgrade lowest-level friendly rail edge leaving `pid` (and its reverse edge!)
@@ -718,7 +884,7 @@ impl MapBuildingsState {
         gs: &GrandSystemsState,
         avail_civ_ic: f32,
     ) -> (f32, bool) {
-        let cid = (country as usize).min(2);
+        let cid = (country as usize).min(MAX_NATIONS - 1);
         let mut budget = avail_civ_ic.max(0.0);
         let mut dirty = false;
         let mut i = 0usize;

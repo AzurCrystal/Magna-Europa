@@ -23,16 +23,22 @@ struct RawState {
     owner: String,
     is_core_ger: bool,
     is_core_pol: bool,
+    core_tags: Vec<String>,
     manpower: u32,
     infra: u8,
     civ: u8,
     mil: u8,
+    dockyard: u8,
+    max_slots: u8,
+    resources: [f32; 7],
     air_base: u8,
     radar: u8,
     anti_air: u8,
     provinces: Vec<u32>,
     vps: HashMap<u32, u16>,
     forts: HashMap<u32, u8>,
+    naval_bases: HashMap<u32, u8>,
+    coastal_bunkers: HashMap<u32, u8>,
 }
 
 #[derive(Debug, Clone)]
@@ -298,8 +304,24 @@ fn main() -> Result<()> {
         railway_edges.len()
     );
 
-    // 6. history/states/*.txt as of 1939.9.1 & map/strategicregions/*.txt
-    let states = parse_states(&mod_dir.join("history/states"))?;
+    // Optional real-save import FIRST so we know exact start date cutoff for history/states/*.txt!
+    let mut save_data = if let Some(ref sp) = from_save {
+        Some(parse_save_for_compile(sp, &theater)?)
+    } else {
+        None
+    };
+
+    let cutoff_date: (u32, u32, u32) = save_data
+        .as_ref()
+        .and_then(|sd| parse_date_tuple(&sd.start_date))
+        .unwrap_or_else(|| match theater.as_str() {
+            "barbarossa_1941" => (1941, 6, 22),
+            "europe_8nation" | "europe_3faction" => (1936, 1, 1),
+            _ => (1939, 9, 1),
+        });
+
+    // 6. history/states/*.txt as of exact scenario cutoff_date & map/strategicregions/*.txt
+    let states = parse_states(&mod_dir.join("history/states"), cutoff_date)?;
     let mut prov_to_state: HashMap<u32, usize> = HashMap::with_capacity(22_000);
     for (si, st) in states.iter().enumerate() {
         for &pid in &st.provinces {
@@ -314,8 +336,11 @@ fn main() -> Result<()> {
         }
     }
     println!(
-        "Loaded {} states (dated to 1939.9.1) and {} strategic regions.",
+        "Loaded {} states (dated strictly to {:04}-{:02}-{:02}) and {} strategic regions.",
         states.len(),
+        cutoff_date.0,
+        cutoff_date.1,
+        cutoff_date.2,
         raw_regions.len()
     );
 
@@ -336,14 +361,10 @@ fn main() -> Result<()> {
         berlin_mod, berlin_x, berlin_y, warsaw_mod, warsaw_x, warsaw_y, moscow_mod
     );
 
-    // Optional real-save import (controllers, divisions, air wings, start date!)
-    let mut save_data = if let Some(ref sp) = from_save {
-        Some(parse_save_for_compile(sp, &theater)?)
-    } else {
-        None
-    };
-
-    // Map country tag -> faction side (0 = Axis/GER, 1 = Opposing POL/SOV/Allies, 255 = Neutral)
+    // Map country tag -> nation/faction ID (2-side, 3-faction, or V5 8-nation).
+    // In 1936 8-nation starts (`cutoff_date.0 < 1938`), AUS and CZE begin neutral and flip via historical Anschluss / Fate of Czechoslovakia!
+    let pre_anschluss = cutoff_date < (1938, 3, 1);
+    let pre_czech = cutoff_date < (1939, 3, 1);
     let map_tag_for_theater = |tag: &str, cx: f32, cy: f32| -> Option<CountryId> {
         match theater.as_str() {
             "barbarossa_1941" => match tag {
@@ -356,6 +377,21 @@ fn main() -> Result<()> {
                 }
                 "SOV" | "SOU" | "POL" | "DNZ" | "LIT" | "LAT" | "EST" => Some(COUNTRY_POL),
                 _ => None,
+            },
+            "europe_8nation" => match tag {
+                "GER" | "RKO" | "RKU" | "RKN" | "RKB" | "RKH" => Some(NATION_GER),
+                "AUS" => Some(if pre_anschluss { COUNTRY_NEUTRAL } else { NATION_GER }),
+                "CZE" => Some(if pre_czech { COUNTRY_NEUTRAL } else { NATION_ALM }),
+                "ITA" | "LBA" => Some(NATION_ITA),
+                "ROM" | "HUN" | "BUL" | "FIN" | "SLO" => Some(NATION_AXM),
+                "ENG" | "CAN" | "EGY" | "GIB" | "MLT" | "CYP" | "IRQ" | "KUW" | "SUD"
+                | "PAL" | "JOR" | "ICE" => Some(NATION_ENG),
+                "FRA" | "TUN" | "ALG" | "MOR" | "SYR" | "LEB" => Some(NATION_FRA),
+                "POL" | "DNZ" | "HOL" | "BEL" | "LUX" | "NOR" | "DEN" | "YUG"
+                | "GRE" | "ALB" => Some(NATION_ALM),
+                "USA" => Some(NATION_USA),
+                "SOV" | "SOU" | "LIT" | "LAT" | "EST" | "TAN" | "MON" => Some(NATION_SOV),
+                _ => Some(COUNTRY_NEUTRAL),
             },
             "europe_3faction" => match tag {
                 "GER" | "ITA" | "SLO" | "HUN" | "ROM" | "FIN" | "BUL" | "RKO" | "RKU" | "RKN" | "RKB" | "RKH" => {
@@ -432,7 +468,9 @@ fn main() -> Result<()> {
     let mut q = VecDeque::new();
     let seeds: Vec<u32> = match theater.as_str() {
         "barbarossa_1941" => vec![berlin_mod, warsaw_mod, konigsberg_mod, moscow_mod],
-        "europe_full" | "europe_3faction" => vec![berlin_mod, warsaw_mod, moscow_mod, paris_mod, london_mod, rome_mod],
+        "europe_full" | "europe_3faction" | "europe_8nation" => {
+            vec![berlin_mod, warsaw_mod, moscow_mod, paris_mod, london_mod, rome_mod]
+        }
         _ => vec![warsaw_mod, berlin_mod, konigsberg_mod],
     };
     for seed in seeds {
@@ -478,17 +516,32 @@ fn main() -> Result<()> {
         neu_cnt
     );
 
-    // 8. Build local states
+    // 8. Build local states + exact V5MapMeta ground truth (resources, dockyards, slots, cores, owner tags)
     let mut state_map: HashMap<u32, u16> = HashMap::new();
     let mut local_states: Vec<StateData> = Vec::new();
     let mut state_acc: Vec<(f64, f64, u32, u16)> = Vec::new();
+    let mut v5_state_resources: Vec<[f32; 7]> = Vec::new();
+    let mut v5_state_dockyards: Vec<u8> = Vec::new();
+    let mut v5_state_max_slots: Vec<u8> = Vec::new();
+    let mut v5_state_core_mask: Vec<u8> = Vec::new();
+    let mut v5_state_owner_tag: Vec<[u8; 3]> = Vec::new();
+    let is_8n_theater = theater == "europe_8nation";
 
     for &pid in &theater_mod_provs {
         let si = prov_to_state[&pid];
         let st = &states[si];
         let local_sid = *state_map.entry(st.id).or_insert_with(|| {
             let id = local_states.len() as u16;
-            let owner = if st.owner == "POL" || st.owner == "DNZ" {
+            let eff_st_tag: &str = save_data
+                .as_ref()
+                .and_then(|sd| sd.state_controllers.get(&st.id).map(|s| s.as_str()))
+                .unwrap_or(st.owner.as_str());
+            let owner = if is_8n_theater || theater == "europe_3faction" || theater == "europe_full" || theater == "barbarossa_1941" {
+                let p_cx = (sum_x[pid as usize] / pix_cnt[pid as usize].max(1) as f64) as f32;
+                let p_cy = (sum_y[pid as usize] / pix_cnt[pid as usize].max(1) as f64) as f32;
+                map_tag_for_theater(eff_st_tag, p_cx, p_cy)
+                    .unwrap_or_else(|| prov_country_raw.get(&pid).copied().unwrap_or(COUNTRY_NEUTRAL))
+            } else if st.owner == "POL" || st.owner == "DNZ" {
                 COUNTRY_POL
             } else {
                 COUNTRY_GER
@@ -510,6 +563,37 @@ fn main() -> Result<()> {
                 centroid_y: 0.0,
             });
             state_acc.push((0.0, 0.0, 0, 0));
+            v5_state_resources.push(st.resources);
+            v5_state_dockyards.push(st.dockyard);
+            v5_state_max_slots.push(st.max_slots);
+            // Exact 8-nation metropolitan core bitmask from `add_core_of = TAG` (colonial territories stay non-core!)
+            let mut cmask = 0u8;
+            for ct in &st.core_tags {
+                let core_nat = match ct.as_str() {
+                    "GER" => Some(NATION_GER),
+                    "AUS" if !pre_anschluss => Some(NATION_GER),
+                    "ITA" => Some(NATION_ITA),
+                    "ROM" | "HUN" | "BUL" | "FIN" | "SLO" => Some(NATION_AXM),
+                    "ENG" => Some(NATION_ENG),
+                    "FRA" => Some(NATION_FRA),
+                    "POL" | "DNZ" | "HOL" | "BEL" | "LUX" | "NOR" | "DEN" | "YUG" | "GRE" | "ALB" => Some(NATION_ALM),
+                    "CZE" if !pre_czech => Some(NATION_ALM),
+                    "USA" => Some(NATION_USA),
+                    "SOV" | "SOU" | "LIT" | "LAT" | "EST" | "TAN" | "MON" => Some(NATION_SOV),
+                    _ => None,
+                };
+                if let Some(cn) = core_nat {
+                    cmask |= 1u8 << cn;
+                }
+            }
+            v5_state_core_mask.push(cmask);
+            let tb = st.owner.as_bytes();
+            let tag3 = [
+                tb.first().copied().unwrap_or(b' '),
+                tb.get(1).copied().unwrap_or(b' '),
+                tb.get(2).copied().unwrap_or(b' '),
+            ];
+            v5_state_owner_tag.push(tag3);
             id
         });
         let cx = sum_x[pid as usize] / pix_cnt[pid as usize].max(1) as f64;
@@ -627,6 +711,9 @@ fn main() -> Result<()> {
     let mut supply_hubs: Vec<SupplyHubData> = Vec::new();
     let mut max_degree: u8 = 0;
 
+    let mut v5_prov_naval_base: Vec<u8> = Vec::with_capacity(theater_mod_provs.len());
+    let mut v5_prov_coastal_bunker: Vec<u8> = Vec::with_capacity(theater_mod_provs.len());
+
     for (local_id, &pid) in theater_mod_provs.iter().enumerate() {
         let local_u16 = local_id as u16;
         let def = &prov_defs[&pid];
@@ -637,12 +724,16 @@ fn main() -> Result<()> {
         let fort = st.forts.get(&pid).copied().unwrap_or(0);
         let is_cap_ger = match theater.as_str() {
             "barbarossa_1941" => pid == berlin_mod || pid == konigsberg_mod,
-            "europe_full" | "europe_3faction" => pid == berlin_mod || pid == konigsberg_mod || pid == rome_mod,
+            "europe_full" | "europe_3faction" | "europe_8nation" => {
+                pid == berlin_mod || pid == konigsberg_mod || pid == rome_mod
+            }
             _ => pid == berlin_mod || pid == konigsberg_mod,
         };
         let is_cap_pol = match theater.as_str() {
             "barbarossa_1941" => pid == moscow_mod,
-            "europe_full" | "europe_3faction" => pid == moscow_mod || pid == london_mod || pid == paris_mod || pid == warsaw_mod,
+            "europe_full" | "europe_3faction" | "europe_8nation" => {
+                pid == moscow_mod || pid == london_mod || pid == paris_mod || pid == warsaw_mod
+            }
             _ => pid == warsaw_mod,
         };
         let is_hub = supply_nodes.contains(&pid) || is_cap_ger || is_cap_pol;
@@ -694,6 +785,8 @@ fn main() -> Result<()> {
             edge_start,
             edge_len,
         });
+        v5_prov_naval_base.push(st.naval_bases.get(&pid).copied().unwrap_or(0));
+        v5_prov_coastal_bunker.push(st.coastal_bunkers.get(&pid).copied().unwrap_or(0));
     }
 
     let river_edges = edges
@@ -777,24 +870,31 @@ fn main() -> Result<()> {
                 piercing: prc,
                 hardness: hard,
                 speed_kmh: spd,
-                supply_use: sup,
+                // Exact Magna Europa halved battalion scale (inf=500/bat, tank=250/bat, art=250/bat -> 0.5x vanilla)
+                supply_use: if is_armor {
+                    1.25
+                } else if is_mot {
+                    0.90
+                } else {
+                    0.55
+                },
                 recon: if is_armor || is_mot { 2.5 } else { 1.2 },
                 max_entrenchment: if is_armor { 5.0 } else { 8.5 },
                 river_attack_bonus: 0.15,
                 recovery_rate: 0.30,
                 manpower: if is_armor {
-                    12_500
+                    6_250
                 } else if is_mot {
-                    11_000
+                    5_500
                 } else {
-                    10_000
+                    5_000
                 },
                 ic_cost: if is_armor {
-                    5_400.0
+                    2_700.0
                 } else if is_mot {
-                    1_900.0
+                    950.0
                 } else {
-                    720.0
+                    360.0
                 },
             });
             tid_map.insert((cid, stid), id);
@@ -833,24 +933,74 @@ fn main() -> Result<()> {
             })
             .map(|r| r.local_id)
             .unwrap_or(0);
-        for (cid, total_planes) in [
-            (COUNTRY_GER, sd.air_planes[0]),
-            (COUNTRY_POL, sd.air_planes[1]),
-            (COUNTRY_COMINTERN, sd.air_planes[2]),
-        ] {
+        let is_8n = theater == "europe_8nation";
+        let air_slots: Vec<(CountryId, u32)> = if is_8n {
+            let mut v = Vec::with_capacity(MAX_NATIONS);
+            for cid in 0..MAX_NATIONS as u8 {
+                let mut planes = sd.air_planes[cid as usize];
+                if cid == NATION_USA && planes < 400 {
+                    planes = 400; // USAAF pre-war cadre (operates from Allied airbases post-1941.12!)
+                }
+                v.push((cid, planes));
+            }
+            v
+        } else {
+            vec![
+                (COUNTRY_GER, sd.air_planes[0]),
+                (COUNTRY_POL, sd.air_planes[1]),
+                (COUNTRY_COMINTERN, sd.air_planes[2]),
+            ]
+        };
+        for (cid, total_planes) in air_slots {
             if total_planes < 50 {
                 continue;
             }
             let mut rem = total_planes.min(6000);
             let mut w_idx = 0usize;
-            while rem >= 50 && w_idx < 48 {
+            let max_wings = if is_8n { 28 } else { 48 };
+            // Gather each nation's real owned airbase states (sorted by air_base_level desc, then VP desc)
+            let mut own_bases: Vec<(u16, u16)> = local_states
+                .iter()
+                .filter(|s| {
+                    if cid == NATION_USA && is_8n {
+                        s.initial_owner == NATION_ENG && s.air_base_level > 0
+                    } else {
+                        s.initial_owner == cid && s.air_base_level > 0
+                    }
+                })
+                .map(|s| {
+                    let reg = provinces
+                        .iter()
+                        .find(|p| p.state_local_id == s.local_id)
+                        .map(|p| p.region_local_id)
+                        .unwrap_or(0);
+                    (s.local_id, reg)
+                })
+                .collect();
+            own_bases.sort_by(|a, b| {
+                let sa = &local_states[a.0 as usize];
+                let sb = &local_states[b.0 as usize];
+                sb.air_base_level
+                    .cmp(&sa.air_base_level)
+                    .then_with(|| sb.total_vp.cmp(&sa.total_vp))
+            });
+            if own_bases.is_empty() {
+                let fallback_s = local_states
+                    .iter()
+                    .position(|s| s.initial_owner == cid)
+                    .unwrap_or(0) as u16;
+                let fallback_r = provinces
+                    .iter()
+                    .find(|p| p.state_local_id == fallback_s)
+                    .map(|p| p.region_local_id)
+                    .unwrap_or(front_reg);
+                own_bases.push((fallback_s, fallback_r));
+            }
+            while rem >= 50 && w_idx < max_wings {
                 let cnt = rem.min(100) as u16;
                 rem -= cnt as u32;
                 let is_cas = w_idx % 3 == 2;
-                let reg_id = local_regions
-                    .get((front_reg as usize + w_idx) % local_regions.len().max(1))
-                    .map(|r| r.local_id)
-                    .unwrap_or(0);
+                let (home_state, reg_id) = own_bases[w_idx % own_bases.len()];
                 initial_air_wings.push(AirWingSpawn {
                     country: cid,
                     name: format!("EAI-Wing-{}-{}", cid, w_idx + 1),
@@ -860,11 +1010,7 @@ fn main() -> Result<()> {
                     } else {
                         AirMission::AirSuperiority
                     },
-                    home_state_local: local_states
-                        .iter()
-                        .position(|s| s.initial_owner == cid && s.air_base_level > 0)
-                        .or_else(|| local_states.iter().position(|s| s.initial_owner == cid))
-                        .unwrap_or(0) as u16,
+                    home_state_local: home_state,
                     initial_region_local: reg_id,
                     count: cnt,
                     air_attack: if is_cas { 7.0 } else { 30.0 },
@@ -872,28 +1018,81 @@ fn main() -> Result<()> {
                     agility: if is_cas { 38.0 } else { 62.0 },
                     speed: if is_cas { 410.0 } else { 580.0 },
                     ground_attack: if is_cas { 20.0 } else { 0.0 },
-                    range_px: 1400.0,
+                    range_px: if cid == NATION_USA { 1800.0 } else { 1400.0 },
                 });
                 w_idx += 1;
             }
         }
-        let s0_u = initial_units.iter().filter(|u| u.country == COUNTRY_GER).count();
-        let s1_u = initial_units.iter().filter(|u| u.country == COUNTRY_POL).count();
-        let s2_u = initial_units.iter().filter(|u| u.country == COUNTRY_COMINTERN).count();
-        println!(
-            "Imported from real save ({}): {} templates, {} divisions (Axis={}, Allies={}, Comintern={}, snapped={}), {} air wings (Axis={} / Allies={} / Comintern={} planes).",
-            start_date,
-            templates.len(),
-            initial_units.len(),
-            s0_u,
-            s1_u,
-            s2_u,
-            snapped,
-            initial_air_wings.len(),
-            sd.air_planes[0],
-            sd.air_planes[1],
-            sd.air_planes[2]
-        );
+        // Guarantee USA (offshore) has real Inf/Mot/Armor templates even with 0 initial on-map units!
+        if is_8n && !templates.iter().any(|t| t.country == NATION_USA) {
+            for (kind, name, is_arm, is_mot, cw, sa, ha, def, brk, arm, prc, hard, spd, sup, mp, ic) in [
+                (0u8, "USA-Inf-Div", false, false, 20.0, 165.0, 36.0, 355.0, 58.0, 0.0, 26.0, 0.0, 4.0, 0.95, 10_000, 740.0),
+                (1u8, "USA-Mot-Div", false, true, 24.0, 185.0, 52.0, 305.0, 125.0, 8.0, 32.0, 0.14, 9.8, 1.35, 11_000, 1_950.0),
+                (2u8, "USA-Armor-Div", true, true, 30.0, 275.0, 155.0, 235.0, 405.0, 56.0, 66.0, 0.58, 8.6, 1.80, 12_500, 5_600.0),
+            ] {
+                let id = templates.len() as u16;
+                templates.push(DivisionTemplate {
+                    id,
+                    country: NATION_USA,
+                    name: name.to_string(),
+                    is_armor: is_arm,
+                    is_motorized: is_mot,
+                    combat_width: cw,
+                    max_org: if kind == 0 { 64.0 } else { 56.0 },
+                    max_hp: if kind == 0 { 240.0 } else { 260.0 },
+                    soft_attack: sa,
+                    hard_attack: ha,
+                    defense: def,
+                    breakthrough: brk,
+                    armor: arm,
+                    piercing: prc,
+                    hardness: hard,
+                    speed_kmh: spd,
+                    supply_use: sup,
+                    recon: if is_mot { 2.8 } else { 1.4 },
+                    max_entrenchment: if is_arm { 5.0 } else { 8.5 },
+                    river_attack_bonus: 0.20,
+                    recovery_rate: 0.32,
+                    manpower: mp,
+                    ic_cost: ic,
+                });
+            }
+        }
+        if is_8n {
+            let mut n_u = [0usize; MAX_NATIONS];
+            for u in &initial_units {
+                if (u.country as usize) < MAX_NATIONS {
+                    n_u[u.country as usize] += 1;
+                }
+            }
+            println!(
+                "Imported 8-Nation save ({}): {} templates, {} divisions (GER={}, ITA={}, AXM={}, ENG={}, FRA={}, ALM={}, USA={}, SOV={}, snapped={}), {} air wings.",
+                start_date,
+                templates.len(),
+                initial_units.len(),
+                n_u[0], n_u[1], n_u[2], n_u[3], n_u[4], n_u[5], n_u[6], n_u[7],
+                snapped,
+                initial_air_wings.len(),
+            );
+        } else {
+            let s0_u = initial_units.iter().filter(|u| u.country == COUNTRY_GER).count();
+            let s1_u = initial_units.iter().filter(|u| u.country == COUNTRY_POL).count();
+            let s2_u = initial_units.iter().filter(|u| u.country == COUNTRY_COMINTERN).count();
+            println!(
+                "Imported from real save ({}): {} templates, {} divisions (Axis={}, Allies={}, Comintern={}, snapped={}), {} air wings (Axis={} / Allies={} / Comintern={} planes).",
+                start_date,
+                templates.len(),
+                initial_units.len(),
+                s0_u,
+                s1_u,
+                s2_u,
+                snapped,
+                initial_air_wings.len(),
+                sd.air_planes[0],
+                sd.air_planes[1],
+                sd.air_planes[2]
+            );
+        }
     } else {
         // Compile directly from mod history OOB files
         let oob_pairs: Vec<(&str, CountryId)> = match theater.as_str() {
@@ -927,7 +1126,7 @@ fn main() -> Result<()> {
                 if !tmpl_lookup.contains_key(&key) {
                     let id = templates.len() as u16;
                     tmpl_lookup.insert(key, id);
-                    templates.push(compile_template(id, &rt));
+                    templates.push(compile_template(id, &rt, theater == "europe_8nation"));
                 }
             }
             all_units.extend(units);
@@ -1033,6 +1232,12 @@ fn main() -> Result<()> {
             berlin_mod,
             moscow_mod,
         ),
+        "europe_8nation" => (
+            "Magna Europa — MEGA v5 10-Year 8-Nation 3-Faction Full Europe (GER/ITA/AXM vs ENG/FRA/ALM/USA vs SOV)".to_string(),
+            3650u16,
+            berlin_mod,
+            london_mod,
+        ),
         "europe_3faction" => (
             "Magna Europa — M3 10-Year 3-Faction Full Europe (Axis vs Allies vs Comintern)".to_string(),
             3650u16,
@@ -1059,34 +1264,95 @@ fn main() -> Result<()> {
     // Optional dormant reserve slots (`strength_factor = 0.0` -> `alive = false` initially)
     // so Layer 3 Grand Strategy can dynamically recruit & expand armies without changing tensor shapes!
     if reserve_slots_per_side > 0 {
-        let cap2 = mod_to_local.get(&moscow_mod).copied().unwrap_or(cap1);
-        let mut sides = vec![(COUNTRY_GER, cap0), (COUNTRY_POL, cap1)];
-        if theater == "europe_3faction" {
-            sides.push((COUNTRY_COMINTERN, cap2));
-        }
-        for (cid, cap_p) in sides {
-            let tid = templates
+        if theater == "europe_8nation" {
+            let cap_ger = mod_to_local.get(&berlin_mod).copied().unwrap_or(cap0);
+            let cap_ita = mod_to_local.get(&rome_mod).copied().unwrap_or(cap0);
+            let cap_eng = mod_to_local.get(&london_mod).copied().unwrap_or(cap1);
+            let cap_fra = mod_to_local.get(&paris_mod).copied().unwrap_or(cap1);
+            let cap_alm = mod_to_local.get(&warsaw_mod).copied().unwrap_or(cap1);
+            let cap_sov = mod_to_local.get(&moscow_mod).copied().unwrap_or(cap1);
+            let cap_axm = provinces
                 .iter()
-                .position(|t| t.country == cid && !t.is_armor)
-                .or_else(|| templates.iter().position(|t| t.country == cid))
-                .unwrap_or(0) as u16;
-            for r_i in 0..reserve_slots_per_side {
-                initial_units.push(UnitSpawn {
-                    name: format!("Reserve-{}-{}", cid, r_i + 1),
-                    country: cid,
-                    template_id: tid,
-                    prov: cap_p,
-                    experience: 0.15,
-                    strength_factor: 0.0,
-                });
+                .filter(|p| p.initial_owner == NATION_AXM)
+                .max_by_key(|p| p.vp)
+                .map(|p| p.local_id)
+                .unwrap_or(cap_ger);
+            let scale = (reserve_slots_per_side as f32 / 180.0).clamp(0.25, 2.0);
+            let nation_slots: [(CountryId, u16, usize); MAX_NATIONS] = [
+                (NATION_GER, cap_ger, (140.0 * scale).round() as usize),
+                (NATION_ITA, cap_ita, (64.0 * scale).round() as usize),
+                (NATION_AXM, cap_axm, (56.0 * scale).round() as usize),
+                (NATION_ENG, cap_eng, (84.0 * scale).round() as usize),
+                (NATION_FRA, cap_fra, (72.0 * scale).round() as usize),
+                (NATION_ALM, cap_alm, (48.0 * scale).round() as usize),
+                (NATION_USA, cap_eng, (84.0 * scale).round() as usize),
+                (NATION_SOV, cap_sov, (180.0 * scale).round() as usize),
+            ];
+            for (cid, cap_p, slots) in nation_slots {
+                let tid = templates
+                    .iter()
+                    .position(|t| t.country == cid && !t.is_armor)
+                    .or_else(|| templates.iter().position(|t| t.country == cid))
+                    .unwrap_or(0) as u16;
+                for r_i in 0..slots {
+                    initial_units.push(UnitSpawn {
+                        name: format!("Reserve-{}-{}", NATION_TAGS_8[cid as usize], r_i + 1),
+                        country: cid,
+                        template_id: tid,
+                        prov: cap_p,
+                        experience: 0.15,
+                        strength_factor: 0.0,
+                    });
+                }
             }
+            println!(
+                "Added proportional 8-nation dormant reserve slots (total unit tensor slots={}).",
+                initial_units.len()
+            );
+        } else {
+            let cap2 = mod_to_local.get(&moscow_mod).copied().unwrap_or(cap1);
+            let mut sides = vec![(COUNTRY_GER, cap0), (COUNTRY_POL, cap1)];
+            if theater == "europe_3faction" {
+                sides.push((COUNTRY_COMINTERN, cap2));
+            }
+            for (cid, cap_p) in sides {
+                let tid = templates
+                    .iter()
+                    .position(|t| t.country == cid && !t.is_armor)
+                    .or_else(|| templates.iter().position(|t| t.country == cid))
+                    .unwrap_or(0) as u16;
+                for r_i in 0..reserve_slots_per_side {
+                    initial_units.push(UnitSpawn {
+                        name: format!("Reserve-{}-{}", cid, r_i + 1),
+                        country: cid,
+                        template_id: tid,
+                        prov: cap_p,
+                        experience: 0.15,
+                        strength_factor: 0.0,
+                    });
+                }
+            }
+            println!(
+                "Added {} dormant recruitment reserve slots per faction (total unit tensor slots={}).",
+                reserve_slots_per_side,
+                initial_units.len()
+            );
         }
-        println!(
-            "Added {} dormant recruitment reserve slots per faction (total unit tensor slots={}).",
-            reserve_slots_per_side,
-            initial_units.len()
-        );
     }
+
+    let v5_meta = if is_8n_theater {
+        Some(V5MapMeta {
+            state_resources: v5_state_resources,
+            state_dockyards: v5_state_dockyards,
+            state_max_slots: v5_state_max_slots,
+            state_core_mask: v5_state_core_mask,
+            state_owner_tag: v5_state_owner_tag,
+            prov_naval_base: v5_prov_naval_base,
+            prov_coastal_bunker: v5_prov_coastal_bunker,
+        })
+    } else {
+        None
+    };
 
     let scenario = TheaterScenario {
         name: scen_name,
@@ -1107,12 +1373,13 @@ fn main() -> Result<()> {
         ger_capital_prov: cap0,
         pol_capital_prov: cap1,
         raster,
+        v5_meta,
     };
 
     if let Some(parent) = out_path.parent() {
         fs::create_dir_all(parent)?;
     }
-    let bytes = bincode::serialize(&scenario)?;
+    let bytes = scenario.to_bytes()?;
     fs::write(&out_path, &bytes)?;
     println!(
         "Saved {} ({:.2} MB) successfully!",
@@ -1564,15 +1831,82 @@ fn parse_railways(path: &Path) -> Result<HashMap<(u32, u32), u8>> {
     Ok(map)
 }
 
-fn parse_states(dir: &Path) -> Result<Vec<RawState>> {
+fn parse_date_tuple(s: &str) -> Option<(u32, u32, u32)> {
+    let parts: Vec<u32> = s
+        .split(|c: char| !c.is_ascii_digit())
+        .filter(|p| !p.is_empty())
+        .filter_map(|p| p.parse::<u32>().ok())
+        .collect();
+    if parts.len() >= 3 && parts[0] >= 1900 {
+        Some((parts[0], parts[1], parts[2]))
+    } else {
+        None
+    }
+}
+
+/// Remove all `YYYY.M.D = { ... }` dated sub-blocks from a state `history` body so base 1936 regexes
+/// never accidentally match 1939/1941 buildings, VPs, or forts!
+fn strip_dated_blocks(hist_body: &str, re_date: &Regex) -> String {
+    let mut out = String::with_capacity(hist_body.len());
+    let bytes = hist_body.as_bytes();
+    let mut cursor = 0usize;
+    for m in re_date.find_iter(hist_body) {
+        if m.start() < cursor {
+            continue;
+        }
+        out.push_str(&hist_body[cursor..m.start()]);
+        // Find matching closing brace starting from the `{` at `m.end() - 1`
+        let open_pos = m.end() - 1;
+        let mut depth = 0i32;
+        let mut end_pos = hist_body.len();
+        for (i, &b) in bytes[open_pos..].iter().enumerate() {
+            if b == b'{' {
+                depth += 1;
+            } else if b == b'}' {
+                depth -= 1;
+                if depth == 0 {
+                    end_pos = open_pos + i + 1;
+                    break;
+                }
+            }
+        }
+        cursor = end_pos;
+    }
+    if cursor < hist_body.len() {
+        out.push_str(&hist_body[cursor..]);
+    }
+    out
+}
+
+fn state_category_slots(cat: &str) -> u8 {
+    match cat {
+        "wasteland" | "enclave" | "tiny_island" => 0,
+        "pastoral" | "small_island" => 1,
+        "rural" => 2,
+        "town" => 4,
+        "large_town" => 5,
+        "city" => 6,
+        "large_city" => 8,
+        "metropolis" => 10,
+        "megalopolis" => 12,
+        _ => 4,
+    }
+}
+
+fn parse_states(dir: &Path, cutoff_date: (u32, u32, u32)) -> Result<Vec<RawState>> {
     let re_id = Regex::new(r"\bid\s*=\s*(\d+)")?;
     let re_manpower = Regex::new(r"\bmanpower\s*=\s*(\d+)")?;
+    let re_state_cat = Regex::new(r"\bstate_category\s*=\s*([a-z_]+)")?;
+    let re_res_block = Regex::new(r"\bresources\s*=\s*\{")?;
+    let re_res_entry = Regex::new(r"\b(oil|steel|aluminium|tungsten|chromium|rubber|coal)\s*=\s*([0-9.]+)")?;
     let re_owner = Regex::new(r"\bowner\s*=\s*([A-Z0-9]{3})")?;
+    let re_core_any = Regex::new(r"\badd_core_of\s*=\s*([A-Z0-9]{3})")?;
     let re_core_ger = Regex::new(r"\badd_core_of\s*=\s*GER\b")?;
     let re_core_pol = Regex::new(r"\badd_core_of\s*=\s*POL\b")?;
     let re_infra = Regex::new(r"\binfrastructure\s*=\s*(\d+)")?;
     let re_civ = Regex::new(r"\bindustrial_complex\s*=\s*(\d+)")?;
     let re_mil = Regex::new(r"\barms_factory\s*=\s*(\d+)")?;
+    let re_dockyard = Regex::new(r"\bdockyard\s*=\s*(\d+)")?;
     let re_airbase = Regex::new(r"\bair_base\s*=\s*(\d+)")?;
     let re_radar = Regex::new(r"\bradar_station\s*=\s*(\d+)")?;
     let re_aa = Regex::new(r"\banti_air_building\s*=\s*(\d+)")?;
@@ -1580,6 +1914,8 @@ fn parse_states(dir: &Path) -> Result<Vec<RawState>> {
     let re_provs = Regex::new(r"provinces\s*=\s*\{([^}]+)\}")?;
     let re_date = Regex::new(r"(\d{4})\.(\d{1,2})\.(\d{1,2})\s*=\s*\{")?;
     let re_bunker = Regex::new(r"(\d+)\s*=\s*\{[^}]*\bbunker\s*=\s*(\d+)")?;
+    let re_naval_base = Regex::new(r"(\d+)\s*=\s*\{[^}]*\bnaval_base\s*=\s*(\d+)")?;
+    let re_cbunker = Regex::new(r"(\d+)\s*=\s*\{[^}]*\bcoastal_bunker\s*=\s*(\d+)")?;
 
     let mut out = Vec::with_capacity(3100);
     for entry in fs::read_dir(dir)? {
@@ -1615,83 +1951,57 @@ fn parse_states(dir: &Path) -> Result<Vec<RawState>> {
             })
             .unwrap_or_default();
 
-        // Extract history block
+        // Parse exact state resources `[oil, steel, aluminium, tungsten, chromium, rubber, coal]`
+        let mut resources = [0.0f32; 7];
+        if let Some(rm) = re_res_block.find(&clean) {
+            if let Some(rb) = extract_braced_body(&clean[rm.end() - 1..]) {
+                for cap in re_res_entry.captures_iter(rb) {
+                    let val: f32 = cap[2].parse().unwrap_or(0.0);
+                    let idx = match &cap[1] {
+                        "oil" => 0,
+                        "steel" => 1,
+                        "aluminium" => 2,
+                        "tungsten" => 3,
+                        "chromium" => 4,
+                        "rubber" => 5,
+                        "coal" => 6,
+                        _ => continue,
+                    };
+                    resources[idx] += val;
+                }
+            }
+        }
+        let max_slots = re_state_cat
+            .captures(&clean)
+            .map(|c| state_category_slots(&c[1]))
+            .unwrap_or(4);
+
+        // Extract history block and STRIP all dated blocks before reading base 1936 state!
         let hist_body = clean
             .find("history")
             .and_then(|pos| clean[pos..].find('{').map(|o| &clean[pos + o..]))
             .and_then(extract_braced_body)
             .unwrap_or(&clean);
+        let base_hist = strip_dated_blocks(hist_body, &re_date);
 
-        // Base owner before dated blocks
         let mut owner = re_owner
-            .captures(hist_body)
+            .captures(&base_hist)
             .map(|c| c[1].to_string())
             .unwrap_or_else(|| "UNK".to_string());
+        let mut infra: u8 = re_infra.captures(&base_hist).and_then(|c| c[1].parse().ok()).unwrap_or(2);
+        let mut civ: u8 = re_civ.captures(&base_hist).and_then(|c| c[1].parse().ok()).unwrap_or(0);
+        let mut mil: u8 = re_mil.captures(&base_hist).and_then(|c| c[1].parse().ok()).unwrap_or(0);
+        let mut dockyard: u8 = re_dockyard.captures(&base_hist).and_then(|c| c[1].parse().ok()).unwrap_or(0);
+        let mut air_base: u8 = re_airbase.captures(&base_hist).and_then(|c| c[1].parse().ok()).unwrap_or(0);
+        let mut radar: u8 = re_radar.captures(&base_hist).and_then(|c| c[1].parse().ok()).unwrap_or(0);
+        let mut anti_air: u8 = re_aa.captures(&base_hist).and_then(|c| c[1].parse().ok()).unwrap_or(0);
 
-        let mut infra: u8 = re_infra
-            .captures(hist_body)
-            .and_then(|c| c[1].parse().ok())
-            .unwrap_or(2);
-        let mut civ: u8 = re_civ
-            .captures(hist_body)
-            .and_then(|c| c[1].parse().ok())
-            .unwrap_or(0);
-        let mut mil: u8 = re_mil
-            .captures(hist_body)
-            .and_then(|c| c[1].parse().ok())
-            .unwrap_or(0);
-        let mut air_base: u8 = re_airbase
-            .captures(hist_body)
-            .and_then(|c| c[1].parse().ok())
-            .unwrap_or(0);
-        let mut radar: u8 = re_radar
-            .captures(hist_body)
-            .and_then(|c| c[1].parse().ok())
-            .unwrap_or(0);
-        let mut anti_air: u8 = re_aa
-            .captures(hist_body)
-            .and_then(|c| c[1].parse().ok())
-            .unwrap_or(0);
-
-        let mut dated_blocks: Vec<((u32, u32, u32), &str)> = Vec::new();
-        for cap in re_date.captures_iter(hist_body) {
-            let y: u32 = cap[1].parse().unwrap_or(9999);
-            let m: u32 = cap[2].parse().unwrap_or(1);
-            let d: u32 = cap[3].parse().unwrap_or(1);
-            if (y, m, d) <= (1939, 9, 1) {
-                let m0 = cap.get(0).unwrap();
-                if let Some(body) = extract_braced_body(&hist_body[m0.end() - 1..]) {
-                    dated_blocks.push(((y, m, d), body));
-                }
-            }
-        }
-        dated_blocks.sort_by_key(|k| k.0);
-        for (_, body) in dated_blocks {
-            if let Some(c) = re_owner.captures(body) {
-                owner = c[1].to_string();
-            }
-            if let Some(c) = re_infra.captures(body) {
-                infra = c[1].parse().unwrap_or(infra);
-            }
-            if let Some(c) = re_civ.captures(body) {
-                civ = c[1].parse().unwrap_or(civ);
-            }
-            if let Some(c) = re_mil.captures(body) {
-                mil = c[1].parse().unwrap_or(mil);
-            }
-            if let Some(c) = re_airbase.captures(body) {
-                air_base = c[1].parse().unwrap_or(air_base);
-            }
-            if let Some(c) = re_radar.captures(body) {
-                radar = c[1].parse().unwrap_or(radar);
-            }
-            if let Some(c) = re_aa.captures(body) {
-                anti_air = c[1].parse().unwrap_or(anti_air);
-            }
-        }
-
+        let mut core_tags: Vec<String> = re_core_any
+            .captures_iter(&base_hist)
+            .map(|c| c[1].to_string())
+            .collect();
         let mut vps = HashMap::new();
-        for cap in re_vp.captures_iter(hist_body) {
+        for cap in re_vp.captures_iter(&base_hist) {
             let nums: Vec<u32> = cap[1]
                 .split_whitespace()
                 .filter_map(|t| t.parse::<u32>().ok())
@@ -1700,11 +2010,72 @@ fn parse_states(dir: &Path) -> Result<Vec<RawState>> {
                 vps.insert(chunk[0], chunk[1].min(u16::MAX as u32) as u16);
             }
         }
-
         let mut forts = HashMap::new();
-        for cap in re_bunker.captures_iter(hist_body) {
+        for cap in re_bunker.captures_iter(&base_hist) {
             if let (Ok(pid), Ok(lvl)) = (cap[1].parse::<u32>(), cap[2].parse::<u8>()) {
                 forts.insert(pid, lvl);
+            }
+        }
+        let mut naval_bases = HashMap::new();
+        for cap in re_naval_base.captures_iter(&base_hist) {
+            if let (Ok(pid), Ok(lvl)) = (cap[1].parse::<u32>(), cap[2].parse::<u8>()) {
+                naval_bases.insert(pid, lvl);
+            }
+        }
+        let mut coastal_bunkers = HashMap::new();
+        for cap in re_cbunker.captures_iter(&base_hist) {
+            if let (Ok(pid), Ok(lvl)) = (cap[1].parse::<u32>(), cap[2].parse::<u8>()) {
+                coastal_bunkers.insert(pid, lvl);
+            }
+        }
+
+        // Apply ONLY dated blocks with date <= cutoff_date in chronological order!
+        let mut dated_blocks: Vec<((u32, u32, u32), &str)> = Vec::new();
+        for cap in re_date.captures_iter(hist_body) {
+            let y: u32 = cap[1].parse().unwrap_or(9999);
+            let m: u32 = cap[2].parse().unwrap_or(1);
+            let d: u32 = cap[3].parse().unwrap_or(1);
+            if (y, m, d) <= cutoff_date {
+                let m0 = cap.get(0).unwrap();
+                if let Some(body) = extract_braced_body(&hist_body[m0.end() - 1..]) {
+                    dated_blocks.push(((y, m, d), body));
+                }
+            }
+        }
+        dated_blocks.sort_by_key(|k| k.0);
+        for (_, body) in dated_blocks {
+            if let Some(c) = re_owner.captures(body) { owner = c[1].to_string(); }
+            if let Some(c) = re_infra.captures(body) { infra = c[1].parse().unwrap_or(infra); }
+            if let Some(c) = re_civ.captures(body) { civ = c[1].parse().unwrap_or(civ); }
+            if let Some(c) = re_mil.captures(body) { mil = c[1].parse().unwrap_or(mil); }
+            if let Some(c) = re_dockyard.captures(body) { dockyard = c[1].parse().unwrap_or(dockyard); }
+            if let Some(c) = re_airbase.captures(body) { air_base = c[1].parse().unwrap_or(air_base); }
+            if let Some(c) = re_radar.captures(body) { radar = c[1].parse().unwrap_or(radar); }
+            if let Some(c) = re_aa.captures(body) { anti_air = c[1].parse().unwrap_or(anti_air); }
+            for c in re_core_any.captures_iter(body) {
+                let tag = c[1].to_string();
+                if !core_tags.contains(&tag) { core_tags.push(tag); }
+            }
+            for cap in re_vp.captures_iter(body) {
+                let nums: Vec<u32> = cap[1].split_whitespace().filter_map(|t| t.parse::<u32>().ok()).collect();
+                for chunk in nums.chunks_exact(2) {
+                    vps.insert(chunk[0], chunk[1].min(u16::MAX as u32) as u16);
+                }
+            }
+            for cap in re_bunker.captures_iter(body) {
+                if let (Ok(pid), Ok(lvl)) = (cap[1].parse::<u32>(), cap[2].parse::<u8>()) {
+                    forts.insert(pid, lvl);
+                }
+            }
+            for cap in re_naval_base.captures_iter(body) {
+                if let (Ok(pid), Ok(lvl)) = (cap[1].parse::<u32>(), cap[2].parse::<u8>()) {
+                    naval_bases.insert(pid, lvl);
+                }
+            }
+            for cap in re_cbunker.captures_iter(body) {
+                if let (Ok(pid), Ok(lvl)) = (cap[1].parse::<u32>(), cap[2].parse::<u8>()) {
+                    coastal_bunkers.insert(pid, lvl);
+                }
             }
         }
 
@@ -1717,18 +2088,24 @@ fn parse_states(dir: &Path) -> Result<Vec<RawState>> {
             id,
             name,
             owner,
-            is_core_ger: re_core_ger.is_match(hist_body),
-            is_core_pol: re_core_pol.is_match(hist_body),
+            is_core_ger: core_tags.iter().any(|t| t == "GER") || re_core_ger.is_match(&base_hist),
+            is_core_pol: core_tags.iter().any(|t| t == "POL") || re_core_pol.is_match(&base_hist),
+            core_tags,
             manpower,
             infra,
             civ,
             mil,
+            dockyard,
+            max_slots,
+            resources,
             air_base,
             radar,
             anti_air,
             provinces,
             vps,
             forts,
+            naval_bases,
+            coastal_bunkers,
         });
     }
     Ok(out)
@@ -1829,7 +2206,7 @@ fn parse_oob(path: &Path, country: CountryId) -> Result<(Vec<RawTemplate>, Vec<R
 }
 
 /// Compile HOI4 1939-era battalion/support stats (with Magna Europa halved battalion manpower/supply).
-fn compile_template(id: u16, rt: &RawTemplate) -> DivisionTemplate {
+fn compile_template(id: u16, rt: &RawTemplate, is_8nation: bool) -> DivisionTemplate {
     struct BatStat {
         width: f32,
         org: f32,
@@ -2102,8 +2479,8 @@ fn compile_template(id: u16, rt: &RawTemplate) -> DivisionTemplate {
     let piercing = 0.4 * max_pierce + 0.6 * avg_pierce;
     let hardness = (hardness_sum / n).clamp(0.0, 0.95);
 
-    // Slight historical 1939 doctrine bonus for Germany (Mobile Warfare org/speed feel)
-    let (org_bonus, brk_mult) = if rt.country == COUNTRY_GER {
+    // Legacy 1939 calibration bonus (disabled in 8-nation mode for strict 1:1 vanilla parity!)
+    let (org_bonus, brk_mult) = if !is_8nation && rt.country == COUNTRY_GER {
         (4.0, 1.10)
     } else {
         (0.0, 1.0)
@@ -2382,7 +2759,7 @@ struct SaveCompileData {
     state_controllers: HashMap<u32, String>,
     prov_controllers: HashMap<u32, String>,
     divs: Vec<SaveImportedDiv>,
-    air_planes: [u32; 3],
+    air_planes: [u32; MAX_NATIONS],
 }
 
 fn parse_save_for_compile(save_path: &Path, theater: &str) -> Result<SaveCompileData> {
@@ -2399,6 +2776,19 @@ fn parse_save_for_compile(save_path: &Path, theater: &str) -> Result<SaveCompile
                     Some(COUNTRY_GER)
                 }
                 "SOV" | "SOU" => Some(COUNTRY_POL),
+                _ => None,
+            },
+            "europe_8nation" => match tag {
+                "GER" | "RKO" | "RKU" | "RKN" | "RKB" | "RKH" => Some(NATION_GER),
+                "ITA" | "LBA" => Some(NATION_ITA),
+                "ROM" | "HUN" | "BUL" | "FIN" | "SLO" => Some(NATION_AXM),
+                "ENG" | "CAN" | "EGY" | "GIB" | "MLT" | "CYP" | "IRQ" | "KUW" | "SUD"
+                | "PAL" | "JOR" | "ICE" => Some(NATION_ENG),
+                "FRA" | "TUN" | "ALG" | "MOR" | "SYR" | "LEB" => Some(NATION_FRA),
+                "POL" | "DNZ" | "HOL" | "BEL" | "LUX" | "NOR" | "DEN" | "YUG"
+                | "GRE" | "ALB" => Some(NATION_ALM),
+                "USA" => Some(NATION_USA),
+                "SOV" | "SOU" | "LIT" | "LAT" | "EST" | "TAN" | "MON" => Some(NATION_SOV),
                 _ => None,
             },
             "europe_3faction" => match tag {

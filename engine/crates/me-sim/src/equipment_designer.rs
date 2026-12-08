@@ -407,8 +407,8 @@ pub struct EquipmentDesignerState {
 
 impl EquipmentDesignerState {
     pub fn for_country(country: CountryId) -> Self {
-        let mio_names: [&'static str; NUM_MIO_SLOTS] = if country == COUNTRY_GER {
-            [
+        let mio_names: [&'static str; NUM_MIO_SLOTS] = match country {
+            NATION_GER => [
                 "GER_daimler_benz_organization",
                 "GER_henschel_organization",
                 "GER_mauser_organization",
@@ -417,9 +417,48 @@ impl EquipmentDesignerState {
                 "GER_messerschmitt_organization",
                 "GER_junkers_organization",
                 "GER_heinkel_organization",
-            ]
-        } else {
-            [
+            ],
+            NATION_ITA => [
+                "ITA_fiat_organization",
+                "ITA_ansaldo_organization",
+                "ITA_beretta_organization",
+                "ITA_breda_organization",
+                "ITA_lancia_organization",
+                "ITA_macchi_organization",
+                "ITA_savoia_marchetti_organization",
+                "ITA_piaggio_organization",
+            ],
+            NATION_ENG => [
+                "ENG_vauxhall_organization",
+                "ENG_vickers_armstrong_eng_organization",
+                "ENG_rsaf_enfield_organization",
+                "ENG_royal_arsenal_organization",
+                "ENG_morris_organization",
+                "ENG_supermarine_organization",
+                "ENG_hawker_organization",
+                "ENG_avro_organization",
+            ],
+            NATION_FRA => [
+                "FRA_renault_organization",
+                "FRA_somua_organization",
+                "FRA_mas_organization",
+                "FRA_schneider_organization",
+                "FRA_berliet_organization",
+                "FRA_dewoitine_organization",
+                "FRA_bloch_organization",
+                "FRA_amiot_organization",
+            ],
+            NATION_USA => [
+                "USA_chrysler_organization",
+                "USA_detroit_arsenal_organization",
+                "USA_springfield_armory_organization",
+                "USA_rock_island_arsenal_organization",
+                "USA_ford_motor_company_organization",
+                "USA_north_american_aviation_organization",
+                "USA_republic_aviation_organization",
+                "USA_boeing_organization",
+            ],
+            _ => [
                 "SOV_morozov_design_bureau_organization",
                 "SOV_okmo_organization",
                 "SOV_tula_arms_plant_organization",
@@ -428,7 +467,7 @@ impl EquipmentDesignerState {
                 "SOV_mig_design_bureau_organization",
                 "SOV_ilyushin_design_bureau_organization",
                 "SOV_tupolev_design_bureau_organization",
-            ]
+            ],
         };
         let mut s = Self {
             tanks: [

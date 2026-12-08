@@ -58,9 +58,9 @@ def _masked_categorical_sample(
 ) -> tuple[torch.Tensor, torch.Tensor, torch.Tensor]:
     """Sample from masked categorical logits `[B, K]`; returns `(action, log_prob, active_flag)`."""
     has_choice = mask.sum(dim=-1) > 0
-    # Ensure at least index 0 is unmasked internally so softmax never produces NaN when mask is all-0
+    # Ensure at least index 0 is unmasked internally (branchless CUDAGraph-safe, zero nonzero sync!)
     safe_mask = mask.clone()
-    safe_mask[~has_choice, 0] = 1
+    safe_mask[:, 0] = torch.where(has_choice, mask[:, 0], torch.ones_like(mask[:, 0]))
     masked_logits = logits.float().masked_fill(safe_mask == 0, -1e9)
     log_p = F.log_softmax(masked_logits, dim=-1)
     if deterministic:

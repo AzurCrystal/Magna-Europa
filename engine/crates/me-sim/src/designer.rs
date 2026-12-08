@@ -393,36 +393,36 @@ pub struct BattalionDef {
     pub fort_att: f32,
 }
 
-/// Authentic HOI4 v1.20.1 battalion catalog (`common/units/*.txt`).
+/// Authentic Magna Europa halved battalion catalog (`mods/Magna-Europa/common/units/*.txt`: 0.5x manpower/equipment, exact supply).
 pub const BATTALIONS: [BattalionDef; NUM_BATTALION_TYPES] = [
     // 0: Infantry (2w)
-    BattalionDef { name: "infantry", width: 2.0, org: 60.0, hp: 25.0, speed: 4.0, soft: 6.0, hard: 1.0, def: 22.0, brk: 3.0, hardness: 0.0, armor: 0.0, piercing: 4.0, supply: 0.06, manpower: 1000, primary_eq: EQ_INF, primary_ic: 50.0, sec_eq: -1, sec_ic: 0.0, terrain_att: [0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0], river_att: 0.0, fort_att: 0.0 },
+    BattalionDef { name: "infantry", width: 2.0, org: 60.0, hp: 25.0, speed: 4.0, soft: 6.0, hard: 1.0, def: 22.0, brk: 3.0, hardness: 0.0, armor: 0.0, piercing: 4.0, supply: 0.054, manpower: 500, primary_eq: EQ_INF, primary_ic: 25.0, sec_eq: -1, sec_ic: 0.0, terrain_att: [0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0], river_att: 0.0, fort_att: 0.0 },
     // 1: Mountaineer (2w — elite Mountain/Hills assault!)
-    BattalionDef { name: "mountaineers", width: 2.0, org: 70.0, hp: 20.0, speed: 4.0, soft: 6.5, hard: 1.0, def: 23.0, brk: 4.5, hardness: 0.0, armor: 0.0, piercing: 4.0, supply: 0.06, manpower: 1000, primary_eq: EQ_INF, primary_ic: 70.0, sec_eq: -1, sec_ic: 0.0, terrain_att: [0.0, 0.0, 0.20, 0.35, 0.0, 0.0, 0.0, 0.0], river_att: 0.0, fort_att: 0.0 },
+    BattalionDef { name: "mountaineers", width: 2.0, org: 70.0, hp: 20.0, speed: 4.0, soft: 6.5, hard: 1.0, def: 23.0, brk: 4.5, hardness: 0.0, armor: 0.0, piercing: 4.0, supply: 0.054, manpower: 500, primary_eq: EQ_INF, primary_ic: 35.0, sec_eq: -1, sec_ic: 0.0, terrain_att: [0.0, 0.0, 0.20, 0.35, 0.0, 0.0, 0.0, 0.0], river_att: 0.0, fort_att: 0.0 },
     // 2: Marine (2w — elite River/Marsh/Amphibious assault!)
-    BattalionDef { name: "marines", width: 2.0, org: 70.0, hp: 20.0, speed: 4.0, soft: 6.5, hard: 1.0, def: 22.0, brk: 4.5, hardness: 0.0, armor: 0.0, piercing: 4.0, supply: 0.06, manpower: 1000, primary_eq: EQ_INF, primary_ic: 75.0, sec_eq: -1, sec_ic: 0.0, terrain_att: [0.0, 0.0, 0.0, 0.0, 0.0, 0.30, 0.0, 0.15], river_att: 0.40, fort_att: 0.0 },
+    BattalionDef { name: "marines", width: 2.0, org: 70.0, hp: 20.0, speed: 4.0, soft: 6.5, hard: 1.0, def: 22.0, brk: 4.5, hardness: 0.0, armor: 0.0, piercing: 4.0, supply: 0.054, manpower: 500, primary_eq: EQ_INF, primary_ic: 37.5, sec_eq: -1, sec_ic: 0.0, terrain_att: [0.0, 0.0, 0.0, 0.0, 0.0, 0.30, 0.0, 0.15], river_att: 0.40, fort_att: 0.0 },
     // 3: Motorized (2w — fast mobile org provider!)
-    BattalionDef { name: "motorized", width: 2.0, org: 60.0, hp: 25.0, speed: 12.0, soft: 6.0, hard: 1.0, def: 22.0, brk: 4.0, hardness: 0.10, armor: 0.0, piercing: 4.0, supply: 0.11, manpower: 1200, primary_eq: EQ_INF, primary_ic: 50.0, sec_eq: EQ_TRUCK as i8, sec_ic: 87.5, terrain_att: [0.0, -0.10, -0.05, -0.10, -0.10, -0.20, 0.0, -0.20], river_att: 0.0, fort_att: 0.0 },
+    BattalionDef { name: "motorized", width: 2.0, org: 60.0, hp: 25.0, speed: 12.0, soft: 6.0, hard: 1.0, def: 22.0, brk: 4.0, hardness: 0.10, armor: 0.0, piercing: 4.0, supply: 0.099, manpower: 600, primary_eq: EQ_INF, primary_ic: 25.0, sec_eq: EQ_TRUCK as i8, sec_ic: 44.0, terrain_att: [0.0, -0.10, -0.05, -0.10, -0.10, -0.20, 0.0, -0.20], river_att: 0.0, fort_att: 0.0 },
     // 4: Mechanized (2w — high-hardness elite spearhead infantry!)
-    BattalionDef { name: "mechanized", width: 2.0, org: 60.0, hp: 30.0, speed: 10.0, soft: 9.0, hard: 3.0, def: 30.0, brk: 9.0, hardness: 0.65, armor: 18.0, piercing: 8.0, supply: 0.14, manpower: 1200, primary_eq: EQ_MECH, primary_ic: 360.0, sec_eq: EQ_INF as i8, sec_ic: 50.0, terrain_att: [0.0, -0.15, -0.05, -0.15, -0.15, -0.25, 0.0, -0.25], river_att: 0.0, fort_att: 0.0 },
+    BattalionDef { name: "mechanized", width: 2.0, org: 60.0, hp: 30.0, speed: 10.0, soft: 9.0, hard: 3.0, def: 30.0, brk: 9.0, hardness: 0.65, armor: 18.0, piercing: 8.0, supply: 0.126, manpower: 600, primary_eq: EQ_MECH, primary_ic: 180.0, sec_eq: EQ_INF as i8, sec_ic: 25.0, terrain_att: [0.0, -0.15, -0.05, -0.15, -0.15, -0.25, 0.0, -0.25], river_att: 0.0, fort_att: 0.0 },
     // 5: Line Artillery (3w — huge soft attack!)
-    BattalionDef { name: "artillery_brigade", width: 3.0, org: 0.0, hp: 0.6, speed: 4.0, soft: 30.0, hard: 2.0, def: 12.0, brk: 7.0, hardness: 0.0, armor: 0.0, piercing: 5.0, supply: 0.20, manpower: 500, primary_eq: EQ_ART, primary_ic: 144.0, sec_eq: -1, sec_ic: 0.0, terrain_att: [0.0, -0.10, 0.0, -0.15, 0.0, -0.20, 0.0, -0.20], river_att: 0.0, fort_att: 0.05 },
+    BattalionDef { name: "artillery_brigade", width: 3.0, org: 0.0, hp: 0.6, speed: 4.0, soft: 30.0, hard: 2.0, def: 12.0, brk: 7.0, hardness: 0.0, armor: 0.0, piercing: 5.0, supply: 0.189, manpower: 250, primary_eq: EQ_ART, primary_ic: 72.0, sec_eq: -1, sec_ic: 0.0, terrain_att: [0.0, -0.10, 0.0, -0.15, 0.0, -0.20, 0.0, -0.20], river_att: 0.0, fort_att: 0.05 },
     // 6: Line Anti-Tank (1w — high piercing/hard attack!)
-    BattalionDef { name: "anti_tank_brigade", width: 1.0, org: 0.0, hp: 0.6, speed: 4.0, soft: 4.0, hard: 24.0, def: 8.0, brk: 2.0, hardness: 0.0, armor: 0.0, piercing: 75.0, supply: 0.10, manpower: 500, primary_eq: EQ_AT, primary_ic: 162.0, sec_eq: -1, sec_ic: 0.0, terrain_att: [0.0, 0.0, 0.0, -0.10, 0.0, -0.15, 0.0, -0.15], river_att: 0.0, fort_att: 0.0 },
+    BattalionDef { name: "anti_tank_brigade", width: 1.0, org: 0.0, hp: 0.6, speed: 4.0, soft: 4.0, hard: 24.0, def: 8.0, brk: 2.0, hardness: 0.0, armor: 0.0, piercing: 75.0, supply: 0.09, manpower: 250, primary_eq: EQ_AT, primary_ic: 81.0, sec_eq: -1, sec_ic: 0.0, terrain_att: [0.0, 0.0, 0.0, -0.10, 0.0, -0.15, 0.0, -0.15], river_att: 0.0, fort_att: 0.0 },
     // 7: Line Anti-Air (1w — air attack + cheap piercing!)
-    BattalionDef { name: "anti_air_brigade", width: 1.0, org: 0.0, hp: 0.6, speed: 4.0, soft: 7.0, hard: 9.0, def: 6.0, brk: 2.0, hardness: 0.0, armor: 0.0, piercing: 32.0, supply: 0.10, manpower: 500, primary_eq: EQ_AA, primary_ic: 144.0, sec_eq: -1, sec_ic: 0.0, terrain_att: [0.0, 0.0, 0.0, -0.10, 0.0, -0.10, 0.0, -0.10], river_att: 0.0, fort_att: 0.0 },
+    BattalionDef { name: "anti_air_brigade", width: 1.0, org: 0.0, hp: 0.6, speed: 4.0, soft: 7.0, hard: 9.0, def: 6.0, brk: 2.0, hardness: 0.0, armor: 0.0, piercing: 32.0, supply: 0.09, manpower: 250, primary_eq: EQ_AA, primary_ic: 72.0, sec_eq: -1, sec_ic: 0.0, terrain_att: [0.0, 0.0, 0.0, -0.10, 0.0, -0.10, 0.0, -0.10], river_att: 0.0, fort_att: 0.0 },
     // 8: Light Tank (2w — rapid exploitation!)
-    BattalionDef { name: "light_armor", width: 2.0, org: 10.0, hp: 2.0, speed: 10.0, soft: 18.0, hard: 8.0, def: 6.0, brk: 34.0, hardness: 0.80, armor: 22.0, piercing: 24.0, supply: 0.20, manpower: 500, primary_eq: EQ_LTANK, primary_ic: 540.0, sec_eq: -1, sec_ic: 0.0, terrain_att: [0.05, -0.20, -0.10, -0.35, -0.30, -0.40, 0.0, -0.40], river_att: -0.20, fort_att: 0.05 },
+    BattalionDef { name: "light_armor", width: 2.0, org: 10.0, hp: 2.0, speed: 10.0, soft: 18.0, hard: 8.0, def: 6.0, brk: 34.0, hardness: 0.80, armor: 22.0, piercing: 24.0, supply: 0.18, manpower: 250, primary_eq: EQ_LTANK, primary_ic: 270.0, sec_eq: -1, sec_ic: 0.0, terrain_att: [0.05, -0.20, -0.10, -0.35, -0.30, -0.40, 0.0, -0.40], river_att: -0.20, fort_att: 0.05 },
     // 9: Medium Tank (2w — core spearhead workhorse!)
-    BattalionDef { name: "medium_armor", width: 2.0, org: 10.0, hp: 2.0, speed: 8.0, soft: 28.0, hard: 22.0, def: 8.0, brk: 56.0, hardness: 0.88, armor: 65.0, piercing: 62.0, supply: 0.24, manpower: 500, primary_eq: EQ_MTANK, primary_ic: 700.0, sec_eq: -1, sec_ic: 0.0, terrain_att: [0.05, -0.25, -0.15, -0.40, -0.35, -0.45, 0.0, -0.45], river_att: -0.25, fort_att: 0.10 },
+    BattalionDef { name: "medium_armor", width: 2.0, org: 10.0, hp: 2.0, speed: 8.0, soft: 28.0, hard: 22.0, def: 8.0, brk: 56.0, hardness: 0.88, armor: 65.0, piercing: 62.0, supply: 0.225, manpower: 250, primary_eq: EQ_MTANK, primary_ic: 350.0, sec_eq: -1, sec_ic: 0.0, terrain_att: [0.05, -0.25, -0.15, -0.40, -0.35, -0.45, 0.0, -0.45], river_att: -0.25, fort_att: 0.10 },
     // 10: Heavy Tank (2w — fortress buster & Space Marine armor anchor!)
-    BattalionDef { name: "heavy_armor", width: 2.0, org: 10.0, hp: 2.0, speed: 6.0, soft: 30.0, hard: 34.0, def: 10.0, brk: 62.0, hardness: 0.95, armor: 115.0, piercing: 85.0, supply: 0.30, manpower: 500, primary_eq: EQ_HTANK, primary_ic: 1050.0, sec_eq: -1, sec_ic: 0.0, terrain_att: [0.0, -0.30, -0.20, -0.45, -0.40, -0.50, 0.0, -0.50], river_att: -0.30, fort_att: 0.20 },
+    BattalionDef { name: "heavy_armor", width: 2.0, org: 10.0, hp: 2.0, speed: 6.0, soft: 30.0, hard: 34.0, def: 10.0, brk: 62.0, hardness: 0.95, armor: 115.0, piercing: 85.0, supply: 0.27, manpower: 250, primary_eq: EQ_HTANK, primary_ic: 525.0, sec_eq: -1, sec_ic: 0.0, terrain_att: [0.0, -0.30, -0.20, -0.45, -0.40, -0.50, 0.0, -0.50], river_att: -0.30, fort_att: 0.20 },
     // 11: Tank Destroyer (2w — counter-armor killer!)
-    BattalionDef { name: "tank_destroyer", width: 2.0, org: 5.0, hp: 1.5, speed: 8.0, soft: 10.0, hard: 44.0, def: 10.0, brk: 18.0, hardness: 0.85, armor: 58.0, piercing: 120.0, supply: 0.22, manpower: 500, primary_eq: EQ_TD, primary_ic: 660.0, sec_eq: -1, sec_ic: 0.0, terrain_att: [0.0, -0.25, -0.15, -0.40, -0.35, -0.45, 0.0, -0.45], river_att: -0.25, fort_att: 0.05 },
+    BattalionDef { name: "tank_destroyer", width: 2.0, org: 5.0, hp: 1.5, speed: 8.0, soft: 10.0, hard: 44.0, def: 10.0, brk: 18.0, hardness: 0.85, armor: 58.0, piercing: 120.0, supply: 0.20, manpower: 250, primary_eq: EQ_TD, primary_ic: 330.0, sec_eq: -1, sec_ic: 0.0, terrain_att: [0.0, -0.25, -0.15, -0.40, -0.35, -0.45, 0.0, -0.45], river_att: -0.25, fort_att: 0.05 },
     // 12: Self-Propelled Artillery (3w — armored soft-attack monster!)
-    BattalionDef { name: "sp_artillery", width: 3.0, org: 5.0, hp: 1.5, speed: 8.0, soft: 52.0, hard: 4.0, def: 8.0, brk: 22.0, hardness: 0.82, armor: 48.0, piercing: 18.0, supply: 0.28, manpower: 500, primary_eq: EQ_SPG, primary_ic: 720.0, sec_eq: -1, sec_ic: 0.0, terrain_att: [0.05, -0.25, -0.15, -0.40, -0.30, -0.45, 0.0, -0.45], river_att: -0.25, fort_att: 0.15 },
+    BattalionDef { name: "sp_artillery", width: 3.0, org: 5.0, hp: 1.5, speed: 8.0, soft: 52.0, hard: 4.0, def: 8.0, brk: 22.0, hardness: 0.82, armor: 48.0, piercing: 18.0, supply: 0.25, manpower: 250, primary_eq: EQ_SPG, primary_ic: 360.0, sec_eq: -1, sec_ic: 0.0, terrain_att: [0.05, -0.25, -0.15, -0.40, -0.30, -0.45, 0.0, -0.45], river_att: -0.25, fort_att: 0.15 },
     // 13: Rocket Artillery (3w — high breakthrough soft attack!)
-    BattalionDef { name: "rocket_artillery", width: 3.0, org: 0.0, hp: 0.6, speed: 4.0, soft: 36.0, hard: 2.0, def: 14.0, brk: 12.0, hardness: 0.0, armor: 0.0, piercing: 4.0, supply: 0.22, manpower: 500, primary_eq: EQ_ART, primary_ic: 180.0, sec_eq: EQ_TRUCK as i8, sec_ic: 40.0, terrain_att: [0.0, -0.10, 0.0, -0.15, 0.0, -0.20, 0.0, -0.20], river_att: 0.0, fort_att: 0.05 },
+    BattalionDef { name: "rocket_artillery", width: 3.0, org: 0.0, hp: 0.6, speed: 4.0, soft: 36.0, hard: 2.0, def: 14.0, brk: 12.0, hardness: 0.0, armor: 0.0, piercing: 4.0, supply: 0.20, manpower: 250, primary_eq: EQ_ART, primary_ic: 90.0, sec_eq: EQ_TRUCK as i8, sec_ic: 20.0, terrain_att: [0.0, -0.10, 0.0, -0.15, 0.0, -0.20, 0.0, -0.20], river_att: 0.0, fort_att: 0.05 },
 ];
 
 pub const SUP_ENGINEERS: u8 = 0;
@@ -478,6 +478,9 @@ pub struct DynamicTemplate {
     pub fort_attack: f32,
     pub is_armor: bool,
     pub is_motorized: bool,
+    /// True if seeded from a compiled scenario `DivisionTemplate` and not yet mutated by the Division Designer.
+    /// Prevents baseline `sync_equipment_designs` on reset from overwriting exact compiled scenario OOB/save stats!
+    pub is_static_seeded: bool,
 }
 
 impl Default for DynamicTemplate {
@@ -511,6 +514,7 @@ impl Default for DynamicTemplate {
             fort_attack: 0.0,
             is_armor: false,
             is_motorized: false,
+            is_static_seeded: false,
         };
         t.battalions[0] = 9; // Standard 18w Infantry
         t.support_mask = (1 << SUP_ENGINEERS) | (1 << SUP_ART);
@@ -576,7 +580,8 @@ impl DynamicTemplate {
             let (b_soft, b_hard, b_def, b_brk, b_arm, b_prc, b_spd, b_ic) = if let Some(eq) = eq_opt {
                 if (8..=12).contains(&bi) {
                     let tv = &eq.tanks[bi - 8];
-                    let units_per_bat = match bi { 8 => 60.0, 9 => 50.0, 10 => 40.0, _ => 36.0 };
+                    // Exact Magna Europa halved battalion equipment scale (30 LT / 25 MT / 20 HT / 18 TD-SPG per battalion)
+                    let units_per_bat = match bi { 8 => 30.0, 9 => 25.0, 10 => 20.0, _ => 18.0 };
                     (tv.soft_attack, tv.hard_attack, tv.defense, tv.breakthrough, tv.armor, tv.piercing, tv.speed_kmh, tv.ic_cost * units_per_bat)
                 } else if bi <= 4 {
                     (b.soft * inf_mio, b.hard * inf_mio, b.def * inf_mio, b.brk * inf_mio, b.armor, b.piercing, b.speed, b.primary_ic)
@@ -742,6 +747,7 @@ impl DynamicTemplate {
             fort_attack: 0.0,
             is_armor: t.is_armor,
             is_motorized: t.is_motorized,
+            is_static_seeded: true,
         };
         if t.is_armor {
             dt.battalions[9] = 5; // 5 Medium Tank
@@ -913,16 +919,20 @@ impl DivisionDesignerState {
         };
         if changed {
             gs.army_xp = (gs.army_xp - xp_cost).max(0.0);
+            t.is_static_seeded = false;
             t.recompute_stats();
             self.mutations_applied = self.mutations_applied.saturating_add(1);
         }
         changed
     }
 
-    /// Re-synthesize all templates whenever NSB Tank Variants or MIO traits are updated!
+    /// Re-synthesize editable/custom templates whenever NSB Tank Variants or MIO traits are updated!
+    /// Preserves exact compiled scenario OOB/save stats for unmutated static-seeded templates (`is_static_seeded == true`).
     pub fn sync_equipment_designs(&mut self, eq: &crate::equipment_designer::EquipmentDesignerState) {
         for t in &mut self.templates {
-            t.recompute_stats_with_eq(eq);
+            if !t.is_static_seeded {
+                t.recompute_stats_with_eq(eq);
+            }
         }
     }
 }
