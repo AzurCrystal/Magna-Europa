@@ -2,19 +2,15 @@ use crate::SimState;
 use me_core::*;
 
 /// Spatial Operational Directive issued by Layer 2 (Theater Chief of Staff).
-/// Supports BOTH legacy `16x24` (`384` cells) and M1 `mega_v4` `24x36` (`864` cells) with optional
+/// Supports BOTH `16x24` (`384` cells) and `24x36` (`864` cells) with optional
 /// role-specialized Schwerpunkt maps (`armor_map` for Panzers, `spec_map` for Mountaineers/Marines)!
 #[derive(Debug, Clone)]
 pub struct TheaterDirective {
     pub grid_h: usize,
     pub grid_w: usize,
-    /// General / Infantry Offensive Schwerpunkt intensity (`0.0..1.0`) per cell.
     pub offensive_map: Vec<f32>,
-    /// Defensive hold line priority (`0.0..1.0`) per cell.
     pub defensive_map: Vec<f32>,
-    /// Specialized Armor Spearhead offensive priority (`0.0..1.0`, empty => uses `offensive_map`).
     pub armor_map: Vec<f32>,
-    /// Specialized Mountain/Marine/Fortress assault priority (`0.0..1.0`, empty => uses `offensive_map`).
     pub spec_map: Vec<f32>,
 }
 
@@ -41,7 +37,6 @@ impl TheaterDirective {
         }
     }
 
-    /// Sample role-specific `(offensive, defensive)` priority for Panzer (`role==1`) or Specialist (`role==2|3`) divisions!
     #[inline]
     pub fn sample_for_role(&self, cell: usize, role: u8) -> (f32, f32) {
         let def = self.defensive_map.get(cell).copied().unwrap_or(0.5);
@@ -56,13 +51,7 @@ impl TheaterDirective {
     }
 }
 
-/// HOI4-faithful Frontline Battleplan Executor for "大脑版 / Commander Mode".
-///
-/// Executes routine divisions cleanly according to Layer 2's spatial `(offensive, defensive)`
-/// directive map under strict Fog of War, while respecting human-fair APM budgets:
-/// - High `offensive_map` cells trigger coordinated advances & opportunistic VP/hub captures;
-/// - High `defensive_map` cells dig in and plug gaps;
-/// - Rear units advance smoothly toward active frontlines (using Strategic Redeployment if >5 hops away!).
+/// HOI4-faithful Frontline Battleplan Executor on Single-Track `TagId(u16)` + Native `ScriptWorld`.
 pub fn compute_battleplan_slot_for_unit(
     state: &SimState,
     uid: usize,
@@ -74,12 +63,12 @@ pub fn compute_battleplan_slot_for_unit(
     if !u.alive || u.country != country || u.retreating {
         return (0, false);
     }
+    let Some(slot) = state.tag_slot(country) else {
+        return (0, false);
+    };
     let scenario = &state.scenario;
-    let is_8n = state.is_8nation;
-    let cid = (country as usize).min(MAX_NATIONS - 1);
-    let fac = (nation_faction(country, is_8n) as usize).min(2);
-    let fog = &state.fog[fac];
-    let dt = &state.designer[cid].templates[u.template_id as usize];
+    let fog_opt = state.fog_for_tag(country);
+    let dt = &state.designer[slot].templates[u.template_id as usize];
     let max_org = dt.max_org;
     let max_hp = dt.max_hp;
     let soft_a = dt.soft_attack;
@@ -88,10 +77,21 @@ pub fn compute_battleplan_slot_for_unit(
     let role = dt.role;
     let org_ratio = u.org / max_org.max(1.0);
 
-    // Keep current move if still healthy & not ordered onto neutral territory
+    let known_ctrl = |p: u16| -> CountryId {
+        fog_opt
+            .and_then(|f| f.known_controller.get(p as usize).copied())
+            .unwrap_or_else(|| state.controllers[p as usize])
+    };
+    let est_enemy_at = |p: u16| -> f32 {
+        fog_opt
+            .and_then(|f| f.belief_enemy_strength.get(p as usize).copied())
+            .unwrap_or(0.0)
+    };
+
     let nbs = scenario.neighbors(u.prov);
     if let Some(tp) = u.target_prov {
-        if org_ratio > 0.25 && state.controllers[tp as usize] != COUNTRY_NEUTRAL {
+        let tc = state.controllers[tp as usize];
+        if org_ratio > 0.25 && (state.script.are_allied(country, tc) || state.script.are_at_war(country, tc)) {
             if let Some(k) = nbs.iter().position(|e| e.to == tp) {
                 return ((k + 1) as u8, u.strat_redeploy);
             }
@@ -104,7 +104,6 @@ pub fn compute_battleplan_slot_for_unit(
     let cur_cell = prov_cells.get(u.prov as usize).copied().unwrap_or(0) as usize;
     let (cur_off, cur_def) = dir.sample_for_role(cur_cell, role);
 
-    // Check adjacent enemy provinces (frontline behavior)
     let mut is_front = false;
     let mut best_attack: Option<(f32, u8)> = None;
     let mut best_slide: Option<(f32, u8)> = None;
@@ -112,23 +111,22 @@ pub fn compute_battleplan_slot_for_unit(
 
     for (k, e) in nbs.iter().enumerate() {
         let nb = e.to;
-        if state.controllers[nb as usize] == COUNTRY_NEUTRAL {
+        let nb_kc = known_ctrl(nb);
+        if nb_kc == COUNTRY_NEUTRAL {
             continue;
         }
-        let nb_kc = fog.known_controller[nb as usize];
         let nb_cell = prov_cells.get(nb as usize).copied().unwrap_or(0) as usize;
         let (nb_off, nb_def) = dir.sample_for_role(nb_cell, role);
 
-        if state.diplomacy.is_at_war(country, nb_kc, state.war_active) {
+        if state.script.are_at_war(country, nb_kc) {
             is_front = true;
-            let est_e = fog.belief_enemy_strength[nb as usize];
+            let est_e = est_enemy_at(nb);
             let nb_p = &scenario.provinces[nb as usize];
             let river_pen = match e.river {
                 RiverCrossing::None => 0.0,
                 RiverCrossing::Small => 12.0,
                 RiverCrossing::Large => 28.0,
             };
-            // Always grab undefended enemy tiles if healthy; otherwise obey Layer 2 offensive Schwerpunkt!
             if est_e < 1.0 && org_ratio > 0.28 {
                 let sc = 45.0 + nb_off * 35.0 + nb_p.vp as f32 * 1.2 + if nb_p.is_supply_hub { 20.0 } else { 0.0 };
                 if best_attack.map_or(true, |(bs, _)| sc > bs) {
@@ -146,8 +144,7 @@ pub fn compute_battleplan_slot_for_unit(
                     }
                 }
             }
-        } else if same_faction(nb_kc, country, is_8n) {
-            // Friendly/allied slide toward higher Layer 2 priority cells (offensive staging or defensive line)
+        } else if state.script.are_allied(nb_kc, country) {
             let nb_prio = nb_off.max(nb_def);
             let cur_prio = cur_off.max(cur_def);
             if nb_prio > cur_prio + 0.05 {
@@ -159,56 +156,52 @@ pub fn compute_battleplan_slot_for_unit(
         }
     }
 
-    if let Some((_, slot)) = best_attack {
-        return (slot, false);
+    if let Some((_, slot_k)) = best_attack {
+        return (slot_k, false);
     }
     if is_front {
-        // Hold defensive line & dig in
         return (0, false);
     }
 
-    // Rear unit: move toward nearest actively warring enemy capital (with allied coalition transit!)
+    // Rear unit: move toward nearest actively warring enemy capital!
     let cur_p = &scenario.provinces[u.prov as usize];
-    let target_cap = if fac == FACTION_AXIS as usize {
-        let mut cands: [Option<u16>; 4] = [None; 4];
-        let mut nc = 0usize;
-        if state.diplomacy.at_war[0][1] {
-            if !state.diplomacy.capitulated[0] {
-                if let Some(p) = state.diplomacy.cap_provs[0] { cands[nc] = Some(p); nc += 1; }
+    let mut best_cap: Option<(f32, u16)> = None;
+    for w in &state.script.wars {
+        if !w.active {
+            continue;
+        }
+        let enemies = if w.attackers.contains(&country) {
+            &w.defenders
+        } else if w.defenders.contains(&country) {
+            &w.attackers
+        } else {
+            continue;
+        };
+        for &et in enemies {
+            let c = &state.script.countries[et as usize];
+            if !c.exists || c.capitulated {
+                continue;
             }
-            if !state.diplomacy.capitulated[1] {
-                if let Some(p) = state.diplomacy.cap_provs[1] { cands[nc] = Some(p); nc += 1; }
-            }
-            if !state.diplomacy.capitulated[4] {
-                if let Some(p) = state.diplomacy.cap_provs[4] { cands[nc] = Some(p); nc += 1; }
+            let cap = state.live_capital_prov(et);
+            if cap != u16::MAX {
+                let cp = &scenario.provinces[cap as usize];
+                let d = (cur_p.centroid_x - cp.centroid_x).hypot(cur_p.centroid_y - cp.centroid_y);
+                if best_cap.map_or(true, |(bd, _)| d < bd) {
+                    best_cap = Some((d, cap));
+                }
             }
         }
-        if state.diplomacy.has_comintern && state.diplomacy.at_war[0][2] && !state.diplomacy.capitulated[3] {
-            cands[nc] = Some(state.comintern_capital_prov);
-            nc += 1;
-        }
-        let mut best_c = scenario.pol_capital_prov;
-        let mut best_d = f32::MAX;
-        for cap_p in cands[..nc].iter().flatten() {
-            let cp = &scenario.provinces[*cap_p as usize];
-            let d = (cur_p.centroid_x - cp.centroid_x).hypot(cur_p.centroid_y - cp.centroid_y);
-            if d < best_d {
-                best_d = d;
-                best_c = *cap_p;
-            }
-        }
-        best_c
-    } else {
-        scenario.ger_capital_prov
+    }
+    let Some((cur_d, target_cap)) = best_cap else {
+        return if let Some((_, s)) = best_slide { (s, false) } else { (0, false) };
     };
     let tx = scenario.provinces[target_cap as usize].centroid_x;
     let ty = scenario.provinces[target_cap as usize].centroid_y;
-    let cur_d = (cur_p.centroid_x - tx).hypot(cur_p.centroid_y - ty);
 
     let mut best_march: Option<(f32, u8, bool)> = None;
     for (k, e) in nbs.iter().enumerate() {
         let nb = e.to;
-        if !same_faction(fog.known_controller[nb as usize], country, is_8n) {
+        if !state.script.are_allied(known_ctrl(nb), country) {
             continue;
         }
         let np = &scenario.provinces[nb as usize];
@@ -217,16 +210,15 @@ pub fn compute_battleplan_slot_for_unit(
         let (nb_off, nb_def) = dir.sample(nb_cell);
         let progress = (cur_d - nd) * 0.25 + (nb_off + nb_def) * 8.0 + if e.railway_level > 0 { 2.5 } else { 0.0 };
         if progress > 0.5 && best_march.map_or(true, |(bs, _, _)| progress > bs) {
-            // Use Strategic Redeployment if well behind front (>120 px) on railway!
             let use_sr = cur_d > 140.0 && e.railway_level > 0 && org_ratio > 0.35;
             best_march = Some((progress, (k + 1) as u8, use_sr));
         }
     }
-    if let Some((_, slot, sr)) = best_march {
-        return (slot, sr);
+    if let Some((_, s, sr)) = best_march {
+        return (s, sr);
     }
-    if let Some((_, slot)) = best_slide {
-        return (slot, false);
+    if let Some((_, s)) = best_slide {
+        return (s, false);
     }
     (0, false)
 }

@@ -1,8 +1,6 @@
 //! M1 Authentic HOI4 Army & Field Marshal Command Chain (`EDO_defines.lua`: 48 / 72 cap),
 //! General 4-Stat Skills & Terrain Traits, Command Power (CP) Abilities, and Specialized Army Routing.
 
-use me_core::*;
-
 pub const MAX_ARMIES_PER_SIDE: usize = 6;
 
 pub const ABILITY_FORCE_ATTACK: u8 = 0;
@@ -81,15 +79,15 @@ pub struct CommandChainState {
 
 impl Default for CommandChainState {
     fn default() -> Self {
-        Self::new_historical(COUNTRY_GER)
+        Self::new_historical_for_tag("GER")
     }
 }
 
 impl CommandChainState {
     /// Historically grounded officer corps across major nations (GER/ITA/ENG/FRA/USA/SOV/minors).
-    pub fn new_historical(country: CountryId) -> Self {
-        let (fm, specs) = match country {
-            NATION_GER => (
+    pub fn new_historical_for_tag(tag_name: &str) -> Self {
+        let (fm, specs) = match tag_name {
+            "GER" => (
                 GeneralStats { attack: 4, defense: 4, planning: 5, logistics: 4, traits: TRAIT_LOGISTICS_WIZARD, xp: 0.0 },
                 [
                     (0, GeneralStats { attack: 4, defense: 4, planning: 4, logistics: 3, traits: 0, xp: 0.0 }),
@@ -100,7 +98,7 @@ impl CommandChainState {
                     (5, GeneralStats { attack: 4, defense: 3, planning: 4, logistics: 3, traits: TRAIT_TRICKSTER, xp: 0.0 }),
                 ],
             ),
-            NATION_ENG => (
+            "ENG" => (
                 GeneralStats { attack: 4, defense: 4, planning: 5, logistics: 5, traits: TRAIT_LOGISTICS_WIZARD, xp: 0.0 },
                 [
                     (0, GeneralStats { attack: 3, defense: 4, planning: 4, logistics: 4, traits: 0, xp: 0.0 }),
@@ -111,7 +109,7 @@ impl CommandChainState {
                     (5, GeneralStats { attack: 4, defense: 3, planning: 4, logistics: 4, traits: TRAIT_TRICKSTER, xp: 0.0 }),
                 ],
             ),
-            NATION_USA => (
+            "USA" => (
                 GeneralStats { attack: 4, defense: 4, planning: 5, logistics: 5, traits: TRAIT_LOGISTICS_WIZARD, xp: 0.0 },
                 [
                     (0, GeneralStats { attack: 4, defense: 4, planning: 4, logistics: 5, traits: TRAIT_LOGISTICS_WIZARD, xp: 0.0 }),
@@ -122,7 +120,7 @@ impl CommandChainState {
                     (5, GeneralStats { attack: 4, defense: 4, planning: 5, logistics: 4, traits: TRAIT_TRICKSTER, xp: 0.0 }),
                 ],
             ),
-            NATION_FRA => (
+            "FRA" => (
                 GeneralStats { attack: 3, defense: 5, planning: 4, logistics: 3, traits: TRAIT_FORTRESS_BUSTER, xp: 0.0 },
                 [
                     (0, GeneralStats { attack: 3, defense: 5, planning: 3, logistics: 3, traits: 0, xp: 0.0 }),

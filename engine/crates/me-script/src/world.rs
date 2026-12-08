@@ -309,6 +309,25 @@ impl CountryRuntime {
     pub fn effective_cg_ratio(&self) -> f32 {
         self.modifiers.effective_consumer_goods_ratio(self.effective_stability())
     }
+
+    #[inline]
+    pub fn effective_surrender_limit(&self, collab_pct: f32) -> f32 {
+        self.modifiers.effective_surrender_limit(collab_pct)
+    }
+
+    #[inline]
+    pub fn effective_recruitable_pop(&self) -> f32 {
+        self.modifiers.effective_recruitable_pop()
+    }
+
+    #[inline]
+    pub fn agency_level(&self) -> u8 {
+        if !self.has_intel_agency {
+            0
+        } else {
+            (1 + self.agency_upgrades.len() / 3).min(3) as u8
+        }
+    }
 }
 
 /// Interactive event awaiting RL decision (used in Mode 2 `FullyOpen` for RL-controlled tags).
@@ -459,6 +478,11 @@ impl ScriptWorld {
         self.wars
             .iter()
             .any(|w| w.active && (w.attackers.contains(&a) || w.defenders.contains(&a)))
+    }
+
+    #[inline]
+    pub fn is_at_war(&self, a: TagId) -> bool {
+        self.has_any_war(a)
     }
 
     pub fn has_offensive_war(&self, a: TagId, target: Option<TagId>) -> bool {

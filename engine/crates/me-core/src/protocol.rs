@@ -1,9 +1,7 @@
-use crate::CountryId;
+use crate::TagId;
 use serde::{Deserialize, Serialize};
 
-/// Legal human-level player commands.
-/// Designed so the exact same command protocol drives:
-/// 1) RL policy inference, 2) Web 2D human client, 3) future live HOI4 client bridge.
+/// Legal human-level & RL player commands on authentic per-Tag (`TagId(u16)`) Clausewitz world state.
 #[derive(Debug, Clone, Serialize, Deserialize)]
 #[serde(tag = "type")]
 pub enum PlayerCommand {
@@ -14,103 +12,108 @@ pub enum PlayerCommand {
     /// Order division `unit_id` to halt / hold current position & dig in.
     HaltUnit { unit_id: u16 },
     /// Reassign all friendly air wings of `role` to strategic region `region_id` on `mission`.
-    AssignAirRegion { country: CountryId, region_id: u16, mission: u8 },
+    AssignAirRegion { country: TagId, region_id: u16, mission: u8 },
     /// Toggle supply hub motorization level (0 = horse, 1 = truck, 2 = full truck).
     SetHubMotorization { hub_id: u16, level: u8 },
     /// Set AI/Doctrine constraint mode for a country (0 = Tryhard Optimal, 1 = Historical Doctrine).
-    SetDoctrineMode { country: CountryId, mode: u8 },
-    /// Layer 3 Grand Strategy: set CIV construction mix `[civ, mil, synth, infra, radar_aa, fort_hub]`,
-    /// 8-line MIL production mix `[inf, art, at, aa, mot, armor, fighter, cas]`, and recruitment mix `[inf, mot, armor]`.
+    SetDoctrineMode { country: TagId, mode: u8 },
+    /// Layer 3 Grand Strategy: set CIV construction mix, 8-line MIL production mix, and recruitment mix.
     SetMacroPolicy {
-        country: CountryId,
+        country: TagId,
         build_weights: [f32; 6],
         prod_weights: [f32; 8],
         recruit_weights: [f32; 3],
     },
-    /// Layer 3 Grand Strategy: start a National Focus from the country's DAG focus tree (`0..32`).
+    /// Native Clausewitz Focus selection (`focus_id` = real `me_script::ir::FocusId` across all 6,319 focuses!).
     SelectFocus {
-        country: CountryId,
-        focus_id: u8,
+        country: TagId,
+        focus_id: u16,
     },
-    /// Layer 3 Grand Strategy: assign an idle Research Slot to a legal Technology (`0..40`).
+    /// Native Research selection (`tech_id` = real tech ID!).
     SelectResearch {
-        country: CountryId,
-        tech_id: u8,
+        country: TagId,
+        tech_id: u16,
     },
-    /// Layer 3 Grand Strategy: enact a PP Law / Cabinet Advisor / Intel Agency / Land or Air Doctrine (`0..19`).
+    /// Native Clausewitz Decision activation (`decision_id` = real `me_script::ir::DecisionId` across all 2,558 decisions!).
     EnactDecision {
-        country: CountryId,
-        decision_id: u8,
+        country: TagId,
+        decision_id: u16,
+    },
+    /// Native Clausewitz Law / Advisor / Idea purchase (`idea_id` = real `me_script::ir::IdeaId` across all 8,286 ideas!).
+    SelectIdea {
+        country: TagId,
+        idea_id: u16,
+    },
+    /// Mode 2 (`FullyOpen`) interactive event response (`event_id` = real `EventId`, `option_idx` = legal option index).
+    AnswerEvent {
+        country: TagId,
+        event_id: u16,
+        option_idx: u8,
+    },
+    /// Switch 3-Mode Historical Rule Mask (`0=StrictHistorical, 1=HistoricalPoliticalRail, 2=FullyOpen`).
+    SetHistoricalMode {
+        mode: u8,
     },
     /// Layer 2 Chief of Staff: set strategic air region priority scores `(region_id, weight)` for wing concentration.
     SetAirAllocation {
-        country: CountryId,
+        country: TagId,
         region_weights: Vec<(u16, f32)>,
     },
-    /// Layer 2 Chief of Staff: set operational spatial directive grid (Schwerpunkt offensive/defensive maps + micro APM budget).
+    /// Layer 2 Chief of Staff: set operational spatial directive grid.
     SetTheaterDirective {
-        country: CountryId,
+        country: TagId,
         grid_h: u8,
         grid_w: u8,
         offensive_map: Vec<f32>,
         defensive_map: Vec<f32>,
-        /// `1.0` = Full-Micro ("精细版"), `0.05..0.30` = Human-APM Commander ("大脑版" + Battleplan).
         micro_budget: f32,
     },
-    /// M1 Sticky Production: route newly constructed/captured MILs to `line_idx` without disturbing warm lines.
+    /// Sticky Production controls.
     SetExpansionLine {
-        country: CountryId,
+        country: TagId,
         line_idx: u8,
     },
-    /// M1 Sticky Production: explicitly transfer `delta_mils` factories from `from_line` to `to_line`
-    /// (incurs real HOI4 base-efficiency dilution on added factories).
     TransferStickyMils {
-        country: CountryId,
+        country: TagId,
         from_line: u8,
         to_line: u8,
         delta_mils: u16,
     },
-    /// M1 Sticky Production: upgrade `line_idx` to latest researched tech tier (eating real HOI4 retention penalty)
-    /// or open a fresh line for `equip_type` when `line_idx == 255`.
     UpgradeOrOpenStickyLine {
-        country: CountryId,
+        country: TagId,
         line_idx: u8,
         equip_type: u8,
     },
-    /// M1 Dynamic 5x5+5 Division Designer: mutate an active template slot by spending real Army XP.
+    /// Dynamic 5x5+5 Division Designer mutation.
     MutateDivisionTemplate {
-        country: CountryId,
+        country: TagId,
         slot: u8,
-        /// `0 = AddBattalion`, `1 = RemoveBattalion`, `2 = ToggleSupport`, `3 = SetRole`.
         op_kind: u8,
-        /// Battalion id (`0..14`), support id (`0..8`), or army role (`0..6`).
         param_id: u8,
     },
-    /// M1 Command Chain: activate a Command Power ability on an Army (`0=ForceAttack, 1=LastStand, 2=MakeshiftBridges, 3=StaffOfficePlan`).
+    /// Command Chain CP ability activation.
     ActivateCommandAbility {
-        country: CountryId,
+        country: TagId,
         army_id: u8,
         ability_id: u8,
     },
-    /// M1 Map-Bound Construction: queue a physical building on a concrete `state_local_id` or `prov_local_id`.
+    /// Map-Bound Construction queue.
     QueueMapConstruction {
-        country: CountryId,
-        /// `0=CIV, 1=MIL, 2=Synth, 3=Infra, 4=Radar, 5=StaticAA, 6=Airbase, 7=Fort(prov), 8=Railway(prov), 9=SupplyHub(prov)`.
+        country: TagId,
         kind: u8,
         target_id: u16,
     },
-    /// M2 Physical Airbases & Missions: rebase `wing_id` to friendly `base_state` and assign region & mission
-    /// (`0=AirSup, 1=CAS, 2=LogisticsStrike, 3=AirRecon, 4=Interception, 5=StrategicBombing`).
+    /// Physical Airbase rebasing & mission assignment.
     SetAirMission {
-        country: CountryId,
+        country: TagId,
         wing_id: u16,
         base_state: u16,
         region_id: u16,
         mission: u8,
     },
-    /// M2 NSB Tank Designer: create/update a tank variant for `chassis_slot` (`0=Lt, 1=Med, 2=Hvy, 3=TD, 4=SPG`) spending real Army XP.
+    /// NSB Tank Designer.
     DesignTankVariant {
-        country: CountryId,
+        country: TagId,
         chassis_slot: u8,
         gun_id: u8,
         turret_id: u8,
@@ -121,9 +124,9 @@ pub enum PlayerCommand {
         special_mask: u8,
         mio_slot: u8,
     },
-    /// M2 BBA Plane Designer: create/update an aircraft variant for `frame_slot` (`0=Fighter, 1=CAS, 2=TacBomber, 3=StratBomber`) spending real Air XP.
+    /// BBA Plane Designer.
     DesignPlaneVariant {
-        country: CountryId,
+        country: TagId,
         frame_slot: u8,
         weapon_id: u8,
         engine_tier: u8,
@@ -131,63 +134,60 @@ pub enum PlayerCommand {
         range_mod: u8,
         mio_slot: u8,
     },
-    /// M2 41-File MIO System: spend accumulated MIO Funds to unlock a trait along axis `0=Quality, 1=Production, 2=Reliability/Range`.
+    /// MIO trait upgrade.
     UpgradeMioTrait {
-        country: CountryId,
+        country: TagId,
         mio_slot: u8,
         trait_axis: u8,
     },
-    /// M2 Occupation & Garrisons: set national occupation law (`0..=7` matching Magna Europa `occupation_laws.txt`).
+    /// National occupation law.
     SetOccupationLaw {
-        country: CountryId,
+        country: TagId,
         law_id: u8,
     },
-    /// M2 Exact 4-Channel `NIntel` & Spy Agency: trigger espionage / cryptology op
-    /// (`0=NoOp, 1=BuildSpyNetwork, 2=DecryptCipher, 3=InfiltrateArmy, 4=InfiltrateAir, 5=InfiltrateCiv, 6=CounterIntel`).
+    /// Spy agency / cryptology operation.
     LaunchIntelAction {
-        country: CountryId,
+        country: TagId,
         op_id: u8,
     },
-    /// M3 Naval Warfare: assign naval mission (`0=Patrol, 1=StrikeForce, 2=ConvoyEscort, 3=ConvoyRaiding, 4=InvasionSupport`)
-    /// & fleet weight on European sea zone `sea_zone_id (0..18)`.
+    /// Naval mission assignment on real compiled `map/strategicregions/` sea zone (`0..sea_zones.len()`).
     SetNavalMission {
-        country: CountryId,
-        sea_zone_id: u8,
+        country: TagId,
+        sea_zone_id: u16,
         mission: u8,
         alloc_weight: f32,
     },
-    /// M3 MtG Ship Designer: create/update ship hull variant (`0=DD, 1=CL, 2=BB, 3=CV, 4=SS`) spending Naval XP.
+    /// MtG Ship Designer.
     DesignShipVariant {
-        country: CountryId,
+        country: TagId,
         hull_slot: u8,
         battery_id: u8,
         armor_id: u8,
         engine_tier: u8,
         special_id: u8,
     },
-    /// M3 Sticky Naval Dockyard Queue: steer dockyard production focus (`0=Convoy, 1=DD, 2=CL, 3=BB, 4=CV, 5=SS`).
+    /// Dockyard production focus.
     SetDockyardFocus {
-        country: CountryId,
+        country: TagId,
         hull_slot: u8,
     },
-    /// M3 Amphibious Invasion: prepare/launch naval invasion across `target_sea_zone` onto coastal port `target_port_prov`
-    /// (requires `>=50%` Naval Dominance + Convoys + ME `10` divs/plan & `2` concurrent plan cap!).
+    /// Amphibious invasion plan launch.
     LaunchAmphibiousInvasion {
-        country: CountryId,
-        target_sea_zone: u8,
+        country: TagId,
+        target_sea_zone: u16,
         target_port_prov: u16,
         num_divs: u8,
     },
-    /// M3 Major-Power Native Mechanics & Staged Diplomacy (`0=NoOp, 1..=8`: GER MEFO/InnerCircle/Barbarossa,
-    /// SOV Purge/MoveUrals/Order227, ENG ImperialConvoy/LendLease, ITA BoP, Neutral Trade).
-    TriggerMajorDecision {
-        country: CountryId,
-        action_id: u8,
+    /// Send volunteers (e.g. Spanish Civil War 2x scale per `EDO_defines.lua`).
+    SendVolunteers {
+        from: TagId,
+        to: TagId,
+        num_divs: u8,
     },
-    /// M3 10-Year Special Projects (`0=RadarMagnetron, 1=JetEngine, 2=FlameTank, 3=SnorkelSub, 4=V2Rocket, 5=AtomicProgram`).
+    /// Special Project launch (natively bound in M4.5).
     StartSpecialProject {
-        country: CountryId,
-        project_id: u8,
+        country: TagId,
+        project_id: u16,
     },
 }
 
@@ -212,7 +212,7 @@ pub struct LockstepChecksum {
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct UnitView {
     pub id: u16,
-    pub country: CountryId,
+    pub country: TagId,
     pub template_id: u16,
     pub template_name: String,
     pub is_armor: bool,
@@ -230,7 +230,6 @@ pub struct UnitView {
     pub in_combat: bool,
     pub encircled: bool,
     pub retreating: bool,
-    /// True if this is an exact friendly/spotted unit, false if decayed Fog-of-War memory ghost.
     pub is_confirmed: bool,
     pub last_seen_hours_ago: u16,
 }
@@ -240,10 +239,10 @@ pub struct UnitView {
 pub struct CombatView {
     pub defender_prov: u16,
     pub attacker_provs: Vec<u16>,
-    pub attacker_country: CountryId,
+    pub attacker_country: TagId,
     pub attacker_count: u8,
     pub defender_count: u8,
-    pub progress: f32, // 0.0 (defender winning) .. 1.0 (attacker winning)
+    pub progress: f32,
     pub width_used_att: f32,
     pub width_used_def: f32,
     pub combat_width: f32,
@@ -263,8 +262,8 @@ pub struct AirRegionView {
     pub ger_cas: u16,
     pub pol_fighters: u16,
     pub pol_cas: u16,
-    pub ger_air_sup: f32, // 0.0 (POL green) .. 0.5 (contested) .. 1.0 (GER green)
-    pub weather: u8,      // 0=Clear, 1=LightRain, 2=HeavyRain, 3=Mud
+    pub ger_air_sup: f32,
+    pub weather: u8,
 }
 
 /// View mode for Web client & observation export.
@@ -284,7 +283,7 @@ pub struct FrameState {
     pub date_str: String,
     pub perspective: ViewPerspective,
     pub done: bool,
-    pub winner: Option<CountryId>,
+    pub winner: Option<TagId>,
     pub ger_vp_ratio: f32,
     pub pol_vp_ratio: f32,
     pub ger_divs_alive: u16,
@@ -298,13 +297,11 @@ pub struct FrameState {
     pub ger_army_intel: f32,
     pub pol_army_intel: f32,
     pub is_night_central: bool,
-    /// Current controller per local province (`CountryId`).
-    pub controllers: Vec<u8>,
+    /// Current controller per local province (`TagId`).
+    pub controllers: Vec<u16>,
     /// Visible flag per local province under selected perspective (0 = fog, 1 = visible).
     pub visible: Vec<u8>,
-    /// Friendly supply level (0.0..=1.0) per province (0 in fog).
     pub supply_ratio: Vec<f32>,
-    /// Decayed enemy belief strength per province (for AI Belief Heatmap visualization!).
     pub belief_enemy_strength: Vec<f32>,
     pub units: Vec<UnitView>,
     pub combats: Vec<CombatView>,

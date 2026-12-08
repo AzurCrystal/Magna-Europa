@@ -1,18 +1,16 @@
-//! M2 Authentic HOI4 v1.20.1 + Magna Europa Occupation, Resistance, Compliance & Garrison System.
+//! Authentic HOI4 v1.20.1 + Magna Europa Occupation, Resistance, Compliance & Garrison System
+//! on Single-Track `TagId(u16)` + Live `ScriptWorld` State Cores!
 //!
 //! Grounded directly in:
 //!   - `mods/Magna-Europa/common/occupation_laws/occupation_laws.txt` (exact 8 core laws)
 //!   - `mods/Magna-Europa/common/defines/EDO_defines.lua`:
 //!       `NDefines.NResistance.SUPPRESSION_NEEDED_BY_RESISTANCE_POINT = 0.6`
-//!
-//! Every non-core occupied state tracks real `resistance (0..100)` and `compliance (0..100)`:
-//!   - Resistance drains real manpower & Infantry/Armor equipment from `manpower_pool` and `StickyProductionState`
-//!   - High resistance (>25%) physically sabotages local factories, infra, and railways (forcing CIV repair!)
-//!   - Compliance unlocks up to 90% of occupied factories & resources (`0.25 + 0.65 * compliance + law_bonus`).
+//!   - Live `ScriptWorld.states[si].cores` (so Anschluss, Munich, Danzig, etc. core states automatically!)
 
 use crate::buildings::MapBuildingsState;
 use crate::designer::{StickyProductionState, EQ_INF, EQ_LTANK};
 use me_core::*;
+use me_script::world::ScriptWorld;
 
 pub const NUM_OCCUPATION_LAWS: usize = 8;
 
@@ -80,204 +78,194 @@ pub const OCCUPATION_LAWS: [OccupationLawDef; NUM_OCCUPATION_LAWS] = [
 pub struct OccupationState {
     pub resistance: Vec<f32>, // 0..=100 per state_local_id
     pub compliance: Vec<f32>, // 0..=100 per state_local_id
-    /// Active national occupation law (`0..=7`, default `3 = military_governor_occupation`).
-    pub law: [u8; MAX_NATIONS],
-    /// Live garrison fulfillment ratio (`0.0..=1.0`) per country.
-    pub garrison_fulfillment: [f32; MAX_NATIONS],
-    /// Telemetry: cumulative garrison manpower & equipment IC drained + sabotage count.
-    pub garrison_manpower_lost: [f32; MAX_NATIONS],
-    pub garrison_eq_ic_lost: [f32; MAX_NATIONS],
-    pub sabotage_incidents: [u32; MAX_NATIONS],
-    /// Cached summary averages per country for O(1) macro obs.
-    pub occupied_state_count: [u16; MAX_NATIONS],
-    pub avg_resistance: [f32; MAX_NATIONS],
-    pub avg_compliance: [f32; MAX_NATIONS],
-    /// True once Anschluss cores Austrian states (`AUS`) for Germany (HOI4 `add_core_of = GER`).
-    pub ger_anschluss_cored: bool,
-    /// True once Munich Agreement cores Sudetenland western border states for Germany.
-    pub ger_sudeten_cored: bool,
+    /// Active national occupation law per `TagId` (`0..=7`, default `3 = military_governor_occupation`).
+    pub law: Vec<u8>,
+    pub garrison_fulfillment: Vec<f32>,
+    pub garrison_manpower_lost: Vec<f32>,
+    pub garrison_eq_ic_lost: Vec<f32>,
+    pub sabotage_incidents: Vec<u32>,
+    pub occupied_state_count: Vec<u16>,
+    pub avg_resistance: Vec<f32>,
+    pub avg_compliance: Vec<f32>,
 }
 
 impl OccupationState {
     pub fn from_scenario(sc: &TheaterScenario) -> Self {
         let ns = sc.states.len();
-        let start_post_anschluss = !sc.start_date.starts_with("1936");
+        let nt = sc.tags.len().max(1);
         Self {
             resistance: vec![0.0; ns],
             compliance: vec![0.0; ns],
-            law: [3; MAX_NATIONS], // `military_governor_occupation` (exact HOI4 `starting_law = yes`)
-            garrison_fulfillment: [1.0; MAX_NATIONS],
-            garrison_manpower_lost: [0.0; MAX_NATIONS],
-            garrison_eq_ic_lost: [0.0; MAX_NATIONS],
-            sabotage_incidents: [0; MAX_NATIONS],
-            occupied_state_count: [0; MAX_NATIONS],
-            avg_resistance: [0.0; MAX_NATIONS],
-            avg_compliance: [0.0; MAX_NATIONS],
-            ger_anschluss_cored: start_post_anschluss,
-            ger_sudeten_cored: start_post_anschluss,
+            law: vec![3; nt], // `military_governor_occupation` (exact HOI4 `starting_law = yes`)
+            garrison_fulfillment: vec![1.0; nt],
+            garrison_manpower_lost: vec![0.0; nt],
+            garrison_eq_ic_lost: vec![0.0; nt],
+            sabotage_incidents: vec![0; nt],
+            occupied_state_count: vec![0; nt],
+            avg_resistance: vec![0.0; nt],
+            avg_compliance: vec![0.0; nt],
         }
     }
 
     pub fn set_law(&mut self, country: CountryId, law_id: u8) {
-        if (country as usize) < MAX_NATIONS && (law_id as usize) < NUM_OCCUPATION_LAWS {
+        if (country as usize) < self.law.len() && (law_id as usize) < NUM_OCCUPATION_LAWS {
             self.law[country as usize] = law_id;
         }
     }
 
+    /// True if `country` holds a live core on `si` (checked directly in `ScriptWorld`!).
     #[inline]
-    pub fn is_state_core(sc: &TheaterScenario, si: usize, st: &StateData, country: CountryId) -> bool {
-        if country as usize >= MAX_NATIONS {
-            return true;
-        }
-        sc.is_state_core_for(si, country) || st.initial_owner == country
+    pub fn is_state_core_live(script: &ScriptWorld, si: usize, country: CountryId) -> bool {
+        script
+            .states
+            .get(si)
+            .map_or(false, |st| st.cores.contains(&country))
     }
 
+    /// Occupied factory access multiplier (`1.0` on core states; `0.25 + 0.65*comp + law_bonus` on non-core!).
     #[inline]
-    pub fn is_state_core_live(&self, sc: &TheaterScenario, si: usize, st: &StateData, country: CountryId) -> bool {
-        if Self::is_state_core(sc, si, st, country) {
-            return true;
-        }
-        if self.ger_anschluss_cored
-            && country == NATION_GER
-            && sc.state_owner_tag_real(si) == Some(*b"AUS")
-        {
-            return true;
-        }
-        false
-    }
-
-    /// Occupied factory access multiplier (`1.0` on core/allied states; `0.25 + 0.65*comp + law_bonus` on occupied!).
-    #[inline]
-    pub fn state_factory_mult(&self, sc: &TheaterScenario, si: usize, country: CountryId) -> f32 {
-        let st = &sc.states[si];
-        if self.is_state_core_live(sc, si, st, country) || same_faction(st.initial_owner, country, sc.is_8nation()) {
+    pub fn state_factory_mult(&self, script: &ScriptWorld, si: usize, country: CountryId) -> f32 {
+        if Self::is_state_core_live(script, si, country) {
             return 1.0;
         }
-        let cid = (country as usize).min(MAX_NATIONS - 1);
+        // Colonial/owned non-core territories controlled in peace start at high baseline compliance
+        let st_owner = script.states.get(si).map_or(TAG_NONE, |s| s.owner);
+        if st_owner != country && script.are_allied(st_owner, country) {
+            return 1.0;
+        }
+        let cid = (country as usize).min(self.law.len().saturating_sub(1));
         let law = &OCCUPATION_LAWS[self.law[cid] as usize];
         let comp = self.compliance[si] / 100.0;
         let res_pen = (self.resistance[si] / 100.0) * 0.25;
         (0.25 + 0.65 * comp + law.local_factories - res_pen).clamp(0.10, 1.0)
     }
 
-    /// Occupied resource access multiplier (`1.0` on core/allied states; `0.35 + 0.60*comp + law_res` on occupied!).
+    /// Occupied resource access multiplier (`1.0` on core states; `0.35 + 0.60*comp + law_res` on non-core!).
     #[inline]
-    pub fn state_resource_mult(&self, sc: &TheaterScenario, si: usize, country: CountryId) -> f32 {
-        let st = &sc.states[si];
-        if self.is_state_core_live(sc, si, st, country) || same_faction(st.initial_owner, country, sc.is_8nation()) {
+    pub fn state_resource_mult(&self, script: &ScriptWorld, si: usize, country: CountryId) -> f32 {
+        if Self::is_state_core_live(script, si, country) {
             return 1.0;
         }
-        let cid = (country as usize).min(MAX_NATIONS - 1);
+        let st_owner = script.states.get(si).map_or(TAG_NONE, |s| s.owner);
+        if st_owner != country && script.are_allied(st_owner, country) {
+            return 1.0;
+        }
+        let cid = (country as usize).min(self.law.len().saturating_sub(1));
         let law = &OCCUPATION_LAWS[self.law[cid] as usize];
         let comp = self.compliance[si] / 100.0;
         (0.35 + 0.60 * comp + law.local_resources).clamp(0.15, 1.0)
     }
 
-    /// Occupied non-core manpower access multiplier (HOI4: `1.0` on core states; `0.02 + 0.18*compliance` on non-core!).
+    /// Occupied non-core manpower access multiplier (HOI4: `1.0` on core; `0.02 + 0.18*comp + non_core_manpower` on non-core!).
     #[inline]
-    pub fn state_manpower_mult(&self, sc: &TheaterScenario, si: usize, country: CountryId) -> f32 {
-        let st = &sc.states[si];
-        if sc.is_8nation() && sc.v5_meta.is_some() {
-            if sc.is_state_core_for(si, country)
-                || (self.ger_anschluss_cored && country == NATION_GER && sc.state_owner_tag_real(si) == Some(*b"AUS"))
-            {
-                return 1.0;
-            }
-            // Colonial / allied territories owned at start start at ~70% compliance equivalent (`~0.14x` non-core mp)
-            let comp = if same_faction(st.initial_owner, country, true) {
-                0.70
-            } else {
-                self.compliance[si] / 100.0
-            };
-            return (0.02 + 0.18 * comp).clamp(0.02, 0.25);
-        }
-        if self.is_state_core_live(sc, si, st, country) || same_faction(st.initial_owner, country, sc.is_8nation()) {
+    pub fn state_manpower_mult(&self, script: &ScriptWorld, si: usize, country: CountryId) -> f32 {
+        if Self::is_state_core_live(script, si, country) {
             return 1.0;
         }
-        let comp = self.compliance[si] / 100.0;
-        (0.02 + 0.18 * comp).clamp(0.02, 0.25)
+        let extra_nc = script
+            .countries
+            .get(country as usize)
+            .map_or(0.0, |c| c.modifiers.non_core_manpower);
+        let st_owner = script.states.get(si).map_or(TAG_NONE, |s| s.owner);
+        let comp = if st_owner == country {
+            (self.compliance[si] / 100.0).max(0.70) // Peacetime colonies (~70% compliance equiv)
+        } else {
+            self.compliance[si] / 100.0
+        };
+        (0.02 + 0.18 * comp + extra_nc).clamp(0.02, 0.45)
     }
 
-    /// Counter-spy bonus from Secret Police / Martial Law on occupied territories.
     #[inline]
     pub fn counter_spy_bonus(&self, country: CountryId) -> f32 {
-        let cid = (country as usize).min(MAX_NATIONS - 1);
-        if self.occupied_state_count[cid] == 0 {
+        let cid = country as usize;
+        if cid >= self.law.len() || self.occupied_state_count[cid] == 0 {
             0.0
         } else {
             OCCUPATION_LAWS[self.law[cid] as usize].counter_spy_bonus
         }
     }
 
-    /// Daily occupation tick: resistance/compliance evolution, real garrison manpower & equipment drain,
-    /// and physical resistance sabotage on occupied factories, infra, and railways!
+    /// Daily occupation tick: resistance/compliance evolution, garrison manpower & equipment drain,
+    /// and resistance sabotage on occupied non-core states (synced bidirectionally with `ScriptWorld`!).
     #[allow(clippy::too_many_arguments)]
     pub fn tick_daily(
         &mut self,
         sc: &TheaterScenario,
+        script: &mut ScriptWorld,
         controllers: &[CountryId],
         state_rep_prov: &[u16],
+        country_slot: &[u16],
         buildings: &mut MapBuildingsState,
-        sticky_prod: &mut [StickyProductionState; MAX_NATIONS],
-        manpower_pools: &mut [f32; MAX_NATIONS],
-        war_active: bool,
-        is_8nation: bool,
-        num_nations: usize,
-        himmler_active: bool,
+        sticky_prod: &mut [StickyProductionState],
+        economy: &mut [crate::economy::EconomyState],
     ) -> bool {
+        let nt = self.law.len();
         let mut supply_dirty = false;
-        let mut occ_cnt = [0u16; MAX_NATIONS];
-        let mut res_sum = [0.0f32; MAX_NATIONS];
-        let mut comp_sum = [0.0f32; MAX_NATIONS];
-        let mut req_mp = [0.0f32; MAX_NATIONS];
-        let mut req_ic = [0.0f32; MAX_NATIONS];
+        let mut occ_cnt = vec![0u16; nt];
+        let mut res_sum = vec![0.0f32; nt];
+        let mut comp_sum = vec![0.0f32; nt];
+        let mut req_mp = vec![0.0f32; nt];
+        let mut req_ic = vec![0.0f32; nt];
 
         for (si, st) in sc.states.iter().enumerate() {
             let rep = state_rep_prov[si] as usize;
             let ctrl = controllers.get(rep).copied().unwrap_or(COUNTRY_NEUTRAL);
-            if (ctrl as usize) >= num_nations || self.is_state_core_live(sc, si, st, ctrl) || same_faction(st.initial_owner, ctrl, is_8nation) {
+            let cid = ctrl as usize;
+            if ctrl == TAG_NONE
+                || cid >= nt
+                || Self::is_state_core_live(script, si, ctrl)
+                || script.states[si].owner == ctrl
+                || script.are_allied(script.states[si].owner, ctrl)
+            {
                 self.resistance[si] = 0.0;
                 self.compliance[si] = 0.0;
+                if si < script.states.len() {
+                    script.states[si].resistance = 0.0;
+                    script.states[si].compliance = 0.0;
+                }
                 continue;
             }
-            let cid = ctrl as usize;
             let law = &OCCUPATION_LAWS[self.law[cid] as usize];
+            let c_mods = &script.countries[cid].modifiers;
+            let at_war = script.is_at_war(ctrl);
             occ_cnt[cid] = occ_cnt[cid].saturating_add(1);
 
-            // Base resistance target (`35%` + `10%` war + VP importance + law - compliance/2 + missing garrison penalty)
             let vp_add = (st.total_vp as f32 * 0.4).min(15.0);
             let miss_pen = (1.0 - self.garrison_fulfillment[cid]) * 18.0;
-            let himmler_red = if himmler_active && ctrl == NATION_GER { -10.0 } else { 0.0 };
             let res_target = (35.0
-                + if war_active { 10.0 } else { 0.0 }
+                + if at_war { 10.0 } else { 0.0 }
                 + vp_add
                 + law.resistance_target * 100.0
-                + himmler_red
+                + c_mods.resistance_growth * 25.0
                 - self.compliance[si] * 0.50
                 + miss_pen)
                 .clamp(0.0, 100.0);
 
             self.resistance[si] = (self.resistance[si] + (res_target - self.resistance[si]) * 0.045).clamp(0.0, 100.0);
-            // Base daily compliance growth `+0.075%/day` modified by law
-            let comp_delta = (0.075 + law.compliance_gain).clamp(-0.04, 0.095);
+            let comp_delta = (0.075 + law.compliance_gain + c_mods.compliance_growth * 0.05).clamp(-0.04, 0.12);
             self.compliance[si] = (self.compliance[si] + comp_delta).clamp(0.0, 100.0);
+
+            if si < script.states.len() {
+                script.states[si].resistance = self.resistance[si];
+                script.states[si].compliance = self.compliance[si];
+            }
 
             res_sum[cid] += self.resistance[si];
             comp_sum[cid] += self.compliance[si];
 
-            // Exact Magna Europa garrison requirement (`SUPPRESSION_NEEDED_BY_RESISTANCE_POINT = 0.6`)
             let supp_needed = self.resistance[si]
                 * ME_SUPPRESSION_PER_RES_POINT
-                * (1.0 + law.required_garrison_factor).max(0.10);
+                * (1.0 + law.required_garrison_factor + c_mods.required_garrison_factor).max(0.10);
             let dmg_mult = (1.0 + law.resistance_damage_to_garrison).max(0.20);
-            // Armored car / light tank hardness reduces garrison casualties if available
-            let has_armored_mp = sticky_prod[cid].stockpiles_ic[EQ_LTANK] > 150.0;
+            let slot = country_slot.get(cid).copied().unwrap_or(u16::MAX);
+            let has_armored_mp = slot != u16::MAX
+                && (slot as usize) < sticky_prod.len()
+                && sticky_prod[slot as usize].stockpiles_ic[EQ_LTANK] > 150.0;
             let hardness_red = if has_armored_mp { 0.65 } else { 1.0 };
 
             req_mp[cid] += supp_needed * 3.8 * dmg_mult * hardness_red;
             req_ic[cid] += supp_needed * 0.30 * dmg_mult * hardness_red;
 
-            // Physical Resistance Sabotage when resistance > 25% (damages local factories, infra, and railways!)
             if self.resistance[si] >= 25.0 {
                 let sab = ((self.resistance[si] - 25.0) / 75.0) * 0.035;
                 let mut st_sab = false;
@@ -298,7 +286,6 @@ impl OccupationState {
                 if st_sab {
                     buildings.mark_state_damaged(si);
                 }
-                // Sabotage railway connected to state's representative province
                 let es = sc.provinces[rep].edge_start as usize;
                 let ee = es + sc.provinces[rep].edge_len as usize;
                 for ei in es..ee {
@@ -316,8 +303,7 @@ impl OccupationState {
             }
         }
 
-        // Deduct real daily garrison manpower & equipment IC from national pools!
-        for cid in 0..num_nations.min(MAX_NATIONS) {
+        for cid in 0..nt {
             self.occupied_state_count[cid] = occ_cnt[cid];
             if occ_cnt[cid] > 0 {
                 self.avg_resistance[cid] = res_sum[cid] / occ_cnt[cid] as f32;
@@ -325,6 +311,8 @@ impl OccupationState {
             } else {
                 self.avg_resistance[cid] = 0.0;
                 self.avg_compliance[cid] = 0.0;
+                self.garrison_fulfillment[cid] = 1.0;
+                continue;
             }
             let mp_need = req_mp[cid];
             let ic_need = req_ic[cid];
@@ -332,13 +320,18 @@ impl OccupationState {
                 self.garrison_fulfillment[cid] = 1.0;
                 continue;
             }
-            let take_mp = mp_need.min(manpower_pools[cid].max(0.0));
-            manpower_pools[cid] = (manpower_pools[cid] - take_mp).max(0.0);
+            let slot = country_slot.get(cid).copied().unwrap_or(u16::MAX);
+            if slot == u16::MAX || (slot as usize) >= economy.len() {
+                self.garrison_fulfillment[cid] = 1.0;
+                continue;
+            }
+            let s = slot as usize;
+            let take_mp = mp_need.min(economy[s].manpower_pool.max(0.0));
+            economy[s].manpower_pool = (economy[s].manpower_pool - take_mp).max(0.0);
             self.garrison_manpower_lost[cid] += take_mp;
 
-            let take_ic = ic_need.min(sticky_prod[cid].stockpiles_ic[EQ_INF].max(0.0));
-            sticky_prod[cid].stockpiles_ic[EQ_INF] =
-                (sticky_prod[cid].stockpiles_ic[EQ_INF] - take_ic).max(0.0);
+            let take_ic = ic_need.min(sticky_prod[s].stockpiles_ic[EQ_INF].max(0.0));
+            sticky_prod[s].stockpiles_ic[EQ_INF] = (sticky_prod[s].stockpiles_ic[EQ_INF] - take_ic).max(0.0);
             self.garrison_eq_ic_lost[cid] += take_ic;
 
             let f_mp = if mp_need > 1.0 { take_mp / mp_need } else { 1.0 };
@@ -350,9 +343,11 @@ impl OccupationState {
 
     pub fn mix_lockstep_hash(&self, mut h: u64) -> u64 {
         const PRIME: u64 = 0x00000100000001B3;
-        for &l in &self.law {
-            h ^= l as u64;
-            h = h.wrapping_mul(PRIME);
+        for (i, &cnt) in self.occupied_state_count.iter().enumerate() {
+            if cnt > 0 {
+                h ^= ((i as u64) << 16) | (self.law[i] as u64);
+                h = h.wrapping_mul(PRIME);
+            }
         }
         for i in 0..self.resistance.len() {
             if self.resistance[i] > 0.01 || self.compliance[i] > 0.01 {

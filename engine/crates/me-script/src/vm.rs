@@ -3823,3 +3823,98 @@ pub fn extract_legal_decision_candidates(
     }
     (ids, feats)
 }
+
+/// Purchase/activate a legal Clausewitz Law, Advisor, or Idea (`idea_id`) spending its real PP cost!
+pub fn try_select_idea(
+    db: &CompiledScriptDb,
+    world: &mut ScriptWorld,
+    tag: TagId,
+    iid: IdeaId,
+) -> bool {
+    let ti = tag as usize;
+    if ti >= world.countries.len() || (iid as usize) >= db.ideas.len() {
+        return false;
+    }
+    let idef = &db.ideas[iid as usize];
+    if world.countries[ti].pp < idef.cost_pp {
+        return false;
+    }
+    if world.countries[ti].ideas.iter().any(|x| x.idea_id == iid) {
+        return false;
+    }
+    let mut ctx = ExecCtx::for_country(tag, format!("sel_idea:{}", idef.name));
+    if (!idef.allowed.is_empty() && !eval_triggers(db, world, &mut ctx, &idef.allowed))
+        || (!idef.available.is_empty() && !eval_triggers(db, world, &mut ctx, &idef.available))
+    {
+        return false;
+    }
+    world.countries[ti].pp -= idef.cost_pp;
+    add_idea_by_sym(db, world, tag, idef.sym, None);
+    true
+}
+
+/// Answer a pending interactive Mode 2 (`FullyOpen`) event for an RL-controlled tag!
+pub fn answer_rl_event(
+    db: &CompiledScriptDb,
+    world: &mut ScriptWorld,
+    tag: TagId,
+    event_id: EventId,
+    option_idx: usize,
+) -> bool {
+    let pos = world
+        .pending_rl_events
+        .iter()
+        .position(|e| e.target_tag == tag && e.event_id == event_id);
+    let Some(idx) = pos else {
+        return false;
+    };
+    let ev_req = world.pending_rl_events.remove(idx);
+    let ev = &db.events[event_id as usize];
+    let chosen = ev_req
+        .legal_options
+        .get(option_idx)
+        .copied()
+        .or_else(|| ev_req.legal_options.first().copied())
+        .unwrap_or(0) as usize;
+    if let Some(opt) = ev.options.get(chosen) {
+        let mut ctx = ExecCtx::for_country_from(tag, ev_req.from_tag, format!("rl_event:{}", ev.name));
+        exec_effects(db, world, &mut ctx, &opt.effects);
+        return true;
+    }
+    false
+}
+
+/// Extract dynamic legal Law / Advisor / Idea candidates + `[K, 32]` IR features for M5 Pointer RL!
+pub fn extract_legal_idea_candidates(
+    db: &CompiledScriptDb,
+    world: &mut ScriptWorld,
+    tag: TagId,
+    max_k: usize,
+) -> (Vec<IdeaId>, Vec<[f32; 32]>) {
+    let mut ids = Vec::new();
+    let mut feats = Vec::new();
+    let ti = tag as usize;
+    if ti >= world.countries.len() {
+        return (ids, feats);
+    }
+    let pp = world.countries[ti].pp;
+    let mut ctx = ExecCtx::for_country(tag, format!("idea_cand:{}", db.tag_name(tag)));
+    for idef in &db.ideas {
+        if idef.slot == IdeaSlot::CountrySpirit || idef.slot == IdeaSlot::Hidden || idef.cost_pp > pp {
+            continue;
+        }
+        if world.countries[ti].ideas.iter().any(|x| x.idea_id == idef.id) {
+            continue;
+        }
+        if (idef.allowed.is_empty() || eval_triggers(db, world, &mut ctx, &idef.allowed))
+            && (idef.available.is_empty() || eval_triggers(db, world, &mut ctx, &idef.available))
+        {
+            ids.push(idef.id);
+            feats.push(idef.ir_feat);
+            if ids.len() >= max_k {
+                break;
+            }
+        }
+    }
+    (ids, feats)
+}

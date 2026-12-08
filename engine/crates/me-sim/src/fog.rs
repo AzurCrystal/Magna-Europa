@@ -326,86 +326,26 @@ impl FogTracker {
         }
     }
 
-    /// Update strict Fog of War after one hourly tick with HOI4 intel-graded uncertainty.
+    /// Update strict Fog of War across `dt_hours` for a dynamic coalition (`own_tag_mask[tid] == true` for self & allies!).
     #[allow(clippy::too_many_arguments)]
-    pub fn update(
+    pub fn update_dt_coalition(
         &mut self,
         scenario: &TheaterScenario,
         controllers: &[CountryId],
-        friendly_unit_provs: &[u16],
-        active_combat_provs: &[u16],
-        enemy_power: &[f32],
-        enemy_armor: &[f32],
-        rng: &mut SmallRng,
-    ) {
-        self.update_dt(
-            scenario,
-            controllers,
-            friendly_unit_provs,
-            active_combat_provs,
-            enemy_power,
-            enemy_armor,
-            rng,
-            1,
-        );
-    }
-
-    /// Update strict Fog of War across `dt_hours` (`1` for hourly replay, `4/6` for batched RL steps).
-    /// Supports both legacy 2/3-faction (`is_8nation = false`) and V5 8-Nation shared-faction vision!
-    #[allow(clippy::too_many_arguments)]
-    pub fn update_dt(
-        &mut self,
-        scenario: &TheaterScenario,
-        controllers: &[CountryId],
+        own_tag_mask: &[bool],
         friendly_unit_provs: &[u16],
         active_combat_provs: &[u16],
         enemy_power: &[f32],
         enemy_armor: &[f32],
         rng: &mut SmallRng,
         dt_hours: u16,
-    ) {
-        self.update_dt_faction(
-            scenario,
-            controllers,
-            friendly_unit_provs,
-            active_combat_provs,
-            enemy_power,
-            enemy_armor,
-            rng,
-            dt_hours,
-            false,
-        );
-    }
-
-    /// Coalition-aware Fog of War update (`self.country` is Faction ID `0/1/2` in 8-nation mode, so allies share vision & radar!).
-    #[allow(clippy::too_many_arguments)]
-    pub fn update_dt_faction(
-        &mut self,
-        scenario: &TheaterScenario,
-        controllers: &[CountryId],
-        friendly_unit_provs: &[u16],
-        active_combat_provs: &[u16],
-        enemy_power: &[f32],
-        enemy_armor: &[f32],
-        rng: &mut SmallRng,
-        dt_hours: u16,
-        is_8nation: bool,
     ) {
         let dt = dt_hours.max(1);
         let decay = if dt == 1 { 0.992f32 } else { 0.992f32.powi(dt as i32) };
         let n = controllers.len();
-        let fac = self.country;
-        let mut own_lut = [false; 32];
-        for c in 0..32u8 {
-            own_lut[c as usize] = if is_8nation {
-                nation_faction(c, true) == fac
-            } else {
-                c == fac
-            };
-        }
         let is_own = |c: CountryId| -> bool {
             let idx = c as usize;
-            idx < 32 && own_lut[idx]
+            idx < own_tag_mask.len() && own_tag_mask[idx]
         };
         self.known_controller.copy_from_slice(controllers);
         for i in 0..n {
@@ -417,7 +357,7 @@ impl FogTracker {
                 self.visible[e.to as usize] = 1;
             }
         }
-        // Precomputed O(covered) radar fog lift (shared across same-faction allies!)
+        // Precomputed O(covered) radar fog lift (shared across all coalition allies!)
         for (_, rep_p, _, covered) in &self.radar_footprints {
             if is_own(controllers[*rep_p as usize]) {
                 for &cp in covered {

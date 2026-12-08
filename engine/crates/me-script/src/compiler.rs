@@ -3620,7 +3620,7 @@ pub fn compile_script_db(corpus: &LoadedCorpus) -> Result<CompiledScriptDb> {
             if s.key.starts_with("193") || s.key.starts_with("194") {
                 continue;
             }
-            match s.key.as_str() {
+            match s.key.to_ascii_lowercase().as_str() {
                 "capital" => hist.capital_state_id = s.as_i64().unwrap_or(0) as u32,
                 "set_research_slots" => hist.research_slots = s.as_i64().unwrap_or(2).clamp(1, 6) as u8,
                 "set_stability" => hist.stability = s.as_f32().unwrap_or(0.50).clamp(0.0, 1.0),

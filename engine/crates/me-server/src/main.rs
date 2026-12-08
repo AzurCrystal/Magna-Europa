@@ -12,10 +12,11 @@ use axum::{
 };
 use me_core::protocol::*;
 use me_core::*;
+use me_script::ir::CompiledScriptDb;
+use me_script::world::HistoricalPolicyMode;
 use me_sim::{
     bot,
-    economy::{write_macro_action_masks, write_macro_features, write_macro_features_v5, MACRO_FEAT_DIM, MACRO_FEAT_DIM_V5},
-    grand_systems::{GrandSystemsState, NUM_DECISIONS, NUM_FOCUSES, NUM_TECHS},
+    economy::{write_macro_features_v5, MACRO_FEAT_DIM_V5},
     SimState, PROV_FEAT_DIM, UNIT_FEAT_DIM,
 };
 use serde::{Deserialize, Serialize};
@@ -30,6 +31,7 @@ use tower_http::services::ServeDir;
 #[derive(Clone)]
 struct AppState {
     scenario: Arc<TheaterScenario>,
+    script_db: Arc<CompiledScriptDb>,
     policy_url: String,
     http: reqwest::Client,
     raster_bytes: Arc<Vec<u8>>,
@@ -44,8 +46,6 @@ struct ProvMeta {
     cy: f32,
     vp: u16,
     hub: bool,
-    cap_ger: bool,
-    cap_pol: bool,
     terrain: u8,
     nbs: Vec<u16>,
 }
@@ -67,6 +67,7 @@ struct ScenarioMeta {
     crop_x0: u16,
     crop_y0: u16,
     scale_div: u8,
+    tags: Vec<String>,
     provinces: Vec<ProvMeta>,
     railways: Vec<RailMeta>,
     ger_capital: u16,
@@ -118,7 +119,7 @@ struct ServerFrameEnvelope {
 
 #[derive(Serialize)]
 struct PolicyRequest {
-    country: u8,
+    country: CountryId,
     num_provs: usize,
     num_units: usize,
     max_degree: usize,
@@ -135,30 +136,7 @@ struct PolicyRequest {
 struct PolicyResponse {
     actions: Vec<u8>,
     #[serde(default)]
-    sr_flags: Vec<u8>,
-    #[serde(default)]
-    urgency: Vec<f32>,
-    #[serde(default)]
     micro_budget: Option<f32>,
-}
-
-#[derive(Serialize)]
-struct MacroRequest {
-    country: u8,
-    macro_obs: Vec<f32>,
-    focus_mask: Vec<u8>,
-    tech_mask: Vec<u8>,
-    decision_mask: Vec<u8>,
-}
-
-#[derive(Deserialize)]
-struct MacroResponse {
-    build_weights: [f32; 6],
-    prod_weights: [f32; 8],
-    recruit_weights: [f32; 3],
-    focus_id: u8,
-    tech_id: u8,
-    decision_id: u8,
 }
 
 #[tokio::main]
@@ -169,7 +147,14 @@ async fn main() -> Result<()> {
         .position(|a| a == "--scenario")
         .and_then(|i| args.get(i + 1))
         .map(PathBuf::from)
-        .unwrap_or_else(|| PathBuf::from("data/poland_1939.bin"));
+        .unwrap_or_else(|| PathBuf::from("data/europe_1936_native.bin"));
+
+    let scripts_path = args
+        .iter()
+        .position(|a| a == "--scripts")
+        .and_then(|i| args.get(i + 1))
+        .map(PathBuf::from)
+        .unwrap_or_else(|| PathBuf::from("data/magna_europa_scripts.bin"));
 
     let web_dir = args
         .iter()
@@ -197,7 +182,11 @@ async fn main() -> Result<()> {
     let sc = TheaterScenario::from_bytes(&bytes)?;
     let scenario = Arc::new(sc);
 
-    // Pack binary raster: [u16 width][u16 height][u16 prov_grid...][u8 overlay_flags...]
+    let sbytes =
+        fs::read(&scripts_path).with_context(|| format!("reading {}", scripts_path.display()))?;
+    let sdb: CompiledScriptDb = bincode::deserialize(&sbytes)?;
+    let script_db = Arc::new(sdb);
+
     let r = &scenario.raster;
     let npix = r.width as usize * r.height as usize;
     let mut raster_bytes = Vec::with_capacity(4 + npix * 3);
@@ -222,8 +211,6 @@ async fn main() -> Result<()> {
             cy: (p.centroid_y - cy_offset) / sdiv,
             vp: p.vp,
             hub: p.is_supply_hub,
-            cap_ger: p.is_capital_ger,
-            cap_pol: p.is_capital_pol,
             terrain: p.terrain as u8,
             nbs: scenario.neighbors(p.local_id).iter().map(|e| e.to).collect(),
         })
@@ -239,6 +226,19 @@ async fn main() -> Result<()> {
         })
         .collect();
 
+    let ger_tid_sc = scenario.tag_id("GER");
+    let ger_capital = scenario
+        .tag_capital_prov
+        .get(ger_tid_sc as usize)
+        .copied()
+        .unwrap_or(0);
+    let pol_tid_sc = scenario.tag_id("POL");
+    let pol_capital = scenario
+        .tag_capital_prov
+        .get(pol_tid_sc as usize)
+        .copied()
+        .unwrap_or(0);
+
     let meta_json = Arc::new(ScenarioMeta {
         name: scenario.name.clone(),
         start_date: scenario.start_date.clone(),
@@ -248,14 +248,16 @@ async fn main() -> Result<()> {
         crop_x0: r.crop_x0,
         crop_y0: r.crop_y0,
         scale_div: r.scale_div,
+        tags: scenario.tags.clone(),
         provinces,
         railways,
-        ger_capital: scenario.ger_capital_prov,
-        pol_capital: scenario.pol_capital_prov,
+        ger_capital,
+        pol_capital,
     });
 
     let app_state = AppState {
         scenario,
+        script_db,
         policy_url,
         http: reqwest::Client::builder()
             .timeout(Duration::from_millis(800))
@@ -274,9 +276,10 @@ async fn main() -> Result<()> {
         .with_state(app_state);
 
     let addr = SocketAddr::from(([127, 0, 0, 1], port));
-    println!("=== Magna Europa Rust Sim Server ===");
+    println!("=== Magna Europa Rust Sim Server (Native Clausewitz IR) ===");
     println!("Web Client : http://{}", addr);
     println!("Scenario   : {}", scenario_path.display());
+    println!("Scripts    : {}", scripts_path.display());
     println!("Policy URL : {}", policy_url_log);
 
     let listener = tokio::net::TcpListener::bind(addr).await?;
@@ -322,8 +325,7 @@ async fn query_nn_policy(
     let mut unit_target_slot = vec![0u8; u];
     let mut unit_alive = vec![0u8; u];
     let mut action_mask = vec![0u8; u * (d + 1)];
-    let mdim = if sim.is_8nation { MACRO_FEAT_DIM_V5 } else { MACRO_FEAT_DIM };
-    let mut macro_obs = vec![0.0f32; mdim];
+    let mut macro_obs = vec![0.0f32; MACRO_FEAT_DIM_V5];
 
     sim.write_actor_prov_features(country, &mut actor_prov);
     sim.write_unit_obs(
@@ -334,11 +336,7 @@ async fn query_nn_policy(
         &mut unit_alive,
         &mut action_mask,
     );
-    if sim.is_8nation {
-        write_macro_features_v5(sim, country, &mut macro_obs);
-    } else {
-        write_macro_features(sim, country, &mut macro_obs);
-    }
+    write_macro_features_v5(sim, country, &mut macro_obs);
 
     let req = PolicyRequest {
         country,
@@ -361,63 +359,37 @@ async fn query_nn_policy(
     resp.json::<PolicyResponse>().await.ok()
 }
 
-async fn query_nn_macro(
-    st: &AppState,
-    sim: &SimState,
-    country: CountryId,
-) -> Option<MacroResponse> {
-    let macro_url = if let Some(prefix) = st.policy_url.strip_suffix("/act") {
-        format!("{}/macro", prefix)
-    } else {
-        return None;
-    };
-    let mdim = if sim.is_8nation { MACRO_FEAT_DIM_V5 } else { MACRO_FEAT_DIM };
-    let mut macro_obs = vec![0.0f32; mdim];
-    let mut focus_mask = vec![0u8; NUM_FOCUSES];
-    let mut tech_mask = vec![0u8; NUM_TECHS];
-    let mut decision_mask = vec![0u8; NUM_DECISIONS];
-    if sim.is_8nation {
-        write_macro_features_v5(sim, country, &mut macro_obs);
-    } else {
-        write_macro_features(sim, country, &mut macro_obs);
-    }
-    write_macro_action_masks(sim, country, &mut focus_mask, &mut tech_mask, &mut decision_mask);
-    let req = MacroRequest {
-        country,
-        macro_obs,
-        focus_mask,
-        tech_mask,
-        decision_mask,
-    };
-    let resp = st.http.post(&macro_url).json(&req).send().await.ok()?;
-    if !resp.status().is_success() {
-        return None;
-    }
-    resp.json::<MacroResponse>().await.ok()
-}
-
 async fn handle_socket(mut socket: WebSocket, st: AppState) {
-    let mut sim = SimState::new(st.scenario.clone(), 42);
+    let mut sim = SimState::new(
+        st.scenario.clone(),
+        st.script_db.clone(),
+        HistoricalPolicyMode::StrictHistorical,
+        42,
+    );
+    let ger_tid = st.script_db.tag_id("GER").unwrap_or(0);
+    let pol_tid = st.script_db.tag_id("POL").or_else(|| st.script_db.tag_id("ENG")).unwrap_or(1);
+
     let mut perspective = ViewPerspective::Germany;
-    let mut ger_ctrl = "ai_nn".to_string();
+    let mut ger_ctrl = "bot".to_string();
     let mut pol_ctrl = "bot".to_string();
     let mut playing = false;
     let mut speed_ms: u64 = 180;
     let mut nn_online = false;
 
-    // Send initial frame immediately
     let send_frame = |sim: &SimState,
                       perspective: ViewPerspective,
                       ger_ctrl: &str,
                       pol_ctrl: &str,
                       playing: bool,
                       nn_online: bool| {
+        let dg = sim.tag_slot(ger_tid).map_or(0, |s| sim.doctrine_mode[s]);
+        let dp = sim.tag_slot(pol_tid).map_or(0, |s| sim.doctrine_mode[s]);
         let env = ServerFrameEnvelope {
             kind: "frame",
             ger_ctrl: ger_ctrl.to_string(),
             pol_ctrl: pol_ctrl.to_string(),
-            doctrine_ger: sim.doctrine_mode[0],
-            doctrine_pol: sim.doctrine_mode[1],
+            doctrine_ger: dg,
+            doctrine_pol: dp,
             playing,
             nn_online,
             frame: sim.to_frame_state(perspective),
@@ -448,9 +420,9 @@ async fn handle_socket(mut socket: WebSocket, st: AppState) {
                             ClientMsg::Reset { seed, ger_ctrl: gc, pol_ctrl: pc, doctrine_ger, doctrine_pol } => {
                                 if let Some(g) = gc { ger_ctrl = g; }
                                 if let Some(p) = pc { pol_ctrl = p; }
-                                if let Some(dg) = doctrine_ger { sim.doctrine_mode[0] = dg.min(1); }
-                                if let Some(dp) = doctrine_pol { sim.doctrine_mode[1] = dp.min(1); }
                                 sim.reset(seed.unwrap_or(42), false);
+                                if let (Some(dg), Some(s)) = (doctrine_ger, sim.tag_slot(ger_tid)) { sim.doctrine_mode[s] = dg.min(1); }
+                                if let (Some(dp), Some(s)) = (doctrine_pol, sim.tag_slot(pol_tid)) { sim.doctrine_mode[s] = dp.min(1); }
                                 playing = false;
                             }
                             ClientMsg::Play { playing: p, speed_ms: sm } => {
@@ -467,15 +439,15 @@ async fn handle_socket(mut socket: WebSocket, st: AppState) {
                             ClientMsg::SetControllers { ger_ctrl: gc, pol_ctrl: pc, doctrine_ger, doctrine_pol } => {
                                 ger_ctrl = gc;
                                 pol_ctrl = pc;
-                                sim.doctrine_mode[0] = doctrine_ger.min(1);
-                                sim.doctrine_mode[1] = doctrine_pol.min(1);
+                                if let Some(s) = sim.tag_slot(ger_tid) { sim.doctrine_mode[s] = doctrine_ger.min(1); }
+                                if let Some(s) = sim.tag_slot(pol_tid) { sim.doctrine_mode[s] = doctrine_pol.min(1); }
                             }
                             ClientMsg::PlayerCommands { commands } => {
                                 sim.apply_commands(&commands);
                             }
                             ClientMsg::Step { hours } => {
                                 let h = hours.unwrap_or(6).clamp(1, 24);
-                                nn_online = step_with_controllers(&st, &mut sim, &ger_ctrl, &pol_ctrl, h).await;
+                                nn_online = step_with_controllers(&st, &mut sim, ger_tid, pol_tid, &ger_ctrl, &pol_ctrl, h).await;
                             }
                         }
                         if socket.send(Message::Text(send_frame(&sim, perspective, &ger_ctrl, &pol_ctrl, playing, nn_online).into())).await.is_err() {
@@ -487,7 +459,7 @@ async fn handle_socket(mut socket: WebSocket, st: AppState) {
                 }
             }
             _ = ticker.tick(), if playing && !sim.done => {
-                nn_online = step_with_controllers(&st, &mut sim, &ger_ctrl, &pol_ctrl, 6).await;
+                nn_online = step_with_controllers(&st, &mut sim, ger_tid, pol_tid, &ger_ctrl, &pol_ctrl, 6).await;
                 if sim.done {
                     playing = false;
                 }
@@ -502,46 +474,32 @@ async fn handle_socket(mut socket: WebSocket, st: AppState) {
 async fn step_with_controllers(
     st: &AppState,
     sim: &mut SimState,
+    ger_tid: CountryId,
+    pol_tid: CountryId,
     ger_ctrl: &str,
     pol_ctrl: &str,
     hours: u32,
 ) -> bool {
     let mut nn_ok = false;
-
-    for (country, ctrl) in [(COUNTRY_GER, ger_ctrl), (COUNTRY_POL, pol_ctrl)] {
+    for (country, ctrl) in [(ger_tid, ger_ctrl), (pol_tid, pol_ctrl)] {
         match ctrl {
             "ai_nn" => {
-                if sim.hour % 288 == 0 {
-                    if let Some(m) = query_nn_macro(st, sim, country).await {
-                        let cid = (country as usize).min(1);
-                        sim.economy[cid].set_macro_policy(m.build_weights, m.prod_weights, m.recruit_weights);
-                        let cur_year = GrandSystemsState::current_year_float(&sim.scenario.start_date, sim.hour);
-                        let (g_mut, e_mut) = (&mut sim.grand[cid], &mut sim.economy[cid]);
-                        g_mut.try_select_focus(country, m.focus_id, sim.war_active, cur_year);
-                        g_mut.try_select_research(m.tech_id);
-                        g_mut.try_enact_decision_v5(e_mut, country, m.decision_id, sim.war_active, sim.is_8nation);
-                    }
-                }
                 if let Some(resp) = query_nn_policy(st, sim, country).await {
-                    if let Some(mb) = resp.micro_budget {
-                        sim.micro_budget[(country as usize).min(1)] = mb.clamp(0.0, 1.0);
+                    if let (Some(mb), Some(s)) = (resp.micro_budget, sim.tag_slot(country)) {
+                        sim.micro_budget[s] = mb.clamp(0.0, 1.0);
                     }
-                    if resp.sr_flags.len() == resp.actions.len() && resp.urgency.len() == resp.actions.len() {
-                        sim.apply_dual_mode_actions(country, &resp.actions, &resp.sr_flags, &resp.urgency);
-                    } else {
-                        sim.apply_dense_actions(country, &resp.actions);
-                    }
+                    sim.apply_dual_mode_actions(country, &resp.actions);
                     nn_ok = true;
                 } else {
-                    let cmds = bot::compute_heuristic_commands(sim, country);
+                    let cmds = bot::compute_heuristic_commands_cached(sim, country);
                     sim.apply_commands(&cmds);
                 }
             }
             "bot" => {
-                let cmds = bot::compute_heuristic_commands(sim, country);
+                let cmds = bot::compute_heuristic_commands_cached(sim, country);
                 sim.apply_commands(&cmds);
             }
-            _ => {} // "human": controlled directly via PlayerCommands
+            _ => {}
         }
     }
 

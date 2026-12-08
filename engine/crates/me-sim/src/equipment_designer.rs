@@ -8,8 +8,8 @@ use crate::designer::{
     StickyProductionState, EQ_AA, EQ_ART, EQ_AT, EQ_CAS, EQ_FIGHTER, EQ_HTANK, EQ_INF, EQ_LTANK,
     EQ_MECH, EQ_MTANK, EQ_SPG, EQ_SUP, EQ_TAC, EQ_TD, EQ_TRUCK,
 };
-use crate::grand_systems::GrandSystemsState;
-use me_core::*;
+use crate::grand_systems::TechResearchState;
+use me_script::world::CountryRuntime;
 
 pub const NUM_TANK_SLOTS: usize = 5; // 0=Lt, 1=Med, 2=Hvy, 3=TD, 4=SPG
 pub const NUM_PLANE_SLOTS: usize = 4; // 0=Fighter, 1=CAS, 2=TacBomber, 3=StratBomber
@@ -406,9 +406,9 @@ pub struct EquipmentDesignerState {
 }
 
 impl EquipmentDesignerState {
-    pub fn for_country(country: CountryId) -> Self {
-        let mio_names: [&'static str; NUM_MIO_SLOTS] = match country {
-            NATION_GER => [
+    pub fn for_tag(tag_name: &str) -> Self {
+        let mio_names: [&'static str; NUM_MIO_SLOTS] = match tag_name {
+            "GER" => [
                 "GER_daimler_benz_organization",
                 "GER_henschel_organization",
                 "GER_mauser_organization",
@@ -418,7 +418,7 @@ impl EquipmentDesignerState {
                 "GER_junkers_organization",
                 "GER_heinkel_organization",
             ],
-            NATION_ITA => [
+            "ITA" => [
                 "ITA_fiat_organization",
                 "ITA_ansaldo_organization",
                 "ITA_beretta_organization",
@@ -428,7 +428,7 @@ impl EquipmentDesignerState {
                 "ITA_savoia_marchetti_organization",
                 "ITA_piaggio_organization",
             ],
-            NATION_ENG => [
+            "ENG" => [
                 "ENG_vauxhall_organization",
                 "ENG_vickers_armstrong_eng_organization",
                 "ENG_rsaf_enfield_organization",
@@ -438,7 +438,7 @@ impl EquipmentDesignerState {
                 "ENG_hawker_organization",
                 "ENG_avro_organization",
             ],
-            NATION_FRA => [
+            "FRA" => [
                 "FRA_renault_organization",
                 "FRA_somua_organization",
                 "FRA_mas_organization",
@@ -448,7 +448,7 @@ impl EquipmentDesignerState {
                 "FRA_bloch_organization",
                 "FRA_amiot_organization",
             ],
-            NATION_USA => [
+            "USA" => [
                 "USA_chrysler_organization",
                 "USA_detroit_arsenal_organization",
                 "USA_springfield_armory_organization",
@@ -571,7 +571,8 @@ impl EquipmentDesignerState {
     #[allow(clippy::too_many_arguments)]
     pub fn apply_tank_design(
         &mut self,
-        gs: &mut GrandSystemsState,
+        tech: &TechResearchState,
+        c: &mut CountryRuntime,
         chassis_slot: u8,
         gun_id: u8,
         turret_id: u8,
@@ -583,10 +584,10 @@ impl EquipmentDesignerState {
         mio_slot: u8,
     ) -> bool {
         let slot = chassis_slot as usize;
-        if slot >= NUM_TANK_SLOTS || gs.army_xp < 15.0 {
+        if slot >= NUM_TANK_SLOTS || c.army_xp < 15.0 {
             return false;
         }
-        let max_tier: u8 = if gs.has_tech(37) { 2 } else if gs.has_tech(35) { 1 } else { 0 };
+        let max_tier: u8 = if tech.has_tech(37) { 2 } else if tech.has_tech(35) { 1 } else { 0 };
         let ms = (mio_slot as usize).min(1); // Armor MIOs 0..=1
         let v = &mut self.tanks[slot];
         v.chassis_tier = max_tier;
@@ -601,7 +602,7 @@ impl EquipmentDesignerState {
         v.version = v.version.saturating_add(1);
         let m = self.mios[ms];
         v.recompute(slot, m.stat_mult(), m.cost_mult(), m.reliability_add());
-        gs.army_xp = (gs.army_xp - 15.0).max(0.0);
+        c.army_xp = (c.army_xp - 15.0).max(0.0);
         self.tank_designs_applied = self.tank_designs_applied.saturating_add(1);
         true
     }
@@ -610,7 +611,8 @@ impl EquipmentDesignerState {
     #[allow(clippy::too_many_arguments)]
     pub fn apply_plane_design(
         &mut self,
-        gs: &mut GrandSystemsState,
+        tech: &TechResearchState,
+        c: &mut CountryRuntime,
         frame_slot: u8,
         weapon_id: u8,
         engine_tier: u8,
@@ -619,10 +621,10 @@ impl EquipmentDesignerState {
         mio_slot: u8,
     ) -> bool {
         let slot = frame_slot as usize;
-        if slot >= NUM_PLANE_SLOTS || gs.air_xp < 15.0 {
+        if slot >= NUM_PLANE_SLOTS || c.air_xp < 15.0 {
             return false;
         }
-        let max_tier: u8 = if gs.has_tech(39) { 2 } else if gs.has_tech(38) { 1 } else { 0 };
+        let max_tier: u8 = if tech.has_tech(39) { 2 } else if tech.has_tech(38) { 1 } else { 0 };
         let ms = (mio_slot as usize).clamp(5, 7); // Air MIOs 5..=7
         let v = &mut self.planes[slot];
         v.airframe_tier = max_tier;
@@ -634,7 +636,7 @@ impl EquipmentDesignerState {
         v.version = v.version.saturating_add(1);
         let m = self.mios[ms];
         v.recompute(slot, m.stat_mult(), m.cost_mult(), m.range_mult());
-        gs.air_xp = (gs.air_xp - 15.0).max(0.0);
+        c.air_xp = (c.air_xp - 15.0).max(0.0);
         self.plane_designs_applied = self.plane_designs_applied.saturating_add(1);
         true
     }
@@ -655,71 +657,51 @@ impl EquipmentDesignerState {
     }
 
     /// Factorized RL macro action decoder for NSB Tank Designer (`op = 1..=12`, `0 = Hold`).
-    pub fn apply_tank_rl_op(&mut self, op: u8, gs: &mut GrandSystemsState) -> bool {
+    pub fn apply_tank_rl_op(&mut self, op: u8, tech: &TechResearchState, c: &mut CountryRuntime) -> bool {
         match op {
-            // 1: Medium Howitzer Breakthrough Tank (soft-attack infantry shredder!)
-            1 => self.apply_tank_design(gs, 1, 4, 2, 2, 1, 8, 8, 0b00111, 0),
-            // 2: Medium High-Velocity Anti-Tank Hunter
-            2 => self.apply_tank_design(gs, 1, 5, 2, 2, 1, 9, 8, 0b01111, 0),
-            // 3: Cheap Mass-Produced Riveted Medium Tank (IC-efficient swarm!)
-            3 => self.apply_tank_design(gs, 1, 2, 2, 0, 1, 4, 6, 0b00001, 0),
-            // 4: Ultra-High-Armor Heavy Space-Marine Anchor (Welded + Sloped + Diesel)
-            4 => self.apply_tank_design(gs, 2, 6, 2, 2, 1, 14, 6, 0b00111, 1),
-            // 5: Fast Blitzkrieg Gasoline Breakthrough Medium
-            5 => self.apply_tank_design(gs, 1, 3, 2, 2, 0, 6, 12, 0b00101, 0),
-            // 6: Fixed-Superstructure High-Velocity Tank Destroyer (TD)
-            6 => self.apply_tank_design(gs, 3, 5, 3, 2, 1, 8, 6, 0b01011, 0),
-            // 7: Self-Propelled Howitzer Artillery (SPG)
-            7 => self.apply_tank_design(gs, 4, 4, 3, 0, 1, 4, 6, 0b00001, 0),
-            // 8: Modernized Fast Light Recon/Exploitation Tank
-            8 => self.apply_tank_design(gs, 0, 2, 2, 0, 0, 4, 10, 0b10001, 0),
-            // 9: Petrol-Electric Heavy Fortress-Breaker
-            9 => self.apply_tank_design(gs, 2, 6, 2, 1, 2, 12, 5, 0b00111, 1),
-            // 10..=12: Incremental Armor / Engine / Reliability refinement on active Medium Tank
+            1 => self.apply_tank_design(tech, c, 1, 4, 2, 2, 1, 8, 8, 0b00111, 0),
+            2 => self.apply_tank_design(tech, c, 1, 5, 2, 2, 1, 9, 8, 0b01111, 0),
+            3 => self.apply_tank_design(tech, c, 1, 2, 2, 0, 1, 4, 6, 0b00001, 0),
+            4 => self.apply_tank_design(tech, c, 2, 6, 2, 2, 1, 14, 6, 0b00111, 1),
+            5 => self.apply_tank_design(tech, c, 1, 3, 2, 2, 0, 6, 12, 0b00101, 0),
+            6 => self.apply_tank_design(tech, c, 3, 5, 3, 2, 1, 8, 6, 0b01011, 0),
+            7 => self.apply_tank_design(tech, c, 4, 4, 3, 0, 1, 4, 6, 0b00001, 0),
+            8 => self.apply_tank_design(tech, c, 0, 2, 2, 0, 0, 4, 10, 0b10001, 0),
+            9 => self.apply_tank_design(tech, c, 2, 6, 2, 1, 2, 12, 5, 0b00111, 1),
             10 => {
                 let v = self.tanks[1];
-                self.apply_tank_design(gs, 1, v.gun_id, v.turret_id, 2, v.engine_type, (v.armor_clicks + 3).min(18), v.engine_clicks, v.special_mask | 2, 0)
+                self.apply_tank_design(tech, c, 1, v.gun_id, v.turret_id, 2, v.engine_type, (v.armor_clicks + 3).min(18), v.engine_clicks, v.special_mask | 2, 0)
             }
             11 => {
                 let v = self.tanks[1];
-                self.apply_tank_design(gs, 1, v.gun_id, v.turret_id, v.armor_type, 1, v.armor_clicks, (v.engine_clicks + 3).min(16), v.special_mask | 4, 0)
+                self.apply_tank_design(tech, c, 1, v.gun_id, v.turret_id, v.armor_type, 1, v.armor_clicks, (v.engine_clicks + 3).min(16), v.special_mask | 4, 0)
             }
             12 => {
                 let v = self.tanks[1];
-                self.apply_tank_design(gs, 1, 4, 2, 2, 1, v.armor_clicks.max(6), v.engine_clicks.max(6), v.special_mask | 17, 0)
+                self.apply_tank_design(tech, c, 1, 4, 2, 2, 1, v.armor_clicks.max(6), v.engine_clicks.max(6), v.special_mask | 17, 0)
             }
             _ => false,
         }
     }
 
     /// Factorized RL macro action decoder for BBA Plane Designer (`op = 1..=12`, `0 = Hold`).
-    pub fn apply_plane_rl_op(&mut self, op: u8, gs: &mut GrandSystemsState) -> bool {
+    pub fn apply_plane_rl_op(&mut self, op: u8, tech: &TechResearchState, c: &mut CountryRuntime) -> bool {
         match op {
-            // 1: 4xHMG + Self-Sealing + DropTanks Air-Superiority Meta Fighter!
-            1 => self.apply_plane_design(gs, 0, 1, 2, 1, 1, 5),
-            // 2: Heavy 2xCannon II + SelfSealing+Armor Heavy Air-Sup / Interceptor!
-            2 => self.apply_plane_design(gs, 0, 3, 3, 3, 1, 5),
-            // 3: Cheap High-Agility 4xHMG Mass Fighter
-            3 => self.apply_plane_design(gs, 0, 1, 2, 1, 0, 5),
-            // 4: Long-Range Extra-Fuel Escort Fighter (deep Russia / Britain reach!)
-            4 => self.apply_plane_design(gs, 0, 2, 3, 1, 2, 5),
-            // 5: Heavy Bomb-Lock + Dive-Brakes Armored CAS (ground support king!)
-            5 => self.apply_plane_design(gs, 1, 5, 2, 2, 3, 6),
-            // 6: Anti-Tank Cannon Tank-Buster CAS (shreds enemy panzers!)
-            6 => self.apply_plane_design(gs, 1, 6, 2, 3, 3, 6),
-            // 7: Long-Range Drop-Tank CAS (reaches deep Barbarossa air zones!)
-            7 => self.apply_plane_design(gs, 1, 5, 2, 1, 1, 6),
-            // 8: Twin-Engine Logistics-Strike & Tactical Bomber
-            8 => self.apply_plane_design(gs, 2, 7, 2, 1, 1, 7),
-            // 9: Heavy Strategic Bomber Fortress (demolishes enemy MIL/Airbases!)
-            9 => self.apply_plane_design(gs, 3, 7, 3, 3, 2, 7),
-            // 10..=12: Airframe/Engine modernizations across Fighter/CAS/Tac
+            1 => self.apply_plane_design(tech, c, 0, 1, 2, 1, 1, 5),
+            2 => self.apply_plane_design(tech, c, 0, 3, 3, 3, 1, 5),
+            3 => self.apply_plane_design(tech, c, 0, 1, 2, 1, 0, 5),
+            4 => self.apply_plane_design(tech, c, 0, 2, 3, 1, 2, 5),
+            5 => self.apply_plane_design(tech, c, 1, 5, 2, 2, 3, 6),
+            6 => self.apply_plane_design(tech, c, 1, 6, 2, 3, 3, 6),
+            7 => self.apply_plane_design(tech, c, 1, 5, 2, 1, 1, 6),
+            8 => self.apply_plane_design(tech, c, 2, 7, 2, 1, 1, 7),
+            9 => self.apply_plane_design(tech, c, 3, 7, 3, 3, 2, 7),
             10 => {
                 let p = self.planes[0];
-                self.apply_plane_design(gs, 0, p.weapon_id.max(1), 3, p.defense_mod.max(1), p.range_mod.max(1), 5)
+                self.apply_plane_design(tech, c, 0, p.weapon_id.max(1), 3, p.defense_mod.max(1), p.range_mod.max(1), 5)
             }
-            11 => self.apply_plane_design(gs, 1, 5, 3, 3, 3, 6),
-            12 => self.apply_plane_design(gs, 2, 7, 3, 3, 2, 7),
+            11 => self.apply_plane_design(tech, c, 1, 5, 3, 3, 3, 6),
+            12 => self.apply_plane_design(tech, c, 2, 7, 3, 3, 2, 7),
             _ => false,
         }
     }

@@ -1,84 +1,17 @@
 pub mod protocol;
 
 use serde::{Deserialize, Serialize};
+use std::collections::HashMap;
 
-/// Country / nation / faction index inside a compiled theater scenario.
-/// - Legacy 2/3-faction scenarios (`poland_1939`, `barbarossa_1941`, `europe_1936_m3_3faction`):
-///     0 = Axis/GER, 1 = Allies/POL/SOV, 2 = Comintern, 255 = Neutral.
-/// - MEGA v5 8-Nation scenarios (`europe_1936_v5_8nation`, `europe_1941_v5_8nation`):
-///     0 = GER (Axis), 1 = ITA (Axis), 2 = AXM (Axis Minors),
-///     3 = ENG (Allies), 4 = FRA (Allies), 5 = ALM (Allies Minors), 6 = USA (Allies Offshore),
-///     7 = SOV (Comintern), 255 = Neutral.
-pub type CountryId = u8;
-pub const COUNTRY_GER: CountryId = 0;
-pub const COUNTRY_POL: CountryId = 1;
-pub const COUNTRY_COMINTERN: CountryId = 2;
-pub const COUNTRY_NEUTRAL: CountryId = 255;
+/// Authentic HOI4 per-Tag country identifier (`0..tags.len()`, aligned 1-to-1 with `me_script::CompiledScriptDb::tags`).
+/// ZERO artificial `NATION_ALM` / `NATION_AXM` bundling!
+pub type TagId = u16;
+pub type CountryId = TagId;
+pub const TAG_NONE: TagId = u16::MAX;
+pub const COUNTRY_NEUTRAL: CountryId = TAG_NONE;
 
-pub const MAX_NATIONS: usize = 8;
-pub const NUM_FACTIONS: usize = 3;
-
-pub const FACTION_AXIS: u8 = 0;
-pub const FACTION_ALLIES: u8 = 1;
-pub const FACTION_COMINTERN: u8 = 2;
-
-pub const NATION_GER: CountryId = 0;
-pub const NATION_ITA: CountryId = 1;
-pub const NATION_AXM: CountryId = 2;
-pub const NATION_ENG: CountryId = 3;
-pub const NATION_FRA: CountryId = 4;
-pub const NATION_ALM: CountryId = 5;
-pub const NATION_USA: CountryId = 6;
-pub const NATION_SOV: CountryId = 7;
-
-pub const NATION_FACTION_8: [u8; MAX_NATIONS] = [
-    FACTION_AXIS,      // 0: GER
-    FACTION_AXIS,      // 1: ITA
-    FACTION_AXIS,      // 2: AXM (ROM/HUN/BUL/FIN/SLO)
-    FACTION_ALLIES,    // 3: ENG (+ Commonwealth/Med)
-    FACTION_ALLIES,    // 4: FRA (+ French North Africa/Levant)
-    FACTION_ALLIES,    // 5: ALM (POL/CZE/HOL/BEL/NOR/DEN/YUG/GRE/ALB)
-    FACTION_ALLIES,    // 6: USA (Offshore super-industry, Atlantic navy/air, Lend-Lease & expeditionaries)
-    FACTION_COMINTERN, // 7: SOV (+ Baltic)
-];
-
-pub const NATION_TAGS_8: [&str; MAX_NATIONS] = [
-    "GER", "ITA", "AXM", "ENG", "FRA", "ALM", "USA", "SOV",
-];
-
-/// Map a `CountryId` to its diplomatic Faction (`0=Axis, 1=Allies, 2=Comintern`, `255=Neutral`).
-/// Bit-exact identity (`0->0, 1->1, 2->2`) in legacy 2/3-faction scenarios!
-#[inline]
-pub fn nation_faction(country: CountryId, is_8nation: bool) -> u8 {
-    if country == COUNTRY_NEUTRAL {
-        return COUNTRY_NEUTRAL;
-    }
-    if is_8nation {
-        NATION_FACTION_8
-            .get(country as usize)
-            .copied()
-            .unwrap_or(COUNTRY_NEUTRAL)
-    } else if (country as usize) < NUM_FACTIONS {
-        country
-    } else {
-        COUNTRY_NEUTRAL
-    }
-}
-
-/// True iff `a` and `b` are active non-neutral entities belonging to the SAME diplomatic faction.
-/// In legacy 2/3-faction mode, this reduces identically to `a == b && a < 3`.
-#[inline]
-pub fn same_faction(a: CountryId, b: CountryId, is_8nation: bool) -> bool {
-    let fa = nation_faction(a, is_8nation);
-    let fb = nation_faction(b, is_8nation);
-    fa < NUM_FACTIONS as u8 && fa == fb
-}
-
-/// True iff `country` is the USSR / Comintern entity in either 8-nation or legacy 3-faction mode.
-#[inline]
-pub fn is_comintern_country(country: CountryId, is_8nation: bool) -> bool {
-    nation_faction(country, is_8nation) == FACTION_COMINTERN
-}
+/// Default RL-controlled major powers (runtime-configurable via `SimState::set_rl_tags`).
+pub const DEFAULT_RL_TAGS: &[&str] = &["GER", "ITA", "ENG", "FRA", "USA", "SOV"];
 
 /// Land terrain categories parsed directly from `common/terrain/00_terrain.txt`.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Serialize, Deserialize)]
@@ -215,7 +148,7 @@ pub struct ProvinceEdge {
     pub border_pixels: u16,
 }
 
-/// Static province record inside a theater slice.
+/// Static province record inside a compiled theater scenario.
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct ProvinceData {
     pub local_id: u16,
@@ -223,17 +156,16 @@ pub struct ProvinceData {
     pub state_id: u32,
     pub state_local_id: u16,
     pub region_local_id: u16,
-    pub initial_owner: CountryId,
-    pub is_core_ger: bool,
-    pub is_core_pol: bool,
+    pub initial_owner: TagId,
     pub terrain: TerrainType,
     pub vp: u16,
     pub infra: u8,
     pub fort_level: u8,
+    pub coastal_bunker: u8,
+    pub naval_base: u8,
     pub is_supply_hub: bool,
-    pub is_capital_ger: bool,
-    pub is_capital_pol: bool,
     pub is_coastal: bool,
+    pub adjacent_sea_zone: u16, // u16::MAX if inland
     pub centroid_x: f32,
     pub centroid_y: f32,
     pub pixel_count: u32,
@@ -241,20 +173,23 @@ pub struct ProvinceData {
     pub edge_len: u8,
 }
 
-/// Static state metadata (for hierarchical pooling & future macro/economy layers).
+/// Static state metadata compiled 100% natively from `history/states/*.txt`.
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct StateData {
     pub local_id: u16,
     pub mod_state_id: u32,
     pub name: String,
-    pub initial_owner: CountryId,
+    pub initial_owner: TagId,
     pub manpower: u32,
+    pub max_slots: u8,
     pub infra: u8,
     pub civ_factories: u8,
     pub mil_factories: u8,
+    pub dockyards: u8,
     pub air_base_level: u8,
     pub radar_level: u8,
     pub anti_air_level: u8,
+    pub resources: [f32; 7], // oil, steel, aluminium, tungsten, chromium, rubber, coal
     pub total_vp: u16,
     pub centroid_x: f32,
     pub centroid_y: f32,
@@ -272,6 +207,24 @@ pub struct StrategicRegionData {
     pub rain_light_prob: f32,
     pub rain_heavy_prob: f32,
     pub mud_factor: f32,
+}
+
+/// Authentic naval sea strategic region compiled directly from `map/strategicregions/*.txt`
+/// (replaces hardcoded 18 sea zones!).
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct SeaZoneData {
+    pub id: u16,
+    pub mod_region_id: u32,
+    pub name: String,
+    pub naval_terrain: String,
+    pub is_mediterranean: bool,
+    pub is_baltic: bool,
+    pub is_black_sea: bool,
+    pub is_atlantic: bool,
+    pub centroid_x: f32,
+    pub centroid_y: f32,
+    pub coastal_ports: Vec<u16>, // local province IDs with naval bases on this sea zone
+    pub neighbors: Vec<u16>,     // adjacent sea zone IDs
 }
 
 /// Air wing mission & role types (HOI4 v1.20 BBA).
@@ -295,10 +248,10 @@ pub enum AirMission {
     StrategicBombing = 5,
 }
 
-/// Initial 1939 air wing compiled from `GER_1939_air_bba.txt` / `POL_1939_air_bba.txt`.
+/// Initial 1936 air wing compiled directly from ALL 29 real `history/units/*_1936_air_bba.txt` OOBs.
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct AirWingSpawn {
-    pub country: CountryId,
+    pub country: TagId,
     pub name: String,
     pub role: AirRole,
     pub default_mission: AirMission,
@@ -313,13 +266,23 @@ pub struct AirWingSpawn {
     pub range_px: f32,
 }
 
-/// Static supply hub record inside a theater slice.
+/// Initial 1936 naval ship group compiled directly from ALL 19 real `history/units/*_1936_naval_mtg.txt` OOBs.
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct NavalShipSpawn {
+    pub country: TagId,
+    /// `0=DD, 1=CL, 2=CA, 3=BB/BC, 4=SS, 5=CV`.
+    pub hull_class: u8,
+    pub count: u16,
+    pub home_sea_zone: u16,
+}
+
+/// Static supply hub record.
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct SupplyHubData {
     pub hub_id: u16,
     pub prov: u16,
     pub is_capital: bool,
-    pub initial_owner: CountryId,
+    pub initial_owner: TagId,
 }
 
 /// Static railway chain (for visualization & railway-capacity BFS).
@@ -330,12 +293,12 @@ pub struct RailwayLink {
     pub level: u8,
 }
 
-/// Division template stats compiled from `common/units/` + 1939 OOBs.
+/// Division template stats compiled from `common/units/` + 1936 OOBs.
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct DivisionTemplate {
     pub id: u16,
     pub name: String,
-    pub country: CountryId,
+    pub country: TagId,
     pub is_armor: bool,
     pub is_motorized: bool,
     pub combat_width: f32,
@@ -352,17 +315,17 @@ pub struct DivisionTemplate {
     pub piercing: f32,
     pub supply_use: f32,
     pub max_entrenchment: f32,
-    pub river_attack_bonus: f32, // e.g., engineers +0.25
+    pub river_attack_bonus: f32,
     pub recon: f32,
     pub manpower: u32,
     pub ic_cost: f32,
 }
 
-/// Initial unit spawn compiled from 1939 OOB.
+/// Initial land unit spawn compiled from ALL real `history/units/*_1936.txt` OOBs.
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct UnitSpawn {
     pub name: String,
-    pub country: CountryId,
+    pub country: TagId,
     pub template_id: u16,
     pub prov: u16,
     pub experience: f32,
@@ -383,29 +346,7 @@ pub struct MapRaster {
     pub overlay_flags: Vec<u8>,
 }
 
-/// Optional MEGA v5 extended mod ground-truth metadata appended behind `V5_META_MAGIC`
-/// so legacy `.bin` scenarios remain 100% bit-exact bincode-compatible.
-#[derive(Debug, Clone, Default, Serialize, Deserialize)]
-pub struct V5MapMeta {
-    /// Exact parsed state resources `[oil, steel, aluminium, tungsten, chromium, rubber, coal]`.
-    pub state_resources: Vec<[f32; 7]>,
-    /// Exact parsed state naval dockyard counts (`dockyard = N`).
-    pub state_dockyards: Vec<u8>,
-    /// Exact parsed base building slots from `state_category` (`local_building_slots`).
-    pub state_max_slots: Vec<u8>,
-    /// Exact 8-nation core bitmask parsed from `add_core_of = <TAG>` (bit `c` == 1 => core of nation `c`).
-    pub state_core_mask: Vec<u8>,
-    /// Exact 3-byte HOI4 owner tag per state (e.g. `b"AUS"`, `b"CZE"`, `b"POL"`, `b"FRA"`, `b"SOV"`).
-    pub state_owner_tag: Vec<[u8; 3]>,
-    /// Exact parsed province `naval_base` level (`0..=10`).
-    pub prov_naval_base: Vec<u8>,
-    /// Exact parsed province `coastal_bunker` level (`0..=10`).
-    pub prov_coastal_bunker: Vec<u8>,
-}
-
-pub const V5_META_MAGIC: &[u8; 8] = b"MEV5META";
-
-/// Complete compiled theater scenario (e.g. `poland_1939.bin`).
+/// Complete compiled single-track `TagId(u16)` Magna Europa scenario (`europe_1936_native.bin`).
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct TheaterScenario {
     pub name: String,
@@ -413,99 +354,92 @@ pub struct TheaterScenario {
     pub max_days: u16,
     pub defines: SimDefines,
     pub terrains: Vec<TerrainParams>, // indexed by TerrainType as usize
+    /// Authoritative Country Tag table aligned 1-to-1 with `me_script::CompiledScriptDb::tags`.
+    pub tags: Vec<String>,
+    pub tag_to_id: HashMap<String, TagId>,
+    /// Capital local province ID per country tag (`u16::MAX` if off-map / none).
+    pub tag_capital_prov: Vec<u16>,
     pub provinces: Vec<ProvinceData>,
     pub edges: Vec<ProvinceEdge>, // CSR adjacency list
     pub max_degree: u8,
     pub states: Vec<StateData>,
+    /// Real per-state core tags parsed directly from `history/states/*.txt`.
+    pub state_cores: Vec<Vec<TagId>>,
+    /// Real state-to-state land adjacency built directly from `provinces.bmp` + `adjacencies.csv`.
+    pub state_neighbors: Vec<Vec<u16>>,
     pub regions: Vec<StrategicRegionData>,
+    /// Real naval sea strategic regions compiled from `map/strategicregions/*.txt`.
+    pub sea_zones: Vec<SeaZoneData>,
     pub supply_hubs: Vec<SupplyHubData>,
     pub railways: Vec<RailwayLink>,
     pub templates: Vec<DivisionTemplate>,
     pub initial_units: Vec<UnitSpawn>,
     pub initial_air_wings: Vec<AirWingSpawn>,
-    pub ger_capital_prov: u16,
-    pub pol_capital_prov: u16,
+    pub initial_ships: Vec<NavalShipSpawn>,
     pub raster: MapRaster,
-    #[serde(skip)]
-    pub v5_meta: Option<V5MapMeta>,
 }
 
 impl TheaterScenario {
-    /// Deserialize `TheaterScenario` and optional trailing `MEV5META` block (100% backward-compatible with legacy `.bin`).
     pub fn from_bytes(bytes: &[u8]) -> Result<Self, bincode::Error> {
-        let mut cursor = std::io::Cursor::new(bytes);
-        let mut sc: TheaterScenario = bincode::deserialize_from(&mut cursor)?;
-        let pos = cursor.position() as usize;
-        if bytes.len() >= pos + V5_META_MAGIC.len() && &bytes[pos..pos + V5_META_MAGIC.len()] == V5_META_MAGIC {
-            let meta: V5MapMeta = bincode::deserialize(&bytes[pos + V5_META_MAGIC.len()..])?;
-            sc.v5_meta = Some(meta);
-        }
-        Ok(sc)
+        bincode::deserialize(bytes)
     }
 
-    /// Serialize `TheaterScenario` and optional `MEV5META` trailer.
     pub fn to_bytes(&self) -> Result<Vec<u8>, bincode::Error> {
-        let mut out = bincode::serialize(self)?;
-        if let Some(ref meta) = self.v5_meta {
-            out.extend_from_slice(V5_META_MAGIC);
-            out.extend_from_slice(&bincode::serialize(meta)?);
-        }
-        Ok(out)
+        bincode::serialize(self)
     }
 
     #[inline]
-    pub fn is_state_core_for(&self, si: usize, country: CountryId) -> bool {
-        if let Some(ref m) = self.v5_meta {
-            if let Some(&mask) = m.state_core_mask.get(si) {
-                let ci = country as usize;
-                if ci < MAX_NATIONS {
-                    return (mask & (1u8 << ci)) != 0;
-                }
-            }
-        }
-        self.states
+    pub fn tag_id(&self, tag: &str) -> TagId {
+        self.tag_to_id.get(tag).copied().unwrap_or(TAG_NONE)
+    }
+
+    #[inline]
+    pub fn tag_name(&self, id: TagId) -> &str {
+        self.tags.get(id as usize).map(|s| s.as_str()).unwrap_or("???")
+    }
+
+    #[inline]
+    pub fn num_tags(&self) -> usize {
+        self.tags.len()
+    }
+
+    #[inline]
+    pub fn capital_prov(&self, tag: TagId) -> Option<u16> {
+        let p = self.tag_capital_prov.get(tag as usize).copied().unwrap_or(u16::MAX);
+        if p == u16::MAX { None } else { Some(p) }
+    }
+
+    #[inline]
+    pub fn is_state_core_for(&self, si: usize, tag: TagId) -> bool {
+        self.state_cores
             .get(si)
-            .map(|s| s.initial_owner == country)
+            .map(|v| v.contains(&tag))
             .unwrap_or(false)
     }
 
     #[inline]
     pub fn state_resources_real(&self, si: usize) -> Option<[f32; 7]> {
-        self.v5_meta.as_ref()?.state_resources.get(si).copied()
+        self.states.get(si).map(|s| s.resources)
     }
 
     #[inline]
     pub fn state_dockyards_real(&self, si: usize) -> u8 {
-        self.v5_meta
-            .as_ref()
-            .and_then(|m| m.state_dockyards.get(si).copied())
-            .unwrap_or(0)
+        self.states.get(si).map(|s| s.dockyards).unwrap_or(0)
     }
 
     #[inline]
     pub fn state_base_slots_real(&self, si: usize) -> Option<u8> {
-        self.v5_meta.as_ref()?.state_max_slots.get(si).copied()
-    }
-
-    #[inline]
-    pub fn state_owner_tag_real(&self, si: usize) -> Option<[u8; 3]> {
-        self.v5_meta.as_ref()?.state_owner_tag.get(si).copied()
+        self.states.get(si).map(|s| s.max_slots)
     }
 
     #[inline]
     pub fn prov_naval_base_real(&self, pid: usize) -> u8 {
-        self.v5_meta
-            .as_ref()
-            .and_then(|m| m.prov_naval_base.get(pid).copied())
-            .unwrap_or(0)
+        self.provinces.get(pid).map(|p| p.naval_base).unwrap_or(0)
     }
 
     #[inline]
     pub fn prov_coastal_bunker_real(&self, pid: usize) -> u8 {
-        self.v5_meta
-            .as_ref()
-            .and_then(|m| m.prov_coastal_bunker.get(pid).copied())
-            .unwrap_or(0)
+        self.provinces.get(pid).map(|p| p.coastal_bunker).unwrap_or(0)
     }
 
     #[inline]
@@ -514,33 +448,6 @@ impl TheaterScenario {
         let s = p.edge_start as usize;
         let e = s + p.edge_len as usize;
         &self.edges[s..e]
-    }
-
-    /// True if this compiled scenario uses the MEGA v5 8-Nation entity layout (`0..8`).
-    #[inline]
-    pub fn is_8nation(&self) -> bool {
-        self.name.contains("8-Nation")
-            || self.name.contains("8nation")
-            || self
-                .provinces
-                .iter()
-                .any(|p| p.initial_owner != COUNTRY_NEUTRAL && p.initial_owner >= 3)
-    }
-
-    /// Number of active diplomatic entities in this scenario (`2`, `3`, or `8`).
-    #[inline]
-    pub fn num_nations(&self) -> usize {
-        if self.is_8nation() {
-            MAX_NATIONS
-        } else if self
-            .provinces
-            .iter()
-            .any(|p| p.initial_owner == COUNTRY_COMINTERN)
-        {
-            NUM_FACTIONS
-        } else {
-            2
-        }
     }
 }
 
@@ -611,11 +518,11 @@ pub struct M2Catalog {
     pub suppression_per_resistance_point: f32,
 }
 
-/// Active 1936 country compiled from `history/states/*.txt` + `history/countries/*.txt`.
+/// Active 1936 country summary entry.
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct CountryHistoryEntry {
     pub tag: String,
-    pub faction: u8, // 0=Axis, 1=Allies, 2=Comintern, 255=Neutral
+    pub faction: u8,
     pub states: u16,
     pub civ_factories: u16,
     pub mil_factories: u16,
@@ -623,7 +530,7 @@ pub struct CountryHistoryEntry {
     pub manpower: u64,
 }
 
-/// National Focus tree compiled from `common/national_focus/*.txt`.
+/// National Focus tree summary entry.
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct FocusTreeEntry {
     pub file_name: String,
@@ -631,7 +538,7 @@ pub struct FocusTreeEntry {
     pub focus_count: u16,
 }
 
-/// Sea strategic region compiled from `map/strategicregions/*.txt`.
+/// Sea strategic region summary entry.
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct SeaRegionEntry {
     pub mod_region_id: u32,

@@ -7,8 +7,9 @@
 //! pick exact frontline provinces/states for railways, hubs, forts, radar, and airbases!
 
 use crate::battleplan::TheaterDirective;
-use crate::grand_systems::GrandSystemsState;
+use crate::grand_systems::TechResearchState;
 use me_core::*;
+use me_script::world::ScriptWorld;
 
 /// Real HOI4 v1.20.1 building IC costs (`00_buildings.txt`).
 pub const IC_COST_CIV: f32 = 10_800.0;
@@ -137,15 +138,15 @@ pub struct MapBuildingsState {
     pub edge_rail: Vec<u8>,
     /// M2 Logistics Strike / Sabotage railway damage (`0.0..=5.0` per edge), repaired daily!
     pub edge_rail_damage: Vec<f32>,
-    /// Explicit queued map projects per country (in addition to continuous build_weights fallback).
-    pub build_queues: [Vec<BuildOrder>; MAX_NATIONS],
-    /// Count of newly constructed hubs/rail upgrades/forts/radars for telemetry.
-    pub built_counts: [[u16; 10]; MAX_NATIONS],
+    /// Explicit queued map projects per `TagId`.
+    pub build_queues: Vec<Vec<BuildOrder>>,
+    /// Count of newly constructed hubs/rail upgrades/forts/radars per `TagId` for telemetry.
+    pub built_counts: Vec<[u16; 10]>,
     /// Province IDs of newly constructed Supply Hubs (avoids full-map scan in `recompute_supply`).
     pub built_hub_provs: Vec<u16>,
-    /// M2 telemetry: cumulative Strategic Bombing damage & Logistics Strike rail hits dealt.
-    pub strat_bomb_damage_dealt: [f32; MAX_NATIONS],
-    pub log_strike_rail_hits: [u32; MAX_NATIONS],
+    /// M2 telemetry: cumulative Strategic Bombing damage & Logistics Strike rail hits dealt per `TagId`.
+    pub strat_bomb_damage_dealt: Vec<f32>,
+    pub log_strike_rail_hits: Vec<u32>,
     /// Sparse active-damage tracking for O(damaged) daily repairs (zero full-map scans in peace/undamaged!).
     pub damaged_states: Vec<u16>,
     pub damaged_state_flag: Vec<u8>,
@@ -167,11 +168,11 @@ impl MapBuildingsState {
     }
 
     pub fn from_scenario(sc: &TheaterScenario) -> Self {
+        let nt = sc.tags.len().max(1);
         let states: Vec<StateBuildings> = sc
             .states
             .iter()
-            .enumerate()
-            .map(|(si, s)| StateBuildings::from_static_with_slots(s, sc.state_base_slots_real(si)))
+            .map(|s| StateBuildings::from_static_with_slots(s, Some(s.max_slots)))
             .collect();
         let n_st = states.len();
         let provs: Vec<ProvBuildings> = sc
@@ -192,11 +193,11 @@ impl MapBuildingsState {
             provs,
             edge_rail,
             edge_rail_damage,
-            build_queues: std::array::from_fn(|_| Vec::with_capacity(16)),
-            built_counts: [[0; 10]; MAX_NATIONS],
+            build_queues: (0..nt).map(|_| Vec::new()).collect(),
+            built_counts: vec![[0; 10]; nt],
             built_hub_provs: Vec::with_capacity(16),
-            strat_bomb_damage_dealt: [0.0; MAX_NATIONS],
-            log_strike_rail_hits: [0; MAX_NATIONS],
+            strat_bomb_damage_dealt: vec![0.0; nt],
+            log_strike_rail_hits: vec![0; nt],
             damaged_states: Vec::with_capacity(64),
             damaged_state_flag: vec![0; n_st],
             damaged_fort_provs: Vec::with_capacity(64),
@@ -284,7 +285,7 @@ impl MapBuildingsState {
                 }
             }
         }
-        if hits > 0 && (attacker as usize) < MAX_NATIONS {
+        if hits > 0 && (attacker as usize) < self.log_strike_rail_hits.len() {
             self.log_strike_rail_hits[attacker as usize] =
                 self.log_strike_rail_hits[attacker as usize].saturating_add(hits);
         }
@@ -347,7 +348,7 @@ impl MapBuildingsState {
                 self.damaged_states.push(si as u16);
             }
         }
-        if dealt > 0.0 && (attacker as usize) < MAX_NATIONS {
+        if dealt > 0.0 && (attacker as usize) < self.strat_bomb_damage_dealt.len() {
             self.strat_bomb_damage_dealt[attacker as usize] += dealt;
         }
         dealt
@@ -414,8 +415,8 @@ impl MapBuildingsState {
 
     /// Queue a concrete map-bound construction order for `country`.
     pub fn queue_order(&mut self, sc: &TheaterScenario, country: CountryId, kind: u8, target_id: u16) {
-        let cid = (country as usize).min(MAX_NATIONS - 1);
-        if self.build_queues[cid].len() >= 12 {
+        let cid = country as usize;
+        if cid >= self.build_queues.len() || self.build_queues[cid].len() >= 12 {
             return;
         }
         let cost = match kind {
@@ -690,11 +691,10 @@ impl MapBuildingsState {
             }
             let cell = prov_op_cells.get(pid).copied().unwrap_or(0) as usize;
             let (off_v, def_v) = dir.sample(cell);
-            let is_8n = sc.is_8nation();
             let nbs = sc.neighbors(p.local_id);
             let touches_enemy = nbs.iter().any(|e| {
                 let nc = controllers[e.to as usize];
-                nc != COUNTRY_NEUTRAL && !same_faction(nc, country, is_8n)
+                nc != COUNTRY_NEUTRAL && nc != country
             });
             let score = match kind {
                 7 => {
@@ -766,20 +766,25 @@ impl MapBuildingsState {
     }
 
     /// Complete a physical building onto the map and return `true` if supply graph must be marked dirty!
+    #[allow(clippy::too_many_arguments)]
     pub fn apply_completed_building(
         &mut self,
         sc: &TheaterScenario,
+        script: &mut ScriptWorld,
         controllers: &[CountryId],
         state_rep_prov: &[u16],
         prov_op_cells: &[u16],
         dir: &TheaterDirective,
         country: CountryId,
-        gs: &GrandSystemsState,
+        tech: &TechResearchState,
         kind: u8,
         explicit_target: Option<u16>,
     ) -> bool {
-        let cid = (country as usize).min(MAX_NATIONS - 1);
-        let slot_mult = gs.building_slot_mult();
+        let cid = country as usize;
+        if cid >= self.built_counts.len() {
+            return false;
+        }
+        let slot_mult = tech.building_slot_mult(&script.countries[cid]);
         let mut supply_dirty = false;
         if kind <= 6 {
             let target = explicit_target.filter(|&si| {
@@ -791,23 +796,48 @@ impl MapBuildingsState {
                 self.pick_best_state_target(sc, controllers, state_rep_prov, prov_op_cells, dir, country, slot_mult, kind)
             });
             if let Some(si) = target {
-                let sb = &mut self.states[si as usize];
+                let s = si as usize;
+                let sb = &mut self.states[s];
                 match kind {
-                    0 => sb.civ = sb.civ.saturating_add(1),
-                    1 => sb.mil = sb.mil.saturating_add(1),
-                    2 => sb.synth = sb.synth.saturating_add(1),
+                    0 => {
+                        sb.civ = sb.civ.saturating_add(1);
+                        if s < script.states.len() { script.states[s].civ = sb.civ; }
+                    }
+                    1 => {
+                        sb.mil = sb.mil.saturating_add(1);
+                        if s < script.states.len() { script.states[s].mil = sb.mil; }
+                    }
+                    2 => {
+                        sb.synth = sb.synth.saturating_add(1);
+                        if s < script.states.len() { script.states[s].synth = sb.synth; }
+                    }
                     3 => {
                         sb.infra = (sb.infra + 1).min(5);
+                        if s < script.states.len() { script.states[s].infra = sb.infra; }
                         supply_dirty = true;
                     }
-                    4 => sb.radar = (sb.radar + 1).min(6),
-                    5 => sb.static_aa = (sb.static_aa + 1).min(5),
-                    6 => sb.air_base = (sb.air_base + 1).min(10),
+                    4 => {
+                        sb.radar = (sb.radar + 1).min(6);
+                        if s < script.states.len() { script.states[s].radar = sb.radar; }
+                    }
+                    5 => {
+                        sb.static_aa = (sb.static_aa + 1).min(5);
+                        if s < script.states.len() { script.states[s].anti_air = sb.static_aa; }
+                    }
+                    6 => {
+                        sb.air_base = (sb.air_base + 1).min(10);
+                        if s < script.states.len() { script.states[s].air_base = sb.air_base; }
+                    }
                     _ => {}
                 }
                 self.built_counts[cid][kind as usize] = self.built_counts[cid][kind as usize].saturating_add(1);
-            } else if country == NATION_USA && sc.is_8nation() {
-                // Offshore USA builds virtual mainland factories/infrastructure counted in economy!
+            } else if sc.tag_name(country) == "USA" {
+                // Offshore USA builds virtual mainland factories synced directly into `ScriptWorld.offsite_*`!
+                match kind {
+                    0 => script.countries[cid].offsite_civ = script.countries[cid].offsite_civ.saturating_add(1),
+                    1 => script.countries[cid].offsite_mil = script.countries[cid].offsite_mil.saturating_add(1),
+                    _ => {}
+                }
                 self.built_counts[cid][kind as usize] = self.built_counts[cid][kind as usize].saturating_add(1);
             }
         } else {
@@ -873,18 +903,23 @@ impl MapBuildingsState {
     }
 
     /// Advance explicit queued map projects with available CIV IC; returns `(remaining_civ_ic, supply_dirty)`.
+    #[allow(clippy::too_many_arguments)]
     pub fn tick_explicit_queue(
         &mut self,
         sc: &TheaterScenario,
+        script: &mut ScriptWorld,
         controllers: &[CountryId],
         state_rep_prov: &[u16],
         prov_op_cells: &[u16],
         dir: &TheaterDirective,
         country: CountryId,
-        gs: &GrandSystemsState,
+        tech: &TechResearchState,
         avail_civ_ic: f32,
     ) -> (f32, bool) {
-        let cid = (country as usize).min(MAX_NATIONS - 1);
+        let cid = country as usize;
+        if cid >= self.build_queues.len() {
+            return (avail_civ_ic, false);
+        }
         let mut budget = avail_civ_ic.max(0.0);
         let mut dirty = false;
         let mut i = 0usize;
@@ -904,21 +939,21 @@ impl MapBuildingsState {
                 let si = sc.provinces[ord.target_id as usize].state_local_id as usize;
                 1.0 + self.states[si].effective_infra() * 0.20
             };
-            // Max 15 CIVs per single construction project (authentic HOI4 rule!)
             let spend = budget.min(75.0);
             budget -= spend;
-            let add_ic = spend * gs.build_speed_mult(spd_idx) * infra_bonus;
+            let add_ic = spend * tech.build_speed_mult(&script.countries[cid], spd_idx) * infra_bonus;
             self.build_queues[cid][i].progress_ic += add_ic;
             if self.build_queues[cid][i].progress_ic >= ord.cost_ic {
                 let done = self.build_queues[cid].remove(i);
                 if self.apply_completed_building(
                     sc,
+                    script,
                     controllers,
                     state_rep_prov,
                     prov_op_cells,
                     dir,
                     country,
-                    gs,
+                    tech,
                     done.kind,
                     Some(done.target_id),
                 ) {

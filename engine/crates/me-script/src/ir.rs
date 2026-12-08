@@ -1027,4 +1027,17 @@ impl CompiledScriptDb {
     pub fn state_idx(&self, mod_state_id: u32) -> Option<StateIdx> {
         self.mod_state_to_idx.get(&mod_state_id).copied()
     }
+
+    pub fn find_oob(&self, sym: SymId) -> Option<&CompiledOob> {
+        if let Some(o) = self.oobs.get(&sym) {
+            return Some(o);
+        }
+        let target = self.sym_name(sym);
+        if target.is_empty() {
+            return None;
+        }
+        self.oobs
+            .values()
+            .find(|o| o.name.eq_ignore_ascii_case(target))
+    }
 }
