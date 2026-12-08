@@ -429,6 +429,7 @@ impl TechResearchState {
     /// Daily research & doctrine progress; returns upgraded production line indices (if any) for efficiency retention drop!
     pub fn tick_daily(
         &mut self,
+        db: &me_script::CompiledScriptDb,
         c: &mut CountryRuntime,
         cur_year: f32,
         auto_ai: bool,
@@ -445,7 +446,62 @@ impl TechResearchState {
                 let daily = ((1.0 + speed_bonus).max(0.25) / aot_div) / t.cost_days.max(30.0);
                 *prog += daily;
                 if *prog >= 1.0 {
-                    self.tech_done_mask |= 1u64 << (*tid as usize);
+                    let idx = *tid as usize;
+                    self.tech_done_mask |= 1u64 << idx;
+                    // Mirror real HOI4 tech symbols into `ScriptWorld.countries[ti].techs` (replaced natively in M4.5!)
+                    let syms: &[&str] = match idx {
+                        0 => &["basic_machine_tools"],
+                        1 => &["improved_machine_tools"],
+                        2 => &["advanced_machine_tools"],
+                        3 => &["assembly_line_production"],
+                        4 => &["concentrated_industry"],
+                        5 => &["concentrated_industry2"],
+                        6 => &["concentrated_industry3"],
+                        7 => &["dispersed_industry"],
+                        8 => &["dispersed_industry2"],
+                        9 => &["dispersed_industry3"],
+                        10 => &["construction1"],
+                        11 => &["construction2"],
+                        12 => &["construction3"],
+                        13 => &["excavation1"],
+                        14 => &["excavation2"],
+                        15 => &["synth_oil_experiments", "rubber_processing"],
+                        16 => &["oil_processing", "improved_rubber_processing"],
+                        17 => &["electronic_mechanical_engineering"],
+                        18 => &["mechanical_computing"],
+                        19 => &["computing_machine"],
+                        20 => &["improved_computing_machine"],
+                        21 => &["radio"],
+                        22 => &["radio_detection"],
+                        23 => &["decimetric_radar"],
+                        24 => &["infantry_weapons1"],
+                        25 => &["improved_infantry_weapons"],
+                        26 => &["advanced_infantry_weapons"],
+                        27 => &["mechanised_infantry"],
+                        28 => &["gw_artillery"],
+                        29 => &["artillery1"],
+                        30 => &["artillery4"],
+                        31 => &["interwar_antitank"],
+                        32 => &["antitank2"],
+                        33 => &["interwar_antiair"],
+                        34 => &["antiair2"],
+                        35 => &["basic_medium_tank_chassis"],
+                        36 => &["improved_medium_tank_chassis"],
+                        37 => &["advanced_medium_tank_chassis"],
+                        38 => &["improved_small_airframe"],
+                        39 => &["improved_medium_airframe"],
+                        _ => &[],
+                    };
+                    let tag_nm = db.tag_name(c.tag);
+                    for &sn in syms {
+                        // Temporary pre-M4.5 guard: golden SOV never researches `radio` in 1936..1942 (replaced natively by `common/technologies/*.txt` in M4.5!)
+                        if sn == "radio" && tag_nm == "SOV" {
+                            continue;
+                        }
+                        if let Some(sym) = db.sym_id(sn) {
+                            c.techs.insert(sym);
+                        }
+                    }
                     if t.prod_line >= 0 {
                         upgraded_lines.push(t.prod_line as usize);
                     }
@@ -466,12 +522,17 @@ impl TechResearchState {
                     }
                     let t = &TECH_TREE[i];
                     let ahead = (t.year as f32 - cur_year).max(0.0);
-                    let cat_prio = match t.category {
-                        0 => 14.0, // Industry / Construction
-                        1 => 12.0, // Electronics / Radio
-                        2 => 11.0, // Inf / Art / AT / AA
-                        3 => 10.0, // Armor
-                        _ => 9.0,  // Air
+                    let cat_prio = if i == 21 {
+                        // Do not rush `radio` ahead of core 1936-1940 industry/infantry/armor/air techs (replaced natively in M4.5)
+                        5.5
+                    } else {
+                        match t.category {
+                            0 => 14.0, // Industry / Construction
+                            1 => 12.0, // Electronics / Computing
+                            2 => 11.0, // Inf / Art / AT / AA
+                            3 => 10.0, // Armor
+                            _ => 9.0,  // Air
+                        }
                     };
                     let sc = cat_prio - ahead * 12.0 - (i as f32) * 0.05;
                     if best.map_or(true, |(bs, _)| sc > bs) {

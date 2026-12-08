@@ -98,6 +98,15 @@ impl GameDate {
         let d = self.day.saturating_sub(1) as u32;
         y * 365 + MPREFIX[m] + d
     }
+
+    pub fn add_months(self, months: u16) -> Self {
+        const MDAYS: [u8; 12] = [31, 28, 31, 30, 31, 30, 31, 31, 30, 31, 30, 31];
+        let total_m = (self.year as u32) * 12 + (self.month.saturating_sub(1) as u32) + (months as u32);
+        let y = (total_m / 12) as u16;
+        let m = ((total_m % 12) + 1) as u8;
+        let d = self.day.min(MDAYS[(m - 1) as usize]).max(1);
+        Self { year: y, month: m, day: d }
+    }
 }
 
 /// Reference to a country tag or scope keyword inside IR instructions.
@@ -136,6 +145,7 @@ pub enum NumExpr {
     Const(f32),
     Var(VarRef),
     Param(SymId),
+    Random,
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
@@ -167,6 +177,7 @@ pub enum QuantKind {
     AnyOtherCountry,
     AllOtherCountry,
     AnyNeighborCountry,
+    AnyHomeAreaNeighborCountry,
     AllNeighborCountry,
     AnyAlliedCountry,
     AllAlliedCountry,
@@ -337,6 +348,10 @@ pub enum TriggerNode {
     Date { op: Op, date: GameDate },
     Threat { op: Op, val: f32 },
     HasGovernment(u8),
+    HasGovernmentSameAs(TagRef),
+    HasFocusTree(SymId),
+    HasAllowedIdeaWithTraits(SymId),
+    NotAlreadyHiredExceptAs(SymId),
     PartyPopularity { ideo: u8, op: Op, val: f32 },
     HasStability(Op, f32),
     HasWarSupport(Op, f32),
@@ -450,7 +465,26 @@ pub enum TriggerNode {
     HasCountryLeaderWithTrait(SymId),
     IsSpecialProjectCompleted(SymId),
     IsResearchingTechnology(SymId),
+    StateImpassable(bool),
+    PoliticalPowerDaily(Op, f32),
+    FuelRatio(Op, f32),
+    LongestWarLength(Op, f32),
+    WarSupportPenalty { kind: u8, op: Op, val: f32 }, // 0=bombing, 1=convoys, 2=casualties
+    HasCoreOccupationModifier { tag: TagRef, modifier: SymId },
+    AnyProvinceBuildingLevel { building: BuildingKind, op: Op, val: f32 },
+    ScopeArrayQuantifier { is_all: bool, array_scope: Option<TagRef>, array_sym: SymId, body: Vec<TriggerNode> },
+    AnyWarScore(Op, f32),
+    WarLengthWith { tag: TagRef, op: Op, months: f32 },
+    CasualtiesInflictedBy { opponent: TagRef, op: Op, thousands: f32 },
+    CanBeCountryLeader(SymId),
+    HasLegitimacy(Op, f32),
+    IsHostingExile(bool),
+    OriginalResearchSlots(Op, f32),
+    HasDeployedAirForceSize { role_filter: Option<u8>, op: Op, size: f32 }, // role_filter: None=all, Some(0)=fighter, Some(1)=cas, Some(2)=bomber
     TriggerTempVarOp { kind: VarOpKind, var: SymId, rhs: NumExpr },
+    HasCompletedGoal(SymId),
+    HasResourcesInCollection { resource: u8, op: Op, amount: f32 },
+    GivesMilitaryAccessTo(TagRef),
     CosmeticTrue,
     Unimplemented(SymId),
 }
@@ -561,13 +595,23 @@ pub enum EffectNode {
     ActivateAdvisor(SymId),
     DeactivateAdvisor(SymId),
     RecruitCharacter(SymId),
+    PromoteCharacter(SymId),
     RetireCharacter(SymId),
-    SetPolitics { ruling_party: u8, elections_allowed: Option<bool> },
+    SetPolitics {
+        ruling_party: Option<u8>,
+        elections_allowed: Option<bool>,
+        last_election: Option<GameDate>,
+        election_frequency: Option<u16>,
+    },
     SetPopularities([f32; 4]),
     AddPopularity { ideo: u8, amount: f32 },
     AddPp(f32),
     AddStability(f32),
+    SetStability(f32),
     AddWarSupport(f32),
+    SetWarSupport(f32),
+    SetResearchSlots(u8),
+    SetConvoys(u32),
     AddCp(f32),
     AddArmyXp(f32),
     AddNavyXp(f32),
@@ -579,9 +623,13 @@ pub enum EffectNode {
     CompleteNationalFocus(SymId),
     UnlockNationalFocus(SymId),
     UncompleteNationalFocus(SymId),
-    LoadFocusTree(SymId),
-    FireEvent { id: SymId, kind: u8, days: u16, hours: u16, random_days: u16 },
+    ActivateShineOnFocus(SymId),
+    DeactivateShineOnFocus(SymId),
+    LoadFocusTree { tree: SymId, keep_completed: bool },
+    FireEvent { id: SymId, kind: u8, days: NumExpr, hours: u16, random_days: NumExpr },
     ActivateDecision(SymId),
+    ActivateTargetedDecision { target: TagRef, decision: SymId },
+    RemoveTargetedDecision { target: TagRef, decision: SymId },
     ActivateMission(SymId),
     RemoveDecision(SymId),
     RemoveMission(SymId),
@@ -591,8 +639,8 @@ pub enum EffectNode {
     ModifyFlag { scope: FlagScope, flag: SymId, value_add: f32 },
     VarOp { kind: VarOpKind, var: VarRef, rhs: NumExpr, clamp_min: Option<f32>, clamp_max: Option<f32> },
     ClearVar(VarRef),
-    AddToArray { array: SymId, val: NumExpr },
-    RemoveFromArray { array: SymId, val: NumExpr },
+    AddToArray { scope: Option<TagRef>, array: SymId, val: NumExpr },
+    RemoveFromArray { scope: Option<TagRef>, array: SymId, val: NumExpr },
     ClearArray(SymId),
     SetPowerBalance { id: SymId, set_value: Option<f32> },
     AddPowerBalanceValue { id: SymId, value: f32 },
@@ -623,6 +671,18 @@ pub enum EffectNode {
     CreateUnit { state: Option<StateRef>, count: u8 },
     DamageBuilding { kind: BuildingKind, amount: f32 },
     CompleteSpecialProject(SymId),
+    CreateDynamicCountry {
+        original_tag: TagRef,
+        copy_tag: Option<TagRef>,
+        reserve: bool,
+        body: Vec<EffectNode>,
+    },
+    AddCivilWarTarget(TagRef),
+    InheritTechnology(TagRef),
+    SetPoliticalParty { ideo: u8, popularity: f32 },
+    SetTempVarRandom { var: SymId, min: NumExpr, max: NumExpr },
+    AddLegitimacy(f32),
+    AddResistanceTarget(f32),
     CosmeticNoOp,
     Unimplemented(SymId),
 }
@@ -683,6 +743,7 @@ pub struct CompiledFocus {
     pub name: String,
     pub tree_id: FocusTreeId,
     pub cost_days: u16, // HOI4 exact: cost * 7 days!
+    pub available_if_capitulated: bool,
     pub x: i16,
     pub y: i16,
     /// Outer Vec = AND across prerequisite blocks; Inner Vec = OR within each prerequisite block!
@@ -695,6 +756,8 @@ pub struct CompiledFocus {
     pub select_effect: Vec<EffectNode>,
     pub completion_reward: Vec<EffectNode>,
     pub ai_will_do: WeightIr,
+    /// HOI4 historical focus trigger (`historical_ai = { ... }`): checked in historical mode for `ai_national_focuses`!
+    pub historical_ai: Vec<TriggerNode>,
     /// Compiler-synthesized dense IR semantic features `[32]` for M5 Pointer RL!
     pub ir_feat: [f32; 32],
 }
@@ -713,6 +776,7 @@ pub struct CompiledFocusTree {
 pub struct CompiledDecCat {
     pub id: DecCatId,
     pub sym: SymId,
+    pub priority: i16,
     pub allowed: Vec<TriggerNode>,
     pub visible: Vec<TriggerNode>,
 }
@@ -724,13 +788,24 @@ pub struct CompiledDecision {
     pub name: String,
     pub cat_id: DecCatId,
     pub cost_pp: f32,
+    pub cost_pp_var: Option<VarRef>,
     pub days_remove: u16,
+    pub days_remove_var: Option<VarRef>,
     pub days_re_enable: u16,
+    pub days_re_enable_var: Option<VarRef>,
     pub days_mission_timeout: u16,
+    pub days_mission_timeout_var: Option<VarRef>,
     pub is_mission: bool,
     pub selectable_mission: bool,
+    pub cancel_if_not_visible: bool,
     pub is_good: bool,
     pub fire_only_once: bool,
+    pub is_targeted: bool,
+    pub target_non_existing: bool,
+    pub target_array: Option<(Option<TagRef>, SymId)>,
+    pub targets: Vec<TagRef>,
+    pub target_root_trigger: Vec<TriggerNode>,
+    pub target_trigger: Vec<TriggerNode>,
     pub allowed: Vec<TriggerNode>,
     pub visible: Vec<TriggerNode>,
     pub available: Vec<TriggerNode>,
@@ -776,6 +851,7 @@ pub struct CompiledIdea {
     pub level: u8,
     pub is_default: bool,
     pub allowed: Vec<TriggerNode>,
+    pub visible: Vec<TriggerNode>,
     pub available: Vec<TriggerNode>,
     pub cancel: Vec<TriggerNode>,
     pub modifier: Vec<ModEntry>,
@@ -824,7 +900,8 @@ pub struct CompiledEvent {
 #[derive(Debug, Clone, Serialize, Deserialize, Default)]
 pub struct CompiledOnAction {
     pub effects: Vec<Vec<EffectNode>>,
-    pub random_events: Vec<(u32, SymId)>,
+    /// Separate `random_events = { ... }` groups per HOI4 semantics (each group filters by `ev.trigger` before rolling!).
+    pub random_event_groups: Vec<Vec<(u32, SymId)>>,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -890,6 +967,7 @@ pub struct CompiledStateInit {
     pub region_id: u16,
     pub state_cat_sym: SymId,
     pub demilitarized: bool,
+    pub impassable: bool,
     pub infra: u8,
     pub civ: u8,
     pub mil: u8,
@@ -915,6 +993,7 @@ pub struct CompiledCountryHistory {
     pub stability: f32,
     pub war_support: f32,
     pub convoys: u32,
+    pub starting_train_buffer: f32,
     pub oob: Option<SymId>,
     pub air_oob: Option<SymId>,
     pub naval_oob: Option<SymId>,
@@ -950,6 +1029,7 @@ pub struct CompiledOob {
     pub land_units: Vec<CompiledOobUnit>,
     pub air_wings: Vec<CompiledAirOobWing>,
     pub ships: Vec<CompiledNavalOobShip>,
+    pub has_pride_of_the_fleet: bool,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -966,11 +1046,50 @@ pub struct CompiledScriptedEffect {
     pub body: Vec<EffectNode>,
 }
 
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct CompiledCharLeader {
+    pub ideo: u8,
+    pub traits: Vec<SymId>,
+    pub modifier: Vec<ModEntry>,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct CompiledTagAlias {
+    pub alias_tag: TagId,
+    pub original_tag: Option<TagId>,
+    pub var_ref: Option<VarRef>,
+    pub flag_any: Vec<SymId>,
+    pub cosmetic_tag: Option<SymId>,
+    pub focus_tree_sym: Option<SymId>,
+    pub ruling_party: Option<u8>,
+    pub fallback: Option<TagId>,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct CompiledLandmark {
+    pub sym: SymId,
+    pub state_idx: StateIdx,
+    pub enable_for_controllers: Vec<TagId>,
+    pub modifier: Vec<ModEntry>,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct CompiledFactionGoal {
+    pub sym: SymId,
+    pub name: String,
+    pub visible: Vec<TriggerNode>,
+    pub cancel: Vec<TriggerNode>,
+    pub completed: Vec<TriggerNode>,
+    pub complete_effect: Vec<EffectNode>,
+}
+
 /// Complete compiled database of ALL HOI4 v1.20.1 + `mods/Magna-Europa/` scripts!
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct CompiledScriptDb {
     pub tags: Vec<String>,
     pub tag_to_id: HashMap<String, TagId>,
+    pub tag_aliases: HashMap<TagId, CompiledTagAlias>,
+    pub landmarks: Vec<CompiledLandmark>,
     pub symbols: Vec<String>,
     pub sym_to_id: HashMap<String, SymId>,
     pub states: Vec<CompiledStateInit>,
@@ -998,8 +1117,11 @@ pub struct CompiledScriptDb {
     pub autonomy_sym_to_id: HashMap<SymId, AutonomyId>,
     pub country_histories: HashMap<TagId, CompiledCountryHistory>,
     pub oobs: HashMap<SymId, CompiledOob>,
+    pub char_leaders: HashMap<SymId, Vec<CompiledCharLeader>>,
     pub prov_to_state: HashMap<u32, StateIdx>,
     pub enabled_dlcs: Vec<SymId>,
+    pub faction_goals: Vec<CompiledFactionGoal>,
+    pub faction_template_goals: HashMap<SymId, Vec<SymId>>,
 }
 
 impl CompiledScriptDb {

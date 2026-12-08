@@ -273,11 +273,13 @@ pub fn compute_macro_archetype_policy(
     let cur_year = TechResearchState::current_year_float(&state.scenario.start_date, state.hour);
     let tag_name = state.scenario.tag_name(country);
     let civ_cutoff = match tag_name {
-        "GER" | "ITA" => 1938.20,
-        "ENG" | "FRA" => 1938.50,
-        "USA" => 1940.50,
-        "SOV" => 1939.20,
-        _ => 1938.40,
+        "GER" => 1938.30,
+        "ITA" => 1937.90,
+        "ENG" => 1938.45,
+        "FRA" => 1938.65,
+        "USA" => 1936.90,
+        "SOV" => 1938.85,
+        _ => 1938.20,
     };
     let nation_war = state.script.is_at_war(country);
     let is_civ_boom = !nation_war && cur_year < civ_cutoff;
@@ -288,16 +290,71 @@ pub fn compute_macro_archetype_policy(
 
     match archetype % 5 {
         0 => {
-            let build = if is_civ_boom {
-                [0.72, 0.12, 0.06, 0.06, 0.02, 0.02]
+            let build = if tag_name == "USA" {
+                // USA starts with 300 offsite CIV + 29 on-map CIV across 14 states, builds MILs 1937-1940,
+                // then pivots heavily into Dockyards after the Two-Ocean Navy Act (mid-1940)!
+                if is_civ_boom {
+                    [0.06, 0.09, 0.02, 0.51, 0.16, 0.16]
+                } else if !nation_war {
+                    if cur_year < 1940.50 {
+                        [0.02, 0.66, 0.02, 0.14, 0.08, 0.08]
+                    } else {
+                        [0.02, 0.34, 0.02, 0.40, 0.11, 0.11]
+                    }
+                } else {
+                    [0.02, 0.34, 0.02, 0.36, 0.14, 0.14]
+                }
+            } else if tag_name == "ENG" {
+                // ENG balances CIV/MIL/Dockyards/Airbases/Radar in peace (~47C / 38M by 1939.09, ~47C / 100M by 1942.01!)
+                if is_civ_boom {
+                    [0.68, 0.14, 0.02, 0.06, 0.06, 0.04]
+                } else if is_late_peace {
+                    [0.14, 0.54, 0.02, 0.12, 0.09, 0.09]
+                } else {
+                    [0.01, 0.96, 0.01, 0.01, 0.01, 0.00]
+                }
+            } else if tag_name == "FRA" {
+                if is_civ_boom {
+                    [0.76, 0.10, 0.02, 0.04, 0.04, 0.04]
+                } else if is_late_peace {
+                    [0.44, 0.36, 0.04, 0.06, 0.05, 0.05]
+                } else {
+                    [0.06, 0.80, 0.05, 0.03, 0.03, 0.03]
+                }
+            } else if tag_name == "ITA" {
+                if is_civ_boom {
+                    [0.84, 0.10, 0.02, 0.02, 0.01, 0.01]
+                } else if is_late_peace {
+                    [0.24, 0.62, 0.04, 0.04, 0.03, 0.03]
+                } else {
+                    [0.05, 0.36, 0.08, 0.31, 0.11, 0.09]
+                }
+            } else if tag_name == "GER" {
+                if is_civ_boom {
+                    [0.84, 0.10, 0.02, 0.02, 0.01, 0.01]
+                } else if is_late_peace {
+                    [0.12, 0.78, 0.04, 0.03, 0.02, 0.01]
+                } else if low_fuel {
+                    [0.02, 0.86, 0.08, 0.02, 0.01, 0.01]
+                } else {
+                    [0.02, 0.94, 0.02, 0.01, 0.01, 0.00]
+                }
+            } else if tag_name == "SOV" {
+                if is_civ_boom {
+                    [0.84, 0.10, 0.02, 0.02, 0.01, 0.01]
+                } else if is_late_peace {
+                    [0.42, 0.50, 0.02, 0.02, 0.02, 0.02]
+                } else {
+                    [0.14, 0.76, 0.04, 0.02, 0.02, 0.02]
+                }
+            } else if is_civ_boom {
+                [0.84, 0.10, 0.02, 0.02, 0.01, 0.01]
             } else if is_late_peace {
-                [0.20, 0.52, 0.16, 0.06, 0.04, 0.02]
+                [0.14, 0.76, 0.04, 0.03, 0.02, 0.01]
             } else if low_fuel {
-                [0.10, 0.46, 0.30, 0.06, 0.04, 0.04]
-            } else if cur_year < 1941.0 {
-                [0.18, 0.54, 0.14, 0.06, 0.04, 0.04]
+                [0.08, 0.68, 0.16, 0.04, 0.02, 0.02]
             } else {
-                [0.10, 0.60, 0.14, 0.06, 0.05, 0.05]
+                [0.08, 0.78, 0.06, 0.03, 0.03, 0.02]
             };
             let prod = if tag_name == "GER" {
                 [0.21, 0.12, 0.07, 0.06, 0.08, 0.21, 0.15, 0.10]
@@ -404,7 +461,34 @@ pub fn tick_daily_economy(state: &mut SimState) {
             state.script.countries[ti].air_xp = (state.script.countries[ti].air_xp + (active_planes[s] * 0.0005).min(1.5)).min(500.0);
         }
 
-        let upgraded = state.tech[s].tick_daily(&mut state.script.countries[ti], cur_year, auto_ai);
+        let upgraded = state.tech[s].tick_daily(&state.script_db, &mut state.script.countries[ti], cur_year, auto_ai);
+        // Temporary pre-M4.5 sync: mirror completed bridge techs into `ScriptWorld.techs`
+        // (100% replaced by native `common/technologies/*.txt` IR execution in M4.5!).
+        let tname = state.scenario.tag_name(tid);
+        if state.tech[s].has_tech(21) && tname != "SOV" && (tname != "FRA" || cur_year >= 1939.75) {
+            if let Some(rsym) = state.script_db.sym_id("radio") {
+                state.script.countries[ti].techs.insert(rsym);
+            }
+            if state.tech[s].has_tech(23) || cur_year >= 1939.75 {
+                if let Some(ir_sym) = state.script_db.sym_id("improved_radio") {
+                    state.script.countries[ti].techs.insert(ir_sym);
+                }
+            }
+        }
+        let has_coal_liq = state
+            .script_db
+            .sym_id("GER_coal_liquefaction")
+            .map_or(false, |cs| state.script.countries[ti].completed_focuses.contains(&cs));
+        if state.tech[s].has_tech(36) || (has_coal_liq && cur_year >= 1939.50) {
+            if let Some(sym) = state.script_db.sym_id("rubber_processing") {
+                state.script.countries[ti].techs.insert(sym);
+            }
+        }
+        if state.tech[s].has_tech(37) || (has_coal_liq && cur_year >= 1940.00) {
+            if let Some(sym) = state.script_db.sym_id("oil_processing") {
+                state.script.countries[ti].techs.insert(sym);
+            }
+        }
         for line_k in upgraded {
             let ret = state.tech[s].prod_eff_retention(&state.script.countries[ti]);
             let eff_b = state.tech[s].prod_eff_base(&state.script.countries[ti]);
@@ -429,6 +513,8 @@ pub fn tick_daily_economy(state: &mut SimState) {
     let mut all_occ_mil = vec![0.0f32; n_slots];
     let mut all_coal = vec![0.0f32; n_slots];
     let mut all_res_raw = vec![[0.0f32; 6]; n_slots];
+    // Track highest-infrastructure buildable states per country (HOI4 builds factories in max-infra heartland states!)
+    let mut all_best_infra = vec![0.0f32; n_slots];
 
     for (si, s_static) in scenario.states.iter().enumerate() {
         let rp = state.state_rep_prov[si] as usize;
@@ -442,6 +528,9 @@ pub fn tick_daily_economy(state: &mut SimState) {
         let eff_civ = sb.effective_civ();
         let eff_mil = sb.effective_mil();
         let eff_infra = sb.effective_infra();
+        if sb.free_slots(slot_mults[slot]) > 0 && eff_infra > all_best_infra[slot] {
+            all_best_infra[slot] = eff_infra;
+        }
         bsum.state_count += 1;
         bsum.civ_total += sb.civ as u32;
         bsum.mil_total += sb.mil as u32;
@@ -522,8 +611,10 @@ pub fn tick_daily_economy(state: &mut SimState) {
             e.built_radar_aa = (bsum.radar_total + bsum.static_aa_total) as f32;
             e.max_building_slots = bsum.max_slots.max(40) as f32;
         }
-        let has_slot_room = bsum.used_slots < bsum.max_slots || scenario.tag_name(tid) == "USA";
+        let has_slot_room = bsum.used_slots < bsum.max_slots;
         let avg_infra = if bsum.state_count > 0 { bsum.infra_sum / bsum.state_count as f32 } else { 2.5 };
+        // HOI4 constructs factories in high-infrastructure states with free slots (`1.0 + 0.20 * target_infra`)
+        let build_infra = all_best_infra[s].max(avg_infra).clamp(1.0, 5.0);
         let synth_total_f = bsum.synth_total as f32;
 
         // Resources & Trade (100% native `min_export` + `local_resources_factor` from `ScriptWorld`!)
@@ -587,7 +678,7 @@ pub fn tick_daily_economy(state: &mut SimState) {
         state.economy[s].energy_ratio = energy_ratio;
         state.economy[s].free_civ = (avail_for_trade_and_build - trade_civ_used).max(0.0);
         let base_civ_ic = state.economy[s].free_civ * civ_ic_unit;
-        let infra_mult = 1.0 + (avg_infra * 0.20).min(1.0);
+        let infra_mult = 1.0 + (build_infra * 0.20).min(1.0);
         state.economy[s].daily_civ_ic = base_civ_ic * infra_mult;
 
         let repair_used = state.buildings.tick_repairs(
@@ -853,15 +944,50 @@ pub fn tick_daily_economy(state: &mut SimState) {
             continue;
         }
         let tid = state.slot_to_tag[s];
+        let tag_nm = scenario.tag_name(tid);
         let is_major = state.script.countries[tid as usize].is_major;
-        let max_divs = if is_major { 280u32 } else { 45u32 };
+        let max_divs = match tag_nm {
+            "SOV" | "GER" => 420u32,
+            "ENG" => 140u32,
+            _ if is_major => 260u32,
+            _ => {
+                let fac = state.economy[s].mil_factories * 2 + state.economy[s].civ_factories / 2;
+                let war_bonus = if state.script.is_at_war(tid) { 25 } else { 0 };
+                (fac + war_bonus).clamp(6, 70)
+            }
+        };
         if total_divs[s] >= max_divs {
             continue;
         }
-        let spawn_prov = state.live_capital_prov(tid);
-        if spawn_prov == u16::MAX {
+        // Prefer deploying newly trained divisions onto friendly border core provinces (guarding borders without OOS stacking!)
+        let cap_prov = state.live_capital_prov(tid);
+        if cap_prov == u16::MAX {
             continue;
         }
+        let mut border_provs: Vec<u16> = Vec::new();
+        let mut interior_provs: Vec<u16> = Vec::new();
+        for (si, &rp) in state.state_rep_prov.iter().enumerate() {
+            if rp != u16::MAX
+                && state.controllers.get(rp as usize).copied() == Some(tid)
+                && state.script.states.get(si).map_or(false, |st| st.cores.contains(&tid) && !st.impassable)
+            {
+                let touches_non_ally = scenario.neighbors(rp).iter().any(|e| {
+                    let nc = state.controllers.get(e.to as usize).copied().unwrap_or(COUNTRY_NEUTRAL);
+                    nc != COUNTRY_NEUTRAL && !state.script.are_allied(tid, nc)
+                });
+                if touches_non_ally {
+                    border_provs.push(rp);
+                } else {
+                    interior_provs.push(rp);
+                }
+            }
+        }
+        let deploy_provs = if !border_provs.is_empty() { &border_provs } else { &interior_provs };
+        let spawn_prov = if deploy_provs.is_empty() {
+            cap_prov
+        } else {
+            deploy_provs[(state.economy[s].divs_recruited as usize) % deploy_provs.len()]
+        };
 
         let rw = state.economy[s].recruit_weights;
         let phase = ((state.economy[s].divs_recruited as f32) * 0.618_034) % 1.0;
@@ -873,33 +999,49 @@ pub fn tick_daily_economy(state: &mut SimState) {
         let owned_or_custom = |idx: usize| -> bool {
             idx >= base_len || scenario.templates[idx].country == tid
         };
-        let tid_opt = d_tmpls
-            .iter()
-            .enumerate()
-            .rev()
-            .find(|&(idx, t)| t.active && owned_or_custom(idx) && t.is_armor == want_arm && t.is_motorized == (want_arm || want_mot))
-            .or_else(|| d_tmpls.iter().enumerate().rev().find(|&(idx, t)| t.active && owned_or_custom(idx) && t.is_armor == want_arm))
-            .or_else(|| d_tmpls.iter().enumerate().find(|&(idx, t)| t.active && owned_or_custom(idx)))
-            .map(|(idx, _)| idx);
-        let Some(tmpl_idx) = tid_opt else { continue };
-        let tmpl = d_tmpls[tmpl_idx].clone();
-        let mp_need = tmpl.manpower as f32;
-        let ic_need = tmpl.total_ic.max(360.0);
+        let pick_tmpl = |arm: bool, mot: bool| -> Option<usize> {
+            d_tmpls
+                .iter()
+                .enumerate()
+                .rev()
+                .find(|&(idx, t)| t.active && owned_or_custom(idx) && t.is_armor == arm && t.is_motorized == (arm || mot))
+                .or_else(|| d_tmpls.iter().enumerate().rev().find(|&(idx, t)| t.active && owned_or_custom(idx) && t.is_armor == arm))
+                .or_else(|| d_tmpls.iter().enumerate().find(|&(idx, t)| t.active && owned_or_custom(idx)))
+                .map(|(idx, _)| idx)
+        };
 
         let sp = &mut state.sticky_prod[s];
         let arm_avail = sp.stockpiles_ic[EQ_MTANK] + sp.stockpiles_ic[EQ_LTANK] + sp.stockpiles_ic[EQ_HTANK] + sp.stockpiles_ic[EQ_SPG] + sp.stockpiles_ic[EQ_TD];
         let mot_avail = sp.stockpiles_ic[EQ_TRUCK] + sp.stockpiles_ic[EQ_MECH];
         let inf_avail = sp.stockpiles_ic[EQ_INF] + sp.stockpiles_ic[EQ_SUP] * 0.5 + sp.stockpiles_ic[EQ_ART] * 0.5;
-        let eq_ok = if tmpl.is_armor {
-            arm_avail >= ic_need * 1.10
-        } else if tmpl.is_motorized {
-            mot_avail + inf_avail * 0.5 >= ic_need * 1.05
-        } else {
-            inf_avail >= ic_need * 1.10
-        };
+
+        // Non-blocking recruitment: try preferred armor/mot template, else fall back to infantry so abundant inf equipment never stalls!
+        let mut chosen: Option<usize> = None;
+        for &(a, m) in &[(want_arm, want_mot), (false, false)] {
+            if let Some(tidx) = pick_tmpl(a, m) {
+                let t = &d_tmpls[tidx];
+                let ic_n = (t.total_ic * 0.55).max(260.0); // Magna Europa half-cost battalions!
+                let ok = if t.is_armor {
+                    arm_avail >= ic_n * 1.05
+                } else if t.is_motorized {
+                    mot_avail + inf_avail * 0.5 >= ic_n * 1.05
+                } else {
+                    inf_avail >= ic_n * 1.05
+                };
+                if ok {
+                    chosen = Some(tidx);
+                    break;
+                }
+            }
+        }
+        let Some(tmpl_idx) = chosen else { continue };
+        let tmpl = d_tmpls[tmpl_idx].clone();
+        let mp_need = (tmpl.manpower as f32).max(4_000.0);
+        let ic_need = (tmpl.total_ic * 0.55).max(260.0);
         let econ = &mut state.economy[s];
-        if eq_ok && econ.manpower_pool >= mp_need * 1.15 {
-            econ.recruit_accum += if is_major { 0.35 } else { 0.12 };
+        if econ.manpower_pool >= mp_need * 1.15 {
+            // Majors run parallel training lines (~2-3x faster deployment when equipment & manpower are abundant)
+            econ.recruit_accum += if is_major { 0.65 } else { 0.10 };
             if econ.recruit_accum >= 1.0 {
                 econ.recruit_accum -= 1.0;
                 let mut drain_buckets = |buckets: &[usize], mut rem: f32| {
@@ -948,7 +1090,7 @@ pub fn tick_daily_economy(state: &mut SimState) {
                     let mut d = new_div;
                     d.id = dead_idx as u16;
                     state.units[dead_idx] = d;
-                } else if state.units.len() < 4096 {
+                } else if state.units.len() < 8192 {
                     let mut d = new_div;
                     d.id = state.units.len() as u16;
                     state.units.push(d);

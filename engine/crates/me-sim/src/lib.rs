@@ -312,7 +312,7 @@ impl SimState {
             prov_supply_cap: vec![15.0; n],
             prov_supply_ratio: vec![1.0; n],
             prov_encircled: vec![false; n],
-            hub_motorization: vec![1; nh],
+            hub_motorization: vec![2; nh],
             hub_cooldown_days: vec![0; nh],
             supply_dirty: true,
             units: Vec::with_capacity(scenario.initial_units.len() + 256),
@@ -578,7 +578,7 @@ impl SimState {
             self.prov_supply_ratio[i] = 1.0;
             self.prov_encircled[i] = false;
         }
-        self.hub_motorization.fill(1);
+        self.hub_motorization.fill(2);
         self.hub_cooldown_days.fill(0);
         for r in &mut self.regions {
             *r = RegionState::default();
@@ -724,6 +724,19 @@ impl SimState {
         for c in &mut self.script.countries {
             c.synced_num_divisions = 0.0;
             c.synced_army_manpower = 0.0;
+            c.synced_air_planes = [0.0; 4];
+        }
+        for w in &self.air_wings {
+            if w.count >= 1.0 && (w.country as usize) < nt {
+                let c = &mut self.script.countries[w.country as usize];
+                c.synced_air_planes[0] += w.count;
+                match w.role {
+                    AirRole::Fighter => c.synced_air_planes[1] += w.count,
+                    AirRole::Cas => c.synced_air_planes[2] += w.count,
+                    AirRole::TacBomber => c.synced_air_planes[3] += w.count,
+                    AirRole::Recon => {}
+                }
+            }
         }
         for u in &self.units {
             if !u.alive || (u.country as usize) >= nt {
@@ -742,6 +755,10 @@ impl SimState {
             c.synced_num_divisions += 1.0;
             c.synced_army_manpower += mp;
         }
+        let inf_sym = self.script_db.sym_id("infantry_equipment");
+        let air_sym = self.script_db.sym_id("small_plane_airframe");
+        let cas_sym = self.script_db.sym_id("small_plane_cas_airframe");
+        let tac_sym = self.script_db.sym_id("medium_plane_airframe");
         for (s, &tid) in self.slot_to_tag.iter().enumerate() {
             let ti = tid as usize;
             if ti < nt {
@@ -749,6 +766,20 @@ impl SimState {
                 c.synced_manpower_pool = self.economy[s].manpower_pool;
                 c.synced_fuel = self.economy[s].fuel_stockpile;
                 c.synced_fuel_ratio = self.economy[s].fuel_ratio;
+                if let Some(sym) = inf_sym {
+                    c.synced_equip_stockpile.insert(sym, (self.economy[s].inf_eq_ic / 0.50).max(0.0));
+                }
+                if let Some(sym) = air_sym {
+                    c.synced_equip_stockpile.insert(sym, (self.economy[s].fighter_ic / 24.0).max(0.0));
+                }
+                if let Some(sym) = cas_sym {
+                    let cas_ic = self.sticky_prod[s].stockpiles_ic[crate::designer::EQ_CAS];
+                    c.synced_equip_stockpile.insert(sym, (cas_ic / 22.0).max(0.0));
+                }
+                if let Some(sym) = tac_sym {
+                    let tac_ic = self.sticky_prod[s].stockpiles_ic[crate::designer::EQ_TAC];
+                    c.synced_equip_stockpile.insert(sym, (tac_ic / 35.0).max(0.0));
+                }
             }
         }
         for (si, &rep) in self.state_rep_prov.iter().enumerate() {
@@ -1058,6 +1089,33 @@ impl SimState {
             self.supply_dirty = true;
         }
         if any_war_change || any_map_change {
+            // Authentic HOI4 exiled-unit repatriation: whenever territory transfers to a neutral country
+            // (e.g. Molotov-Ribbentrop Eastern Poland -> SOV, Vichy France -> VIC, White Peace -> FIN),
+            // repatriate any division stranded inside non-allied non-enemy territory cleanly back to its capital!
+            let mut relocs: Vec<(usize, u16)> = Vec::new();
+            for (uid, u) in self.units.iter().enumerate() {
+                if !u.alive {
+                    continue;
+                }
+                let ctrl = self.controllers[u.prov as usize];
+                if ctrl != TAG_NONE
+                    && !self.script.are_allied(u.country, ctrl)
+                    && !self.script.are_at_war(u.country, ctrl)
+                {
+                    let cap = self.live_capital_prov(u.country);
+                    if cap != u16::MAX {
+                        relocs.push((uid, cap));
+                    }
+                }
+            }
+            for (uid, cap) in relocs {
+                let u = &mut self.units[uid];
+                u.prov = cap;
+                u.target_prov = None;
+                u.move_progress = 0.0;
+                u.retreating = false;
+                u.strat_redeploy = false;
+            }
             self.rebuild_coalitions();
             self.invalidate_all_bot_caches();
         }
@@ -1353,7 +1411,7 @@ impl SimState {
                     self.drain_script_bridge_ops();
                 }
                 PlayerCommand::EnactDecision { country, decision_id } => {
-                    me_script::vm::activate_decision_or_mission(&self.script_db, &mut self.script, country, decision_id, false);
+                    me_script::vm::activate_decision_or_mission(&self.script_db, &mut self.script, country, decision_id, false, None);
                     self.drain_script_bridge_ops();
                 }
                 PlayerCommand::SelectIdea { country, idea_id } => {
@@ -1587,6 +1645,31 @@ impl SimState {
                 }
             }
 
+            // 3b. Weekly peacetime border-garrison preparation for major powers & wargoal holders once tension rises!
+            if self.script.world_tension >= 0.08 || self.script.date.year >= 1938 {
+                let day_idx = self.script.day;
+                let garrison_tags: Vec<TagId> = self
+                    .script
+                    .active_tags
+                    .iter()
+                    .copied()
+                    .filter(|&t| {
+                        let c = &self.script.countries[t as usize];
+                        !self.script.rl_tags.contains(&t)
+                            && !c.capitulated
+                            && !self.script.is_at_war(t)
+                            && (c.is_major || !c.wargoals.is_empty() || !bot::collect_staging_targets(self, t).is_empty())
+                            && (day_idx % 7 == (t as u32 % 7))
+                    })
+                    .collect();
+                for tid in garrison_tags {
+                    let cmds = bot::compute_peacetime_garrison_commands(self, tid);
+                    if !cmds.is_empty() {
+                        self.apply_commands(&cmds);
+                    }
+                }
+            }
+
             for cd in &mut self.hub_cooldown_days {
                 if *cd > 0 {
                     *cd -= 1;
@@ -1699,7 +1782,11 @@ impl SimState {
                     0.0
                 };
                 let reg_w = self.regions.get(scenario.provinces[p_idx].region_local_id as usize).map_or(0, |r| r.weather);
-                let mud_attr = if reg_w == 3 { 0.20 } else if reg_w == 2 { 0.05 } else { 0.0 };
+                let mud_attr = if moving_or_fighting {
+                    if reg_w == 3 { 0.20 } else if reg_w == 2 { 0.05 } else { 0.0 }
+                } else {
+                    0.0
+                };
                 let oos_attr = if u.supply_ratio < 0.40 { (0.40 - u.supply_ratio) * 0.75 } else { 0.0 };
                 let total_attr = terr_attr + mud_attr + oos_attr;
                 let mech_extra = if u.target_prov.is_some() { scenario.defines.truck_attrition } else { 0.0 };

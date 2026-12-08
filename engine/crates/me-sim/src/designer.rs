@@ -180,16 +180,32 @@ impl StickyProductionState {
         let cur = self.total_assigned_mils();
         if avail_mils > cur {
             let add = (avail_mils - cur) as u16;
-            let mut idx = (self.expansion_line as usize).min(MAX_PROD_LINES - 1);
-            if !self.lines[idx].active {
-                idx = self.lines.iter().position(|l| l.active).unwrap_or(0);
-                self.lines[idx].active = true;
+            // Distribute newly built/captured MILs across active production lines (starting with `expansion_line`,
+            // balancing infantry/artillery/armor/air so infantry equipment scales smoothly with military industry!)
+            let mut rem = add;
+            let active_indices: Vec<usize> = (0..MAX_PROD_LINES)
+                .filter(|&i| self.lines[i].active)
+                .collect();
+            if !active_indices.is_empty() {
+                // Prioritize lines with balanced shares: EQ_INF(0), EQ_ART(2), EQ_MTANK(7), EQ_FIGHTER(8), EQ_CAS(9)
+                let pref: [usize; 6] = [0, 7, 8, 2, 9, 1];
+                let mut cursor = (cur as usize) % pref.len();
+                while rem > 0 {
+                    let li = pref[cursor % pref.len()];
+                    cursor += 1;
+                    let target_li = if li < MAX_PROD_LINES && self.lines[li].active {
+                        li
+                    } else {
+                        active_indices[cursor % active_indices.len()]
+                    };
+                    let l = &mut self.lines[target_li];
+                    let prev = l.assigned_mils as f32;
+                    let new_m = prev + 1.0;
+                    l.efficiency = ((prev * l.efficiency + eff_base) / new_m.max(1.0)).clamp(eff_base, eff_cap);
+                    l.assigned_mils = l.assigned_mils.saturating_add(1);
+                    rem -= 1;
+                }
             }
-            let l = &mut self.lines[idx];
-            let prev = l.assigned_mils as f32;
-            let new_m = prev + add as f32;
-            l.efficiency = ((prev * l.efficiency + add as f32 * eff_base) / new_m.max(1.0)).clamp(eff_base, eff_cap);
-            l.assigned_mils = l.assigned_mils.saturating_add(add);
         } else if avail_mils < cur {
             let mut to_remove = (cur - avail_mils) as u16;
             for i in (0..MAX_PROD_LINES).rev() {

@@ -16,7 +16,7 @@ use me_core::*;
 use me_script::ir::TagId;
 use me_script::vm;
 use me_script::world::ScriptWorld;
-use std::collections::HashMap;
+use std::collections::BTreeMap;
 
 /// Exact `EDO_defines.lua` 2× volunteer scale constants.
 pub const ME_VOLUNTEERS_DIVISIONS_REQUIRED: u16 = 30;
@@ -52,7 +52,7 @@ pub fn tick_daily_capitulation_and_peace(state: &mut SimState) {
     let mut owned_vp = vec![0.0f32; nt];
     let mut held_vp = vec![0.0f32; nt];
     // Track which enemy holds the most owned VPs of each country (primary occupier on capitulation!)
-    let mut occupier_vp: HashMap<(TagId, TagId), f32> = HashMap::new();
+    let mut occupier_vp: BTreeMap<(TagId, TagId), f32> = BTreeMap::new();
 
     for p in &state.scenario.provinces {
         let si = p.state_local_id as usize;
@@ -61,6 +61,11 @@ pub fn tick_daily_capitulation_and_peace(state: &mut SimState) {
         }
         let owner = state.script.states[si].owner;
         if owner == TAG_NONE || (owner as usize) >= nt {
+            continue;
+        }
+        // Exact HOI4 capitulation rule: surrender progress counts ONLY CORE states of `owner`
+        // (non-core African/Levantine colonies never stop France, Belgium, or Netherlands from capitulating!)
+        if !state.script.states[si].cores.contains(&owner) {
             continue;
         }
         let vp = (p.vp as f32).max(0.0);
@@ -124,7 +129,22 @@ pub fn tick_daily_capitulation_and_peace(state: &mut SimState) {
                 best_occ = Some((v, occ));
             }
         }
-        let primary_occ = best_occ.map(|(_, t)| t).unwrap_or_else(|| {
+        let primary_occ = best_occ
+            .map(|(_, t)| {
+                // Authentic HOI4 warscore / faction-leader capitulation rule: when a faction ally (e.g. ITA)
+                // fights alongside an actively invading major faction leader (e.g. GER in France), credit
+                // the capitulation (`victor` / `FROM` in `on_capitulation`) to the faction leader!
+                if let Some(fl) = state.script.faction_leader_of(t) {
+                    if fl != t
+                        && state.script.are_at_war(fl, tid)
+                        && state.script.countries.get(fl as usize).map_or(false, |c| c.exists && !c.capitulated && c.is_major)
+                    {
+                        return fl;
+                    }
+                }
+                t
+            })
+            .unwrap_or_else(|| {
             for w in &state.script.wars {
                 if !w.active { continue; }
                 if w.attackers.contains(&tid) {
@@ -155,21 +175,43 @@ pub fn tick_daily_capitulation_and_peace(state: &mut SimState) {
     for (loser, victor) in newly_capitulated {
         state.script.countries[loser as usize].capitulated = true;
         state.script.countries[loser as usize].surrender_progress = 1.0;
+        // Authentic HOI4 Government-in-Exile initial legitimacy upon capitulation (`25.0`, growing via daily exile tick!)
+        state.script.countries[loser as usize].legitimacy = 25.0;
 
-        // Fire real HOI4 `on_capitulation` (ROOT = loser, FROM = victor) so Vichy / exile events fire natively!
-        vm::fire_on_action(&state.script_db, &mut state.script, "on_capitulation", loser, victor);
-        // Drain any immediate state/country edits from `on_capitulation` before sweeping remaining provinces
+        // Exact HOI4 engine capitulation order:
+        // 1) `on_capitulation_immediate` fires BEFORE remaining territory transfers
+        vm::fire_on_action(&state.script_db, &mut state.script, "on_capitulation_immediate", loser, victor);
         state.drain_script_bridge_ops();
 
-        // Transfer all remaining controlled provinces still held by `loser` to `victor`
+        // 2) Transfer all remaining controlled provinces still held by `loser` (and any capital/heartland
+        //    provinces held by a minor/non-leader faction ally of `victor`) to `victor` so `on_capitulation`
+        //    sees `victor` controlling the defeated capital (e.g. `563 = { is_controlled_by = GER }` for Vichy!).
+        let cap_si = state.script.countries[loser as usize].capital_state;
         for p in &state.scenario.provinces {
             let pid = p.local_id as usize;
             let si = p.state_local_id as usize;
-            if state.controllers[pid] == loser && state.script.states[si].owner == loser {
+            let cur_c = state.controllers[pid];
+            let st_ow = state.script.states[si].owner;
+            if cur_c == loser {
+                if st_ow == loser {
+                    state.controllers[pid] = victor;
+                    state.script.states[si].controller = victor;
+                } else if state.script.are_at_war(loser, st_ow) {
+                    state.controllers[pid] = st_ow;
+                    state.script.states[si].controller = st_ow;
+                }
+            } else if st_ow == loser
+                && cur_c != victor
+                && Some(si as u16) == cap_si
+                && state.script.in_same_faction(cur_c, victor)
+            {
                 state.controllers[pid] = victor;
                 state.script.states[si].controller = victor;
             }
         }
+        // 3) Fire real HOI4 `on_capitulation` (ROOT = loser, FROM = victor) AFTER territory transfer so Vichy / exile events fire natively!
+        vm::fire_on_action(&state.script_db, &mut state.script, "on_capitulation", loser, victor);
+        state.drain_script_bridge_ops();
         // Disband units of `loser` still trapped on enemy/lost soil (exiled units on allied soil survive!)
         for u in &mut state.units {
             if u.alive && u.country == loser {

@@ -636,8 +636,8 @@ impl MapBuildingsState {
                     if sb.free_slots(slot_mult) == 0 {
                         continue;
                     }
-                    // High infra gives real HOI4 construction speed bonus (+20% per infra level!)
-                    sb.effective_infra() * 3.0 + sb.free_slots(slot_mult) as f32 * 0.25 - (off_v + def_v) * 0.5
+                    // High infra gives real HOI4 construction speed bonus (+20% per infra level!); build in highest-infra metropolitan heartland states
+                    sb.effective_infra() * 3.0 + sb.free_slots(slot_mult) as f32 * 0.25
                 }
                 3 => {
                     if sb.infra >= 5 {
@@ -828,14 +828,6 @@ impl MapBuildingsState {
                         sb.air_base = (sb.air_base + 1).min(10);
                         if s < script.states.len() { script.states[s].air_base = sb.air_base; }
                     }
-                    _ => {}
-                }
-                self.built_counts[cid][kind as usize] = self.built_counts[cid][kind as usize].saturating_add(1);
-            } else if sc.tag_name(country) == "USA" {
-                // Offshore USA builds virtual mainland factories synced directly into `ScriptWorld.offsite_*`!
-                match kind {
-                    0 => script.countries[cid].offsite_civ = script.countries[cid].offsite_civ.saturating_add(1),
-                    1 => script.countries[cid].offsite_mil = script.countries[cid].offsite_mil.saturating_add(1),
                     _ => {}
                 }
                 self.built_counts[cid][kind as usize] = self.built_counts[cid][kind as usize].saturating_add(1);

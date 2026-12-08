@@ -4,7 +4,7 @@
 
 use me_core::*;
 use me_script::world::ScriptWorld;
-use std::collections::HashMap;
+use std::collections::BTreeMap;
 
 pub const NUM_SHIP_HULLS: usize = 5; // 0=DD, 1=CL, 2=BB/CA, 3=CV, 4=SS
 pub const NUM_DOCKYARD_SLOTS: usize = 6; // 0=Convoy, 1=DD, 2=CL, 3=BB, 4=CV, 5=SS
@@ -468,7 +468,7 @@ impl NavalState {
         self.recompute_screen_ratios();
 
         // 2. Compute coalition-pooled dominance per sea zone (only across active zones!)
-        let mut zone_coal_power: Vec<HashMap<u16, f32>> = vec![HashMap::new(); n_sz];
+        let mut zone_coal_power: Vec<BTreeMap<u16, f32>> = vec![BTreeMap::new(); n_sz];
         let mut nation_zone_surf = vec![vec![0.0f32; n_sz]; nn];
         let mut nation_zone_sub = vec![vec![0.0f32; n_sz]; nn];
 

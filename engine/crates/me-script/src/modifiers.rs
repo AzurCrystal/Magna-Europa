@@ -267,7 +267,7 @@ impl ModifierSet {
         };
         let stab_cg_factor = -(stability.clamp(0.0, 1.0) - 0.50) * 0.40;
         let mult = (1.0 + stab_cg_factor + self.consumer_goods_factor).max(0.10);
-        (base_expected * mult).clamp(0.05, 1.0)
+        (base_expected * mult).clamp(0.10, 1.0)
     }
 
     /// Exact HOI4 Daily Political Power Gain (`(2.0 + pp_gain) * (1.0 + pp_factor + stab_pp_mod) - pp_cost - active_focus_cost`).

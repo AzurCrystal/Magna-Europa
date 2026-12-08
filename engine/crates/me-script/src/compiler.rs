@@ -176,6 +176,9 @@ impl CompilerCtx {
 
     fn parse_num_expr(&mut self, s: &str) -> NumExpr {
         let t = s.trim().trim_matches('"');
+        if t.eq_ignore_ascii_case("random") {
+            return NumExpr::Random;
+        }
         if let Ok(v) = t.parse::<f32>() {
             return NumExpr::Const(v);
         }
@@ -455,7 +458,8 @@ impl CompilerCtx {
                 "all_country" | "all_country_of" => TriggerNode::Quantifier { kind: QuantKind::AllCountry, body: s.as_block().map(|k| self.compile_triggers(k)).unwrap_or_default() },
                 "any_other_country" => TriggerNode::Quantifier { kind: QuantKind::AnyOtherCountry, body: s.as_block().map(|k| self.compile_triggers(k)).unwrap_or_default() },
                 "all_other_country" => TriggerNode::Quantifier { kind: QuantKind::AllOtherCountry, body: s.as_block().map(|k| self.compile_triggers(k)).unwrap_or_default() },
-                "any_neighbor_country" | "any_home_area_neighbor_country" => TriggerNode::Quantifier { kind: QuantKind::AnyNeighborCountry, body: s.as_block().map(|k| self.compile_triggers(k)).unwrap_or_default() },
+                "any_neighbor_country" => TriggerNode::Quantifier { kind: QuantKind::AnyNeighborCountry, body: s.as_block().map(|k| self.compile_triggers(k)).unwrap_or_default() },
+                "any_home_area_neighbor_country" => TriggerNode::Quantifier { kind: QuantKind::AnyHomeAreaNeighborCountry, body: s.as_block().map(|k| self.compile_triggers(k)).unwrap_or_default() },
                 "all_neighbor_country" => TriggerNode::Quantifier { kind: QuantKind::AllNeighborCountry, body: s.as_block().map(|k| self.compile_triggers(k)).unwrap_or_default() },
                 "any_allied_country" => TriggerNode::Quantifier { kind: QuantKind::AnyAlliedCountry, body: s.as_block().map(|k| self.compile_triggers(k)).unwrap_or_default() },
                 "all_allied_country" => TriggerNode::Quantifier { kind: QuantKind::AllAlliedCountry, body: s.as_block().map(|k| self.compile_triggers(k)).unwrap_or_default() },
@@ -543,7 +547,25 @@ impl CompilerCtx {
                 }
                 "threat" => TriggerNode::Threat { op: s.op, val: s.as_f32().unwrap_or(0.0) },
                 // Politics
-                "has_government" => TriggerNode::HasGovernment(parse_ideology(s.as_scalar().unwrap_or("")).unwrap_or(IDEO_NEUTRALITY)),
+                "has_government" => {
+                    let raw = s.as_scalar().unwrap_or("");
+                    if let Some(ideo) = parse_ideology(raw) {
+                        TriggerNode::HasGovernment(ideo)
+                    } else {
+                        TriggerNode::HasGovernmentSameAs(self.parse_tag_ref(raw))
+                    }
+                }
+                "has_focus_tree" => TriggerNode::HasFocusTree(self.intern_sym(s.as_scalar().unwrap_or(""))),
+                "has_allowed_idea_with_traits" => {
+                    let tr = s
+                        .as_block()
+                        .and_then(|k| k.iter().find(|x| x.key == "idea").and_then(|x| x.as_scalar()))
+                        .or_else(|| s.as_scalar())
+                        .unwrap_or("");
+                    TriggerNode::HasAllowedIdeaWithTraits(self.intern_sym(tr))
+                }
+                "not_already_hired_except_as" => TriggerNode::NotAlreadyHiredExceptAs(self.intern_sym(s.as_scalar().unwrap_or(""))),
+                "any_country_division" | "has_template_majority_unit" => TriggerNode::NumDivisions(Op::Gt, 0.0),
                 "democratic" | "fascism" | "communism" | "neutrality" => TriggerNode::PartyPopularity {
                     ideo: parse_ideology(&kl).unwrap_or(0),
                     op: s.op,
@@ -617,37 +639,36 @@ impl CompilerCtx {
                     let mut op = Op::Eq;
                     let mut rhs = NumExpr::Const(0.0);
                     if let Some(kids) = s.as_block() {
-                        if kids.len() == 1 && kids[0].key != "var" {
-                            // Short form: `check_variable = { my_var > 5 }`
-                            lhs = self.parse_var_ref(&kids[0].key);
-                            op = kids[0].op;
-                            rhs = self.parse_num_expr(kids[0].as_scalar().unwrap_or("0"));
-                        } else {
-                            let mut compare_override: Option<Op> = None;
-                            for k in kids {
-                                match k.key.as_str() {
-                                    "var" => lhs = self.parse_var_ref(k.as_scalar().unwrap_or("")),
-                                    "value" => {
-                                        op = k.op;
-                                        rhs = self.parse_num_expr(k.as_scalar().unwrap_or("0"));
-                                    }
-                                    "compare" => {
-                                        compare_override = match k.as_scalar().unwrap_or("") {
-                                            "greater_than" => Some(Op::Gt),
-                                            "greater_than_or_equals" => Some(Op::Ge),
-                                            "less_than" => Some(Op::Lt),
-                                            "less_than_or_equals" => Some(Op::Le),
-                                            "equals" => Some(Op::Eq),
-                                            "not_equals" => Some(Op::Ne),
-                                            _ => None,
-                                        };
-                                    }
-                                    _ => {}
+                        let mut compare_override: Option<Op> = None;
+                        for k in kids {
+                            match k.key.as_str() {
+                                "var" => lhs = self.parse_var_ref(k.as_scalar().unwrap_or("")),
+                                "value" => {
+                                    op = k.op;
+                                    rhs = self.parse_num_expr(k.as_scalar().unwrap_or("0"));
+                                }
+                                "compare" => {
+                                    compare_override = match k.as_scalar().unwrap_or("") {
+                                        "greater_than" => Some(Op::Gt),
+                                        "greater_than_or_equals" => Some(Op::Ge),
+                                        "less_than" => Some(Op::Lt),
+                                        "less_than_or_equals" => Some(Op::Le),
+                                        "equals" => Some(Op::Eq),
+                                        "not_equals" => Some(Op::Ne),
+                                        _ => None,
+                                    };
+                                }
+                                "tooltip" => {}
+                                _ => {
+                                    // Short form (works with OR without `compare = ...`!): `check_variable = { GER_ascended_advisor_1 = 0 compare = not_equals }`
+                                    lhs = self.parse_var_ref(&k.key);
+                                    op = k.op;
+                                    rhs = self.parse_num_expr(k.as_scalar().unwrap_or("0"));
                                 }
                             }
-                            if let Some(co) = compare_override {
-                                op = co;
-                            }
+                        }
+                        if let Some(co) = compare_override {
+                            op = co;
                         }
                     }
                     TriggerNode::CheckVariable { lhs, op, rhs }
@@ -685,6 +706,7 @@ impl CompilerCtx {
                 "is_guaranteed_by" => TriggerNode::IsGuaranteedBy(self.parse_tag_ref(s.as_scalar().unwrap_or(""))),
                 "has_non_aggression_pact_with" => TriggerNode::HasNapWith(self.parse_tag_ref(s.as_scalar().unwrap_or(""))),
                 "has_military_access_to" => TriggerNode::HasMilAccessTo(self.parse_tag_ref(s.as_scalar().unwrap_or(""))),
+                "gives_military_access_to" => TriggerNode::GivesMilitaryAccessTo(self.parse_tag_ref(s.as_scalar().unwrap_or(""))),
                 "has_wargoal_against" => TriggerNode::HasWargoalAgainst(self.parse_tag_ref(s.as_scalar().unwrap_or(""))),
                 "is_neighbor_of" => TriggerNode::IsNeighborOf(self.parse_tag_ref(s.as_scalar().unwrap_or(""))),
                 "has_opinion" => {
@@ -711,6 +733,7 @@ impl CompilerCtx {
                 "is_core_of" => TriggerNode::IsCoreOf(self.parse_tag_ref(s.as_scalar().unwrap_or(""))),
                 "is_claimed_by" => TriggerNode::IsClaimedBy(self.parse_tag_ref(s.as_scalar().unwrap_or(""))),
                 "is_demilitarized_zone" => TriggerNode::IsDemilitarizedZone(s.as_bool().unwrap_or(true)),
+                "impassable" => TriggerNode::StateImpassable(s.as_bool().unwrap_or(true)),
                 "is_coastal" => TriggerNode::IsCoastal(s.as_bool().unwrap_or(true)),
                 "is_capital" => TriggerNode::IsCapital(s.as_bool().unwrap_or(true)),
                 // Factories, Army, Tech, Intel, BoP
@@ -733,7 +756,7 @@ impl CompilerCtx {
                 "has_manpower" => TriggerNode::HasManpower(s.op, s.as_f32().unwrap_or(0.0)),
                 "has_tech" => TriggerNode::HasTech(self.intern_sym(s.as_scalar().unwrap_or(""))),
                 "has_doctrine" => TriggerNode::HasDoctrine(self.intern_sym(s.as_scalar().unwrap_or(""))),
-                "has_character" => TriggerNode::HasCharacter(self.intern_sym(s.as_scalar().unwrap_or(""))),
+                "has_character" | "has_unit_leader" => TriggerNode::HasCharacter(self.intern_sym(s.as_scalar().unwrap_or(""))),
                 "has_trait" => TriggerNode::HasTrait(self.intern_sym(s.as_scalar().unwrap_or(""))),
                 "has_cosmetic_tag" => TriggerNode::HasCosmeticTag(self.intern_sym(s.as_scalar().unwrap_or(""))),
                 "has_intelligence_agency" => TriggerNode::HasIntelligenceAgency(s.as_bool().unwrap_or(true)),
@@ -1099,15 +1122,169 @@ impl CompilerCtx {
                     op: s.op,
                     val: s.as_f32().unwrap_or(0.0),
                 },
+                "political_power_daily" => TriggerNode::PoliticalPowerDaily(s.op, s.as_f32().unwrap_or(0.0)),
+                "fuel_ratio" => TriggerNode::FuelRatio(s.op, s.as_f32().unwrap_or(0.0)),
+                "longest_war_length" => TriggerNode::LongestWarLength(s.op, s.as_f32().unwrap_or(0.0)),
+                "has_bombing_war_support" => TriggerNode::WarSupportPenalty { kind: 0, op: s.op, val: s.as_f32().unwrap_or(0.0) },
+                "has_convoys_war_support" => TriggerNode::WarSupportPenalty { kind: 1, op: s.op, val: s.as_f32().unwrap_or(0.0) },
+                "has_casualties_war_support" => TriggerNode::WarSupportPenalty { kind: 2, op: s.op, val: s.as_f32().unwrap_or(0.0) },
+                "has_core_occupation_modifier" => {
+                    let mut tag = TagRef::From(1);
+                    let mut modifier = SYM_NONE;
+                    if let Some(kids) = s.as_block() {
+                        for k in kids {
+                            if k.key == "occupied_country_tag" {
+                                tag = self.parse_tag_ref(k.as_scalar().unwrap_or("FROM"));
+                            } else if k.key == "modifier" {
+                                modifier = self.intern_sym(k.as_scalar().unwrap_or(""));
+                            }
+                        }
+                    }
+                    TriggerNode::HasCoreOccupationModifier { tag, modifier }
+                }
+                "any_province_building_level" => {
+                    let mut building = BuildingKind::Bunker;
+                    let mut op = Op::Gt;
+                    let mut val = 0.0f32;
+                    if let Some(kids) = s.as_block() {
+                        for k in kids {
+                            if k.key == "building" {
+                                let nm = k.as_scalar().unwrap_or("bunker");
+                                let sym = self.intern_sym(nm);
+                                building = BuildingKind::parse(nm, sym);
+                            } else if k.key == "level" {
+                                op = k.op;
+                                val = k.as_f32().unwrap_or(0.0);
+                            }
+                        }
+                    }
+                    TriggerNode::AnyProvinceBuildingLevel { building, op, val }
+                }
+                "all_of_scopes" | "any_of_scopes" => {
+                    let is_all = kl == "all_of_scopes";
+                    let mut array_scope = None;
+                    let mut array_sym = SYM_NONE;
+                    let mut rest = Vec::new();
+                    if let Some(kids) = s.as_block() {
+                        for k in kids {
+                            if k.key == "array" {
+                                let raw = k.as_scalar().unwrap_or("");
+                                if let Some((lhs, rhs)) = raw.split_once('.') {
+                                    array_scope = Some(self.parse_tag_ref(lhs));
+                                    array_sym = self.intern_sym(rhs);
+                                } else {
+                                    array_sym = self.intern_sym(raw);
+                                }
+                            } else if k.key != "tooltip" {
+                                rest.push(k.clone());
+                            }
+                        }
+                    }
+                    TriggerNode::ScopeArrayQuantifier {
+                        is_all,
+                        array_scope,
+                        array_sym,
+                        body: self.compile_triggers(&rest),
+                    }
+                }
+                "custom_override_tooltip" => {
+                    let body = s
+                        .as_block()
+                        .map(|kids| {
+                            let filtered: Vec<Stmt> = kids.iter().filter(|k| k.key != "tooltip").cloned().collect();
+                            self.compile_triggers(&filtered)
+                        })
+                        .unwrap_or_default();
+                    if body.is_empty() { TriggerNode::CosmeticTrue } else { TriggerNode::And(body) }
+                }
+                "any_war_score" => TriggerNode::AnyWarScore(s.op, s.as_f32().unwrap_or(0.0)),
+                "war_length_with" => {
+                    let mut tag = TagRef::From(1);
+                    let mut op = Op::Gt;
+                    let mut months = 0.0f32;
+                    if let Some(kids) = s.as_block() {
+                        for k in kids {
+                            if k.key == "tag" { tag = self.parse_tag_ref(k.as_scalar().unwrap_or("FROM")); }
+                            if k.key == "months" { op = k.op; months = k.as_f32().unwrap_or(0.0); }
+                        }
+                    }
+                    TriggerNode::WarLengthWith { tag, op, months }
+                }
+                "casualties_inflicted_by" => {
+                    let mut opponent = TagRef::From(1);
+                    let mut op = Op::Gt;
+                    let mut thousands = 0.0f32;
+                    if let Some(kids) = s.as_block() {
+                        for k in kids {
+                            if k.key == "opponent" { opponent = self.parse_tag_ref(k.as_scalar().unwrap_or("FROM")); }
+                            if k.key == "thousands" { op = k.op; thousands = k.as_f32().unwrap_or(0.0); }
+                        }
+                    }
+                    TriggerNode::CasualtiesInflictedBy { opponent, op, thousands }
+                }
+                "can_be_country_leader" => TriggerNode::CanBeCountryLeader(self.intern_sym(s.as_scalar().unwrap_or(""))),
+                "has_legitimacy" => TriggerNode::HasLegitimacy(s.op, s.as_f32().unwrap_or(0.0)),
+                "is_hosting_exile" => TriggerNode::IsHostingExile(s.as_bool().unwrap_or(true)),
+                "original_research_slots" => TriggerNode::OriginalResearchSlots(s.op, s.as_f32().unwrap_or(0.0)),
+                "has_deployed_air_force_size" => {
+                    let mut role_filter = None;
+                    let mut op = Op::Ge;
+                    let mut size = 0.0f32;
+                    if let Some(kids) = s.as_block() {
+                        for k in kids {
+                            if k.key == "type" {
+                                role_filter = match k.as_scalar().unwrap_or("").to_ascii_lowercase().as_str() {
+                                    "fighter" | "interceptor" | "heavy_fighter" => Some(1),
+                                    "cas" | "naval_bomber" => Some(2),
+                                    "tactical_bomber" | "strategic_bomber" | "bomber" => Some(3),
+                                    _ => None,
+                                };
+                            }
+                            if k.key == "size" {
+                                op = k.op;
+                                size = k.as_f32().unwrap_or(0.0);
+                            }
+                        }
+                    } else {
+                        op = s.op;
+                        size = s.as_f32().unwrap_or(0.0);
+                    }
+                    TriggerNode::HasDeployedAirForceSize { role_filter, op, size }
+                }
+                "has_completed_goal" => TriggerNode::HasCompletedGoal(self.intern_sym(s.as_scalar().unwrap_or(""))),
+                "has_resources_in_collection" => {
+                    let mut res = 0u8;
+                    let mut op = Op::Gt;
+                    let mut amount = 0.0f32;
+                    if let Some(kids) = s.as_block() {
+                        for k in kids {
+                            if k.key == "resource" {
+                                if let Some(rk) = ResourceKind::parse(k.as_scalar().unwrap_or("")) {
+                                    res = rk as u8;
+                                }
+                            } else if k.key == "amount" {
+                                op = k.op;
+                                amount = k.as_f32().unwrap_or(0.0);
+                            }
+                        }
+                    }
+                    TriggerNode::HasResourcesInCollection { resource: res, op, amount }
+                }
+                "has_resources_rights" | "has_border_war_between"
+                | "collection_size" | "count_in_collection" | "has_naval_control"
+                | "has_scientist_level" | "is_spymaster" | "owns_any_state_of"
+                | "any_scientist" | "is_active_scientist" | "unlock_military_techs_researched_compare" => TriggerNode::Always(false),
                 "is_in_tech_sharing_group" | "num_planes_stationed_in_regions" | "agency_upgrade_number"
-                | "difficulty" | "has_deployed_air_force_size"
+                | "difficulty"
                 | "has_rule" | "is_embargoed_by" | "is_embargoing" | "core_resistance"
                 | "can_build_railway" | "has_template" | "ai_irrationality" | "any_character"
+                | "any_army_leader" | "any_navy_leader" | "any_unit_leader"
                 | "display_individual_scopes" | "has_country_leader_ideology" | "has_navy_size"
                 | "has_design_based_on"
-                | "any_collection_element" | "tooltip" | "custom_override_tooltip"
+                | "any_collection_element" | "tooltip"
                 | "is_character_slot" | "is_country_leader" | "is_hired_as_advisor"
-                | "is_field_marshal" | "is_army_leader" | "is_navy_leader" | "is_corps_commander" => TriggerNode::CosmeticTrue,
+                | "is_field_marshal" | "is_army_leader" | "is_navy_leader" | "is_corps_commander"
+                | "has_market_access_with" => TriggerNode::CosmeticTrue,
                 _ => TriggerNode::Unimplemented(self.intern_sym(raw_k)),
             };
             out.push(node);
@@ -1278,7 +1455,21 @@ impl CompilerCtx {
                 "random_neighbor_country" => self.compile_iter(EffIterKind::RandomNeighborCountry, s),
                 "every_allied_country" => self.compile_iter(EffIterKind::EveryAlliedCountry, s),
                 "every_enemy_country" => self.compile_iter(EffIterKind::EveryEnemyCountry, s),
+                "random_enemy_country" => {
+                    let mut n = self.compile_iter(EffIterKind::EveryEnemyCountry, s);
+                    if let EffectNode::Iterate { ref mut random_select, .. } = n {
+                        if *random_select == 0 { *random_select = 1; }
+                    }
+                    n
+                }
                 "every_subject_country" => self.compile_iter(EffIterKind::EverySubjectCountry, s),
+                "random_subject_country" => {
+                    let mut n = self.compile_iter(EffIterKind::EverySubjectCountry, s);
+                    if let EffectNode::Iterate { ref mut random_select, .. } = n {
+                        if *random_select == 0 { *random_select = 1; }
+                    }
+                    n
+                }
                 "every_country_with_original_tag" => {
                     let orig = s
                         .as_block()
@@ -1804,19 +1995,43 @@ impl CompilerCtx {
                 "activate_advisor" => EffectNode::ActivateAdvisor(self.intern_sym(s.as_scalar().unwrap_or(""))),
                 "deactivate_advisor" => EffectNode::DeactivateAdvisor(self.intern_sym(s.as_scalar().unwrap_or(""))),
                 "recruit_character" => EffectNode::RecruitCharacter(self.intern_sym(s.as_scalar().unwrap_or(""))),
+                "promote_character" => {
+                    let ch = if let Some(sv) = s.as_scalar() {
+                        self.intern_sym(sv)
+                    } else if let Some(kids) = s.as_block() {
+                        kids.iter()
+                            .find(|k| k.key == "character")
+                            .and_then(|k| k.as_scalar())
+                            .map(|sv| self.intern_sym(sv))
+                            .unwrap_or(SYM_NONE)
+                    } else {
+                        SYM_NONE
+                    };
+                    EffectNode::PromoteCharacter(ch)
+                }
                 "retire_character" => EffectNode::RetireCharacter(self.intern_sym(s.as_scalar().unwrap_or(""))),
                 "set_politics" => {
-                    let mut rp = IDEO_NEUTRALITY;
+                    let mut rp = None;
                     let mut elec = None;
+                    let mut last_e = None;
+                    let mut freq = None;
                     if let Some(kids) = s.as_block() {
                         for k in kids {
-                            if k.key == "ruling_party" {
-                                rp = parse_ideology(k.as_scalar().unwrap_or("")).unwrap_or(IDEO_NEUTRALITY);
+                            match k.key.as_str() {
+                                "ruling_party" => rp = parse_ideology(k.as_scalar().unwrap_or("")),
+                                "elections_allowed" => elec = k.as_bool(),
+                                "last_election" => last_e = k.as_scalar().and_then(GameDate::parse),
+                                "election_frequency" => freq = k.as_i64().map(|v| v.clamp(1, 240) as u16),
+                                _ => {}
                             }
-                            if k.key == "elections_allowed" { elec = k.as_bool(); }
                         }
                     }
-                    EffectNode::SetPolitics { ruling_party: rp, elections_allowed: elec }
+                    EffectNode::SetPolitics {
+                        ruling_party: rp,
+                        elections_allowed: elec,
+                        last_election: last_e,
+                        election_frequency: freq,
+                    }
                 }
                 "set_popularities" => {
                     let mut pop = [0.0f32; 4];
@@ -1842,7 +2057,11 @@ impl CompilerCtx {
                 }
                 "add_political_power" => EffectNode::AddPp(s.as_f32().unwrap_or(0.0)),
                 "add_stability" => EffectNode::AddStability(s.as_f32().unwrap_or(0.0)),
+                "set_stability" => EffectNode::SetStability(s.as_f32().unwrap_or(0.50).clamp(0.0, 1.0)),
                 "add_war_support" => EffectNode::AddWarSupport(s.as_f32().unwrap_or(0.0)),
+                "set_war_support" => EffectNode::SetWarSupport(s.as_f32().unwrap_or(0.50).clamp(0.0, 1.0)),
+                "set_research_slots" => EffectNode::SetResearchSlots(s.as_i64().unwrap_or(2).clamp(1, 6) as u8),
+                "set_convoys" => EffectNode::SetConvoys(s.as_i64().unwrap_or(0).max(0) as u32),
                 "add_command_power" => EffectNode::AddCp(s.as_f32().unwrap_or(0.0)),
                 "army_experience" => EffectNode::AddArmyXp(s.as_f32().unwrap_or(0.0)),
                 "navy_experience" => EffectNode::AddNavyXp(s.as_f32().unwrap_or(0.0)),
@@ -1863,8 +2082,22 @@ impl CompilerCtx {
                     EffectNode::AddEquipmentToStockpile { eq_type, amount, producer }
                 }
                 // Focus / Event / Decisions / Missions
-                "complete_national_focus" => EffectNode::CompleteNationalFocus(self.intern_sym(s.as_scalar().unwrap_or(""))),
-                "unlock_national_focus" => EffectNode::UnlockNationalFocus(self.intern_sym(s.as_scalar().unwrap_or(""))),
+                "complete_national_focus" => {
+                    let fid = s
+                        .as_block()
+                        .and_then(|k| k.iter().find(|x| x.key == "focus").and_then(|x| x.as_scalar()))
+                        .or_else(|| s.as_scalar())
+                        .unwrap_or("");
+                    EffectNode::CompleteNationalFocus(self.intern_sym(fid))
+                }
+                "unlock_national_focus" => {
+                    let fid = s
+                        .as_block()
+                        .and_then(|k| k.iter().find(|x| x.key == "focus").and_then(|x| x.as_scalar()))
+                        .or_else(|| s.as_scalar())
+                        .unwrap_or("");
+                    EffectNode::UnlockNationalFocus(self.intern_sym(fid))
+                }
                 "uncomplete_national_focus" => {
                     let fid = s
                         .as_block()
@@ -1873,13 +2106,23 @@ impl CompilerCtx {
                         .unwrap_or("");
                     EffectNode::UncompleteNationalFocus(self.intern_sym(fid))
                 }
+                "activate_shine_on_focus" => EffectNode::ActivateShineOnFocus(self.intern_sym(s.as_scalar().unwrap_or(""))),
+                "deactivate_shine_on_focus" => EffectNode::DeactivateShineOnFocus(self.intern_sym(s.as_scalar().unwrap_or(""))),
                 "load_focus_tree" => {
-                    let id = s
-                        .as_block()
-                        .and_then(|k| k.iter().find(|x| x.key == "tree").and_then(|x| x.as_scalar()))
-                        .or_else(|| s.as_scalar())
-                        .unwrap_or("");
-                    EffectNode::LoadFocusTree(self.intern_sym(id))
+                    let mut id = "";
+                    let mut keep_completed = false;
+                    if let Some(sv) = s.as_scalar() {
+                        id = sv;
+                    } else if let Some(kids) = s.as_block() {
+                        for k in kids {
+                            if k.key == "tree" { id = k.as_scalar().unwrap_or(""); }
+                            if k.key == "keep_completed" { keep_completed = k.as_bool().unwrap_or(false); }
+                        }
+                    }
+                    EffectNode::LoadFocusTree {
+                        tree: self.intern_sym(id),
+                        keep_completed,
+                    }
                 }
                 "country_event" | "news_event" | "state_event" | "unit_leader_event" => {
                     let kind = match kl.as_str() {
@@ -1889,18 +2132,18 @@ impl CompilerCtx {
                         _ => 0,
                     };
                     let mut id = SYM_NONE;
-                    let mut days = 0u16;
+                    let mut days = NumExpr::Const(0.0);
                     let mut hours = 0u16;
-                    let mut random_days = 0u16;
+                    let mut random_days = NumExpr::Const(0.0);
                     if let Some(sv) = s.as_scalar() {
                         id = self.intern_sym(sv);
                     } else if let Some(kids) = s.as_block() {
                         for k in kids {
                             match k.key.as_str() {
                                 "id" => id = self.intern_sym(k.as_scalar().unwrap_or("")),
-                                "days" => days = k.as_i64().unwrap_or(0).max(0) as u16,
+                                "days" => days = self.parse_num_expr(k.as_scalar().unwrap_or("0")),
                                 "hours" => hours = k.as_i64().unwrap_or(0).max(0) as u16,
-                                "random_days" => random_days = k.as_i64().unwrap_or(0).max(0) as u16,
+                                "random_days" => random_days = self.parse_num_expr(k.as_scalar().unwrap_or("0")),
                                 _ => {}
                             }
                         }
@@ -1997,17 +2240,17 @@ impl CompilerCtx {
                     if let Some(sv) = s.as_scalar() {
                         var = self.parse_var_ref(sv);
                     } else if let Some(kids) = s.as_block() {
-                        if kids.len() == 1 && !matches!(kids[0].key.as_str(), "var" | "value" | "min" | "max") {
-                            var = self.parse_var_ref(&kids[0].key);
-                            rhs = self.parse_num_expr(kids[0].as_scalar().unwrap_or("0"));
-                        } else {
-                            for k in kids {
-                                match k.key.as_str() {
-                                    "var" => var = self.parse_var_ref(k.as_scalar().unwrap_or("")),
-                                    "value" => rhs = self.parse_num_expr(k.as_scalar().unwrap_or("0")),
-                                    "min" => clamp_min = k.as_f32(),
-                                    "max" => clamp_max = k.as_f32(),
-                                    _ => {}
+                        for k in kids {
+                            match k.key.as_str() {
+                                "var" => var = self.parse_var_ref(k.as_scalar().unwrap_or("")),
+                                "value" => rhs = self.parse_num_expr(k.as_scalar().unwrap_or("0")),
+                                "min" => clamp_min = k.as_f32(),
+                                "max" => clamp_max = k.as_f32(),
+                                "tooltip" => {}
+                                _ => {
+                                    // Short form (with OR without `tooltip = ...`!): `add_to_variable = { GER_industrial_consumer_goods_factor = -0.05 tooltip = ... }`
+                                    var = self.parse_var_ref(&k.key);
+                                    rhs = self.parse_num_expr(k.as_scalar().unwrap_or("0"));
                                 }
                             }
                         }
@@ -2016,31 +2259,69 @@ impl CompilerCtx {
                 }
                 "clear_variable" => EffectNode::ClearVar(self.parse_var_ref(s.as_scalar().unwrap_or(""))),
                 "add_to_array" | "add_to_temp_array" => {
+                    let mut scope = None;
                     let mut array = SYM_NONE;
                     let mut val = NumExpr::Const(0.0);
-                    if let Some(kids) = s.as_block() {
-                        if kids.len() == 1 && kids[0].key != "array" {
-                            array = self.intern_sym(&kids[0].key);
-                            val = self.parse_num_expr(kids[0].as_scalar().unwrap_or("0"));
+                    let parse_arr = |this: &mut Self, raw: &str| -> (Option<TagRef>, SymId) {
+                        if let Some((lhs, rhs)) = raw.split_once('.') {
+                            (Some(this.parse_tag_ref(lhs)), this.intern_sym(rhs))
                         } else {
-                            for k in kids {
-                                if k.key == "array" { array = self.intern_sym(k.as_scalar().unwrap_or("")); }
-                                if k.key == "value" { val = self.parse_num_expr(k.as_scalar().unwrap_or("0")); }
+                            (None, this.intern_sym(raw))
+                        }
+                    };
+                    if let Some(kids) = s.as_block() {
+                        for k in kids {
+                            match k.key.as_str() {
+                                "array" => {
+                                    let (sc, ar) = parse_arr(self, k.as_scalar().unwrap_or(""));
+                                    scope = sc;
+                                    array = ar;
+                                }
+                                "value" => val = self.parse_num_expr(k.as_scalar().unwrap_or("0")),
+                                "index" | "tooltip" => {}
+                                _ => {
+                                    let (sc, ar) = parse_arr(self, &k.key);
+                                    scope = sc;
+                                    array = ar;
+                                    val = self.parse_num_expr(k.as_scalar().unwrap_or("0"));
+                                }
                             }
                         }
                     }
-                    EffectNode::AddToArray { array, val }
+                    EffectNode::AddToArray { scope, array, val }
                 }
                 "remove_from_array" => {
+                    let mut scope = None;
                     let mut array = SYM_NONE;
                     let mut val = NumExpr::Const(0.0);
                     if let Some(kids) = s.as_block() {
                         for k in kids {
-                            if k.key == "array" { array = self.intern_sym(k.as_scalar().unwrap_or("")); }
-                            if k.key == "value" { val = self.parse_num_expr(k.as_scalar().unwrap_or("0")); }
+                            match k.key.as_str() {
+                                "array" => {
+                                    let raw = k.as_scalar().unwrap_or("");
+                                    if let Some((lhs, rhs)) = raw.split_once('.') {
+                                        scope = Some(self.parse_tag_ref(lhs));
+                                        array = self.intern_sym(rhs);
+                                    } else {
+                                        array = self.intern_sym(raw);
+                                    }
+                                }
+                                "value" => val = self.parse_num_expr(k.as_scalar().unwrap_or("0")),
+                                "index" | "tooltip" => {}
+                                _ => {
+                                    let raw = k.key.as_str();
+                                    if let Some((lhs, rhs)) = raw.split_once('.') {
+                                        scope = Some(self.parse_tag_ref(lhs));
+                                        array = self.intern_sym(rhs);
+                                    } else {
+                                        array = self.intern_sym(raw);
+                                    }
+                                    val = self.parse_num_expr(k.as_scalar().unwrap_or("0"));
+                                }
+                            }
                         }
                     }
-                    EffectNode::RemoveFromArray { array, val }
+                    EffectNode::RemoveFromArray { scope, array, val }
                 }
                 "clear_array" => EffectNode::ClearArray(self.intern_sym(s.as_scalar().unwrap_or(""))),
                 // BoP
@@ -2268,11 +2549,16 @@ impl CompilerCtx {
                         .as_block()
                         .and_then(|k| k.iter().find(|x| x.key == "decision").and_then(|x| x.as_scalar()))
                         .unwrap_or("");
+                    let tgt = s
+                        .as_block()
+                        .and_then(|k| k.iter().find(|x| x.key == "target").and_then(|x| x.as_scalar()))
+                        .unwrap_or("FROM");
                     let sym = self.intern_sym(dec);
+                    let target = self.parse_tag_ref(tgt);
                     if kl == "activate_targeted_decision" {
-                        EffectNode::ActivateDecision(sym)
+                        EffectNode::ActivateTargetedDecision { target, decision: sym }
                     } else {
-                        EffectNode::RemoveDecision(sym)
+                        EffectNode::RemoveTargetedDecision { target, decision: sym }
                     }
                 }
                 "complete_special_project" => {
@@ -2285,23 +2571,124 @@ impl CompilerCtx {
                     EffectNode::CompleteSpecialProject(self.intern_sym(sp))
                 }
                 "set_sub_doctrine" => EffectNode::SetDoctrine(self.intern_sym(s.as_scalar().unwrap_or(""))),
+                "custom_override_tooltip" => {
+                    if let Some(kids) = s.as_block() {
+                        let filtered: Vec<Stmt> = kids.iter().filter(|k| k.key != "tooltip").cloned().collect();
+                        out.extend(self.compile_effects(&filtered));
+                        continue;
+                    }
+                    EffectNode::CosmeticNoOp
+                }
+                "create_dynamic_country" => {
+                    let mut original_tag = TagRef::This;
+                    let mut copy_tag = None;
+                    let mut reserve = false;
+                    let mut rest = Vec::new();
+                    if let Some(kids) = s.as_block() {
+                        for k in kids {
+                            if k.key == "original_tag" {
+                                original_tag = self.parse_tag_ref(k.as_scalar().unwrap_or("THIS"));
+                            } else if k.key == "copy_tag" {
+                                copy_tag = Some(self.parse_tag_ref(k.as_scalar().unwrap_or("THIS")));
+                            } else if k.key == "reserve_dynamic_country" {
+                                reserve = k.as_bool().unwrap_or(true);
+                            } else {
+                                rest.push(k.clone());
+                            }
+                        }
+                    }
+                    EffectNode::CreateDynamicCountry {
+                        original_tag,
+                        copy_tag,
+                        reserve,
+                        body: self.compile_effects(&rest),
+                    }
+                }
+                "add_civil_war_target" => EffectNode::AddCivilWarTarget(self.parse_tag_ref(s.as_scalar().unwrap_or("FROM"))),
+                "inherit_technology" => EffectNode::InheritTechnology(self.parse_tag_ref(s.as_scalar().unwrap_or("FROM"))),
+                "set_political_party" => {
+                    let mut ideo = IDEO_NEUTRALITY;
+                    let mut popularity = 0.0f32;
+                    if let Some(kids) = s.as_block() {
+                        for k in kids {
+                            if k.key == "ideology" { ideo = parse_ideology(k.as_scalar().unwrap_or("")).unwrap_or(IDEO_NEUTRALITY); }
+                            if k.key == "popularity" { popularity = k.as_f32().unwrap_or(0.0); }
+                        }
+                    }
+                    EffectNode::SetPoliticalParty { ideo, popularity }
+                }
+                "set_temp_variable_to_random" => {
+                    let mut var = SYM_NONE;
+                    let mut min = NumExpr::Const(0.0);
+                    let mut max = NumExpr::Const(1.0);
+                    if let Some(sv) = s.as_scalar() {
+                        var = self.intern_sym(sv);
+                    } else if let Some(kids) = s.as_block() {
+                        for k in kids {
+                            match k.key.as_str() {
+                                "var" => var = self.intern_sym(k.as_scalar().unwrap_or("")),
+                                "min" => min = self.parse_num_expr(k.as_scalar().unwrap_or("0")),
+                                "max" => max = self.parse_num_expr(k.as_scalar().unwrap_or("1")),
+                                _ => {}
+                            }
+                        }
+                    }
+                    EffectNode::SetTempVarRandom { var, min, max }
+                }
+                "clear_rule" | "delete_units" | "transfer_units_fraction" | "transfer_ship"
+                | "destroy_ships" | "add_province_modifier" | "remove_province_modifier"
+                | "teleport_railway_guns_to_deploy_province" | "create_field_marshal" | "name"
+                | "add_contested_owner" | "reserve_dynamic_country"
+                | "scoped_play_song" | "modify_tech_sharing_bonus" | "send_embargo"
+                | "remove_relation_rule_override" | "random_scientist" | "cancel_border_war" | "start_border_war"
+                | "add_faction_power_projection" | "add_faction_initiative" | "add_faction_influence_ratio"
+                | "set_faction_military_unlocked" | "set_faction_research_unlocked"
+                | "add_mastery" | "add_scientist_xp" | "every_faction_member" | "every_collection_element"
+                | "every_scientist" => EffectNode::CosmeticNoOp,
+                "add_country_leader_role" => {
+                    let mut ch = SYM_NONE;
+                    let mut promote = true;
+                    if let Some(kids) = s.as_block() {
+                        for k in kids {
+                            if k.key == "character" {
+                                ch = self.intern_sym(k.as_scalar().unwrap_or(""));
+                            } else if k.key == "promote_leader" {
+                                promote = k.as_bool().unwrap_or(true);
+                            }
+                        }
+                    }
+                    if promote && ch != SYM_NONE {
+                        EffectNode::PromoteCharacter(ch)
+                    } else {
+                        EffectNode::CosmeticNoOp
+                    }
+                }
+                "add_legitimacy" => EffectNode::AddLegitimacy(s.as_f32().unwrap_or(0.0)),
+                "add_resistance_target" => {
+                    let amt = s
+                        .as_block()
+                        .and_then(|k| k.iter().find(|x| x.key == "amount").and_then(|x| x.as_f32()))
+                        .or_else(|| s.as_f32())
+                        .unwrap_or(0.0);
+                    EffectNode::AddResistanceTarget(amt)
+                }
                 "start_resistance" => EffectNode::SetResistance(10.0),
                 "visible_when_empty" | "unlock_tactic"
                 | "every_navy_leader" | "random_navy_leader" | "set_occupation_law_where_available"
                 | "remove_country_leader_role" | "randomize_variable" | "reduce_focus_completion_cost"
                 | "set_state_category" | "swap_country_leader_traits" | "add_units_to_division_template"
                 | "clear_division_template_cap" | "construct_building_in_random_province"
-                | "create_corps_commander" | "create_ship" | "gain_xp" | "modify_building_resources"
+                | "create_corps_commander" | "create_navy_leader" | "create_ship" | "gain_xp" | "modify_building_resources"
                 | "remove_advisor_role" | "remove_unit_leader_role" | "retire_ideology_leader"
                 | "set_division_template_cap"
                 | "display_individual_scopes" | "swap_ruler_traits" | "add_equipment_production"
-                | "add_faction_initiative" | "add_relation_rule_override" | "random_country_division"
+                | "add_relation_rule_override" | "random_country_division"
                 | "set_fuel_ratio" | "activate_mission_tooltip" | "add_daily_mastery" | "meta_effect"
                 | "random_unit_leader" | "every_unit_leader" | "upgrade_intelligence_agency"
-                | "create_dynamic_country" | "every_military_industrial_organization"
-                | "add_cic" | "add_scientist_xp" | "delete_unit_template_and_units"
+                | "every_military_industrial_organization"
+                | "add_cic" | "delete_unit_template_and_units"
                 | "add_relation_modifier" | "give_resource_rights" | "give_market_access"
-                | "add_equipment_bonus" | "add_faction_goal" | "add_mastery"
+                | "add_equipment_bonus" | "add_faction_goal"
                 | "create_production_license" | "country_lock_all_division_template"
                 | "every_army_leader" | "random_army_leader" | "promote_leader"
                 | "set_can_be_fired_in_advisor_role" | "career_profile_step_missiolini"
@@ -2310,9 +2697,9 @@ impl CompilerCtx {
                 | "add_mastery_bonus" | "add_equipment_subsidy" | "remove_resource_rights"
                 | "division_template" | "set_rule" | "add_to_tech_sharing_group" | "add_ace"
                 | "add_trait" | "remove_trait" | "add_unit_leader_trait" | "remove_unit_leader_trait"
-                | "add_country_leader_trait" | "remove_country_leader_trait" | "add_country_leader_role"
+                | "add_country_leader_trait" | "remove_country_leader_trait"
                 | "add_advisor_role" | "add_corps_commander_role" | "add_field_marshal_role"
-                | "add_naval_commander_role" | "promote_character" | "demote_leader"
+                | "add_naval_commander_role" | "demote_leader"
                 | "set_nationality" | "add_skill_level" | "add_attack" | "add_defense"
                 | "add_planning" | "add_logistics" | "add_coordination" | "add_maneuver"
                 | "add_faction_goal_slot" | "every_operative" | "random_operative" | "every_character"
@@ -2327,7 +2714,6 @@ impl CompilerCtx {
                 | "set_character_name" | "set_country_leader_ideology"
                 | "set_country_leader_description" | "set_country_leader_portrait"
                 | "force_update_dynamic_modifier" | "starting_train_buffer" | "starting_truck_buffer"
-                | "set_convoys" | "set_research_slots" | "set_stability" | "set_war_support"
                 | "capital" | "oob" | "create_equipment_variant" => EffectNode::CosmeticNoOp,
                 _ => EffectNode::Unimplemented(self.intern_sym(raw_k)),
             };
@@ -2634,8 +3020,54 @@ pub fn compile_script_db(corpus: &LoadedCorpus) -> Result<CompiledScriptDb> {
         }
     }
 
-    // 2. Compile ALL `history/states/*.txt` (1936.1.1 ONLY — skip 1939 date blocks!)
+    // 2. Compile ALL `history/states/*.txt` (1936.1.1 ONLY — skip 1939 date blocks!) + Gotterdammerung Landmarks!
+    let mut landmark_defs: HashMap<String, (Vec<TagId>, Vec<ModEntry>)> = HashMap::new();
+    if let Ok(bldg_files) = corpus.vfs.list_dir("common/buildings", ".txt", &mut tmp_fid) {
+        for ent in &bldg_files {
+            if !ent.rel_path.contains("landmark") {
+                continue;
+            }
+            if let Ok(txt) = read_text_lossy(&ent.abs_path) {
+                let pf = parse_str(&txt, ent.file_id, Some(&corpus.global_consts));
+                for top in &pf.stmts {
+                    if top.key != "buildings" { continue; }
+                    if let Some(bs) = top.as_block() {
+                        for b in bs {
+                            if !b.key.starts_with("landmark_") { continue; }
+                            let Some(fields) = b.as_block() else { continue };
+                            let mut en_tags = Vec::new();
+                            let mut mods = Vec::new();
+                            for f in fields {
+                                if f.key == "country_modifiers" {
+                                    if let Some(cm) = f.as_block() {
+                                        for cmi in cm {
+                                            if cmi.key == "enable_for_controllers" {
+                                                if let Some(tk) = cmi.as_block() {
+                                                    for t in tk {
+                                                        en_tags.push(ctx.intern_tag(&t.key));
+                                                    }
+                                                }
+                                            } else if cmi.key == "modifiers" {
+                                                if let Some(mk) = cmi.as_block() {
+                                                    mods.extend(ctx.compile_mod_entries(mk));
+                                                }
+                                            }
+                                        }
+                                    }
+                                }
+                            }
+                            if !mods.is_empty() {
+                                landmark_defs.insert(b.key.clone(), (en_tags, mods));
+                            }
+                        }
+                    }
+                }
+            }
+        }
+    }
     let mut states: Vec<CompiledStateInit> = Vec::new();
+    let mut landmarks: Vec<CompiledLandmark> = Vec::new();
+    let mut state_landmark_names: Vec<(StateIdx, String)> = Vec::new();
     let mut mod_state_to_idx: HashMap<u32, StateIdx> = HashMap::new();
     let mut prov_to_state: HashMap<u32, StateIdx> = HashMap::new();
     let st_entries = corpus.vfs.list_dir("history/states", ".txt", &mut tmp_fid)?;
@@ -2659,6 +3091,7 @@ pub fn compile_script_db(corpus: &LoadedCorpus) -> Result<CompiledScriptDb> {
                 region_id: 0,
                 state_cat_sym: SYM_NONE,
                 demilitarized: false,
+                impassable: false,
                 infra: 1,
                 civ: 0,
                 mil: 0,
@@ -2675,11 +3108,13 @@ pub fn compile_script_db(corpus: &LoadedCorpus) -> Result<CompiledScriptDb> {
                 prov_coastal_bunkers: Vec::new(),
                 prov_naval_bases: Vec::new(),
             };
+            let mut st_landmarks: Vec<String> = Vec::new();
             for f in fields {
                 match f.key.as_str() {
                     "id" => st.mod_state_id = f.as_i64().unwrap_or(0) as u32,
                     "name" => st.name = f.as_scalar().unwrap_or("").to_string(),
                     "manpower" => st.manpower = f.as_i64().unwrap_or(0).max(0) as u32,
+                    "impassable" => st.impassable = f.as_bool().unwrap_or(false),
                     "state_category" => {
                         let cat = f.as_scalar().unwrap_or("rural");
                         st.max_slots = ctx.state_cat_slots.get(cat).copied().unwrap_or(2);
@@ -2768,6 +3203,9 @@ pub fn compile_script_db(corpus: &LoadedCorpus) -> Result<CompiledScriptDb> {
                                                                         "bunker" => st.prov_bunkers.push((pid, lv)),
                                                                         "coastal_bunker" => st.prov_coastal_bunkers.push((pid, lv)),
                                                                         "naval_base" => st.prov_naval_bases.push((pid, lv)),
+                                                                        k if k.starts_with("landmark_") => {
+                                                                            st_landmarks.push(k.to_string());
+                                                                        }
                                                                         _ => {}
                                                                     }
                                                                 }
@@ -2788,6 +3226,9 @@ pub fn compile_script_db(corpus: &LoadedCorpus) -> Result<CompiledScriptDb> {
             }
             if st.mod_state_id > 0 {
                 let sidx = states.len() as StateIdx;
+                for lnm in st_landmarks {
+                    state_landmark_names.push((sidx, lnm));
+                }
                 for &pid in &st.provinces {
                     prov_to_state.insert(pid, sidx);
                     if st.region_id == 0 {
@@ -2848,9 +3289,36 @@ pub fn compile_script_db(corpus: &LoadedCorpus) -> Result<CompiledScriptDb> {
         }
     }
 
-    // 4. Compile Ideas, Dynamic Modifiers, Characters (Advisor ideas!), BoP, Autonomy States
+    // 4. Compile Ideas, Dynamic Modifiers, Characters (Advisor ideas & Country Leaders!), BoP, Autonomy States
+    let mut sub_ideo_map: HashMap<String, u8> = HashMap::new();
+    for (idx, pf) in corpus.parsed.iter().enumerate() {
+        if corpus.file_categories[idx] != ScriptCategory::Ideologies {
+            continue;
+        }
+        for top in &pf.stmts {
+            if top.key != "ideologies" { continue; }
+            let Some(groups) = top.as_block() else { continue };
+            for grp in groups {
+                let Some(gid) = parse_ideology(&grp.key) else { continue };
+                sub_ideo_map.insert(grp.key.to_ascii_lowercase(), gid);
+                if let Some(gfields) = grp.as_block() {
+                    for gf in gfields {
+                        if gf.key == "types" {
+                            if let Some(types) = gf.as_block() {
+                                for t in types {
+                                    sub_ideo_map.insert(t.key.to_ascii_lowercase(), gid);
+                                }
+                            }
+                        }
+                    }
+                }
+            }
+        }
+    }
+
     let mut ideas: Vec<CompiledIdea> = Vec::new();
     let mut idea_sym_to_id: HashMap<SymId, IdeaId> = HashMap::new();
+    let mut char_leaders: HashMap<SymId, Vec<CompiledCharLeader>> = HashMap::new();
     let mut dyn_mods: Vec<CompiledDynMod> = Vec::new();
     let mut dyn_mod_sym_to_id: HashMap<SymId, DynModId> = HashMap::new();
     let mut bops: Vec<CompiledBop> = Vec::new();
@@ -2897,6 +3365,7 @@ pub fn compile_script_db(corpus: &LoadedCorpus) -> Result<CompiledScriptDb> {
                             let mut level = 0u8;
                             let mut is_default = false;
                             let mut allowed = Vec::new();
+                            let mut visible = Vec::new();
                             let mut available = Vec::new();
                             let mut cancel = Vec::new();
                             let mut modifier = Vec::new();
@@ -2912,6 +3381,7 @@ pub fn compile_script_db(corpus: &LoadedCorpus) -> Result<CompiledScriptDb> {
                                     "level" => level = f.as_i64().unwrap_or(0).clamp(0, 20) as u8,
                                     "default" => is_default = f.as_bool().unwrap_or(false),
                                     "allowed" => if let Some(k) = f.as_block() { allowed = ctx.compile_triggers(k); },
+                                    "visible" => if let Some(k) = f.as_block() { visible = ctx.compile_triggers(k); },
                                     "available" => if let Some(k) = f.as_block() { available = ctx.compile_triggers(k); },
                                     "cancel" => if let Some(k) = f.as_block() { cancel = ctx.compile_triggers(k); },
                                     "modifier" => if let Some(k) = f.as_block() { modifier.extend(ctx.compile_mod_entries(k)); },
@@ -2947,6 +3417,7 @@ pub fn compile_script_db(corpus: &LoadedCorpus) -> Result<CompiledScriptDb> {
                                 level,
                                 is_default,
                                 allowed,
+                                visible,
                                 available,
                                 cancel,
                                 modifier,
@@ -2967,14 +3438,50 @@ pub fn compile_script_db(corpus: &LoadedCorpus) -> Result<CompiledScriptDb> {
                     if top.key != "characters" { continue; }
                     let Some(chars) = top.as_block() else { continue };
                     for ch in chars {
+                        let ch_sym = ctx.intern_sym(&ch.key);
                         let Some(cfields) = ch.as_block() else { continue };
                         for cf in cfields {
+                            if cf.key == "country_leader" {
+                                if let Some(lf) = cf.as_block() {
+                                    let mut ideo = IDEO_NEUTRALITY;
+                                    let mut ltraits = Vec::new();
+                                    let mut lmods = Vec::new();
+                                    for f in lf {
+                                        match f.key.as_str() {
+                                            "ideology" => {
+                                                let s_raw = f.as_scalar().unwrap_or("").to_ascii_lowercase();
+                                                ideo = sub_ideo_map
+                                                    .get(&s_raw)
+                                                    .copied()
+                                                    .or_else(|| parse_ideology(&s_raw))
+                                                    .unwrap_or(IDEO_NEUTRALITY);
+                                            }
+                                            "traits" => if let Some(tk) = f.as_block() {
+                                                for tr in tk {
+                                                    ltraits.push(ctx.intern_sym(&tr.key));
+                                                    if let Some(tmods) = ctx.trait_mods.get(&tr.key) {
+                                                        lmods.extend(tmods.iter().cloned());
+                                                    }
+                                                }
+                                            },
+                                            _ => {}
+                                        }
+                                    }
+                                    char_leaders.entry(ch_sym).or_default().push(CompiledCharLeader {
+                                        ideo,
+                                        traits: ltraits,
+                                        modifier: lmods,
+                                    });
+                                }
+                                continue;
+                            }
                             if cf.key != "advisor" { continue; }
                             let Some(af) = cf.as_block() else { continue };
                             let mut idea_token = String::new();
                             let mut slot = IdeaSlot::PoliticalAdvisor;
                             let mut cost_pp = 150.0f32;
                             let mut allowed = Vec::new();
+                            let mut visible = Vec::new();
                             let mut available = Vec::new();
                             let mut modifier = Vec::new();
                             let mut traits = Vec::new();
@@ -2994,6 +3501,7 @@ pub fn compile_script_db(corpus: &LoadedCorpus) -> Result<CompiledScriptDb> {
                                     }
                                     "cost" => cost_pp = f.as_f32().unwrap_or(150.0),
                                     "allowed" => if let Some(k) = f.as_block() { allowed = ctx.compile_triggers(k); },
+                                    "visible" => if let Some(k) = f.as_block() { visible = ctx.compile_triggers(k); },
                                     "available" => if let Some(k) = f.as_block() { available = ctx.compile_triggers(k); },
                                     "modifier" => if let Some(k) = f.as_block() { modifier.extend(ctx.compile_mod_entries(k)); },
                                     "traits" => if let Some(tk) = f.as_block() {
@@ -3009,6 +3517,9 @@ pub fn compile_script_db(corpus: &LoadedCorpus) -> Result<CompiledScriptDb> {
                                 }
                             }
                             if !idea_token.is_empty() {
+                                // Exact HOI4 character advisor ownership rule: a country can ONLY hire a character's
+                                // advisor role if it currently has that character recruited (`HasCharacter(ch_sym)`)!
+                                available.push(TriggerNode::HasCharacter(ch_sym));
                                 let sym = ctx.intern_sym(&idea_token);
                                 if !idea_sym_to_id.contains_key(&sym) {
                                     let ir_feat = summarize_effects_ir_feat(&[], &modifier, cost_pp, &ctx.symbols);
@@ -3024,6 +3535,7 @@ pub fn compile_script_db(corpus: &LoadedCorpus) -> Result<CompiledScriptDb> {
                                         level: 0,
                                         is_default: false,
                                         allowed,
+                                        visible,
                                         available,
                                         cancel: Vec::new(),
                                         modifier,
@@ -3258,15 +3770,21 @@ pub fn compile_script_db(corpus: &LoadedCorpus) -> Result<CompiledScriptDb> {
         for st in &pf.stmts {
             let Some(fields) = st.as_block() else { continue };
             let sym = ctx.intern_sym(&st.key);
+            let mut priority = 0i16;
             let mut allowed = Vec::new();
             let mut visible = Vec::new();
             for f in fields {
+                if f.key == "priority" {
+                    if let Some(v) = f.as_i64() {
+                        priority = v.clamp(-1000, 1000) as i16;
+                    }
+                }
                 if f.key == "allowed" { if let Some(k) = f.as_block() { allowed = ctx.compile_triggers(k); } }
                 if f.key == "visible" { if let Some(k) = f.as_block() { visible = ctx.compile_triggers(k); } }
             }
             let id = decision_cats.len() as DecCatId;
             dec_cat_sym_to_id.insert(sym, id);
-            decision_cats.push(CompiledDecCat { id, sym, allowed, visible });
+            decision_cats.push(CompiledDecCat { id, sym, priority, allowed, visible });
         }
     }
     let mut decisions: Vec<CompiledDecision> = Vec::new();
@@ -3283,6 +3801,7 @@ pub fn compile_script_db(corpus: &LoadedCorpus) -> Result<CompiledScriptDb> {
                 decision_cats.push(CompiledDecCat {
                     id,
                     sym: csym,
+                    priority: 0,
                     allowed: Vec::new(),
                     visible: Vec::new(),
                 });
@@ -3292,12 +3811,24 @@ pub fn compile_script_db(corpus: &LoadedCorpus) -> Result<CompiledScriptDb> {
                 let Some(fields) = dec.as_block() else { continue };
                 let sym = ctx.intern_sym(&dec.key);
                 let mut cost_pp = 0.0f32;
+                let mut cost_pp_var: Option<VarRef> = None;
                 let mut days_remove = 0u16;
+                let mut days_remove_var: Option<VarRef> = None;
                 let mut days_re_enable = 0u16;
+                let mut days_re_enable_var: Option<VarRef> = None;
                 let mut days_mission_timeout = 0u16;
+                let mut days_mission_timeout_var: Option<VarRef> = None;
                 let mut selectable_mission = false;
+                let mut cancel_if_not_visible = false;
                 let mut is_good = false;
                 let mut fire_only_once = false;
+                let mut fire_only_once_set = false;
+                let mut is_targeted = false;
+                let mut target_non_existing = false;
+                let mut target_array: Option<(Option<TagRef>, SymId)> = None;
+                let mut targets = Vec::new();
+                let mut target_root_trigger = Vec::new();
+                let mut target_trigger = Vec::new();
                 let mut allowed = Vec::new();
                 let mut visible = Vec::new();
                 let mut available = Vec::new();
@@ -3308,19 +3839,78 @@ pub fn compile_script_db(corpus: &LoadedCorpus) -> Result<CompiledScriptDb> {
                 let mut timeout_effect = Vec::new();
                 let mut cancel_effect = Vec::new();
                 let mut modifier = Vec::new();
-                let mut ai_will_do = WeightIr { base: 1.0, modifiers: Vec::new() };
+                // Exact HOI4 engine rule: decisions WITHOUT an explicit `ai_will_do` block default to `0.0` (never taken by AI!)
+                let mut ai_will_do = WeightIr { base: 0.0, modifiers: Vec::new() };
                 for f in fields {
                     match f.key.as_str() {
-                        "cost" => cost_pp = f.as_f32().unwrap_or(0.0),
-                        "days_remove" => days_remove = f.as_i64().unwrap_or(0).max(0) as u16,
-                        "days_re_enable" => days_re_enable = f.as_i64().unwrap_or(0).max(0) as u16,
-                        "days_mission_timeout" => days_mission_timeout = f.as_i64().unwrap_or(0).max(0) as u16,
+                        "cost" => {
+                            if let Some(v) = f.as_f32() {
+                                cost_pp = v;
+                            } else if let Some(sv) = f.as_scalar() {
+                                cost_pp_var = Some(ctx.parse_var_ref(sv));
+                            }
+                        }
+                        "ai_hint_pp_cost" => if cost_pp <= 0.0 && cost_pp_var.is_none() { cost_pp = f.as_f32().unwrap_or(0.0); },
+                        "days_remove" => {
+                            if let Some(v) = f.as_i64() {
+                                days_remove = v.max(0) as u16;
+                            } else if let Some(sv) = f.as_scalar() {
+                                days_remove_var = Some(ctx.parse_var_ref(sv));
+                            }
+                        }
+                        "days_re_enable" => {
+                            if let Some(v) = f.as_i64() {
+                                days_re_enable = v.max(0) as u16;
+                            } else if let Some(sv) = f.as_scalar() {
+                                days_re_enable_var = Some(ctx.parse_var_ref(sv));
+                            }
+                        }
+                        "days_mission_timeout" => {
+                            if let Some(v) = f.as_i64() {
+                                days_mission_timeout = v.max(0) as u16;
+                            } else if let Some(sv) = f.as_scalar() {
+                                days_mission_timeout_var = Some(ctx.parse_var_ref(sv));
+                            }
+                        }
                         "selectable_mission" => selectable_mission = f.as_bool().unwrap_or(false),
+                        "cancel_if_not_visible" => cancel_if_not_visible = f.as_bool().unwrap_or(false),
                         "is_good" => is_good = f.as_bool().unwrap_or(false),
-                        "fire_only_once" => fire_only_once = f.as_bool().unwrap_or(false),
+                        "fire_only_once" => {
+                            fire_only_once = f.as_bool().unwrap_or(false);
+                            fire_only_once_set = true;
+                        }
+                        "target_non_existing" => target_non_existing = f.as_bool().unwrap_or(false),
+                        "targets" => if let Some(k) = f.as_block() {
+                            is_targeted = true;
+                            for tk in k {
+                                let raw = tk.as_scalar().unwrap_or(&tk.key);
+                                if !raw.is_empty() {
+                                    targets.push(ctx.parse_tag_ref(raw));
+                                }
+                            }
+                        },
+                        "target_array" => {
+                            is_targeted = true;
+                            if let Some(raw) = f.as_scalar() {
+                                if let Some((lhs, rhs)) = raw.split_once('.') {
+                                    target_array = Some((Some(ctx.parse_tag_ref(lhs)), ctx.intern_sym(rhs)));
+                                } else {
+                                    target_array = Some((None, ctx.intern_sym(raw)));
+                                }
+                            }
+                        }
+                        "target_root_trigger" => if let Some(k) = f.as_block() {
+                            is_targeted = true;
+                            target_root_trigger = ctx.compile_triggers(k);
+                        },
+                        "target_trigger" => if let Some(k) = f.as_block() {
+                            is_targeted = true;
+                            target_trigger = ctx.compile_triggers(k);
+                        },
                         "allowed" => if let Some(k) = f.as_block() { allowed = ctx.compile_triggers(k); },
                         "visible" => if let Some(k) = f.as_block() { visible = ctx.compile_triggers(k); },
-                        "available" => if let Some(k) = f.as_block() { available = ctx.compile_triggers(k); },
+                        "available" => if let Some(k) = f.as_block() { available.extend(ctx.compile_triggers(k)); },
+                        "custom_cost_trigger" => if let Some(k) = f.as_block() { available.extend(ctx.compile_triggers(k)); },
                         "activation" => if let Some(k) = f.as_block() { activation = ctx.compile_triggers(k); },
                         "cancel_trigger" => if let Some(k) = f.as_block() { cancel_trigger = ctx.compile_triggers(k); },
                         "complete_effect" => if let Some(k) = f.as_block() { complete_effect = ctx.compile_effects(k); },
@@ -3332,7 +3922,19 @@ pub fn compile_script_db(corpus: &LoadedCorpus) -> Result<CompiledScriptDb> {
                         _ => {}
                     }
                 }
-                let is_mission = days_mission_timeout > 0 || !activation.is_empty();
+                let is_mission = days_mission_timeout > 0 || days_mission_timeout_var.is_some() || !activation.is_empty();
+                // Exact HOI4 decision rule: non-mission, non-targeted decisions with NO `days_remove`, NO `days_re_enable`,
+                // and NO explicit `fire_only_once = no` are one-shot (prevents e.g. `macdonald_proposal` spamming `-0.05` stab 17x!).
+                if !fire_only_once_set
+                    && days_remove == 0
+                    && days_remove_var.is_none()
+                    && days_re_enable == 0
+                    && days_re_enable_var.is_none()
+                    && !is_mission
+                    && !is_targeted
+                {
+                    fire_only_once = true;
+                }
                 let ir_feat = summarize_effects_ir_feat(&complete_effect, &modifier, cost_pp, &ctx.symbols);
                 let id = decisions.len() as DecisionId;
                 decision_sym_to_id.insert(sym, id);
@@ -3342,13 +3944,24 @@ pub fn compile_script_db(corpus: &LoadedCorpus) -> Result<CompiledScriptDb> {
                     name: dec.key.clone(),
                     cat_id,
                     cost_pp,
+                    cost_pp_var,
                     days_remove,
+                    days_remove_var,
                     days_re_enable,
+                    days_re_enable_var,
                     days_mission_timeout,
+                    days_mission_timeout_var,
                     is_mission,
                     selectable_mission,
+                    cancel_if_not_visible,
                     is_good,
                     fire_only_once,
+                    is_targeted,
+                    target_non_existing,
+                    target_array,
+                    targets,
+                    target_root_trigger,
+                    target_trigger,
                     allowed,
                     visible,
                     available,
@@ -3430,6 +4043,11 @@ pub fn compile_script_db(corpus: &LoadedCorpus) -> Result<CompiledScriptDb> {
                         }
                     }
                     if !name.is_empty() {
+                        // Exact HOI4 engine rule: non-`is_triggered_only` events with a `trigger` and NO explicit
+                        // `mean_time_to_happen` block default to MTTH = 1 day (e.g., `AUS_political_events.3` & `.102`)!
+                        if !is_triggered_only && !trigger.is_empty() && mtth_days <= 0.0 {
+                            mtth_days = 1.0;
+                        }
                         let sym = ctx.intern_sym(&name);
                         let id = events.len() as EventId;
                         event_sym_to_id.insert(sym, id);
@@ -3464,12 +4082,15 @@ pub fn compile_script_db(corpus: &LoadedCorpus) -> Result<CompiledScriptDb> {
                                 }
                             } else if f.key == "random_events" {
                                 if let Some(k) = f.as_block() {
+                                    let mut grp = Vec::new();
                                     for r in k {
                                         if let (Ok(w), Some(ev)) = (r.key.parse::<u32>(), r.as_scalar()) {
-                                            if ev != "0" {
-                                                entry.random_events.push((w, ctx.intern_sym(ev)));
-                                            }
+                                            let sym = if ev == "0" { SYM_NONE } else { ctx.intern_sym(ev) };
+                                            grp.push((w, sym));
                                         }
+                                    }
+                                    if !grp.is_empty() {
+                                        entry.random_event_groups.push(grp);
                                     }
                                 }
                             }
@@ -3609,6 +4230,7 @@ pub fn compile_script_db(corpus: &LoadedCorpus) -> Result<CompiledScriptDb> {
             stability: 0.50,
             war_support: 0.50,
             convoys: 0,
+            starting_train_buffer: 0.0,
             oob: None,
             air_oob: None,
             naval_oob: None,
@@ -3616,7 +4238,13 @@ pub fn compile_script_db(corpus: &LoadedCorpus) -> Result<CompiledScriptDb> {
         };
         let mut eff_stmts = Vec::new();
         for s in &pf.stmts {
-            // Skip `1939.1.1 = { ... }` or any post-1936 date block!
+            // Unwrap `1936.1.1 = { ... }` if present; strictly skip post-1936 date blocks (`1939.1.1` etc.)!
+            if s.key == "1936.1.1" {
+                if let Some(kids) = s.as_block() {
+                    eff_stmts.extend(kids.iter().cloned());
+                }
+                continue;
+            }
             if s.key.starts_with("193") || s.key.starts_with("194") {
                 continue;
             }
@@ -3626,6 +4254,7 @@ pub fn compile_script_db(corpus: &LoadedCorpus) -> Result<CompiledScriptDb> {
                 "set_stability" => hist.stability = s.as_f32().unwrap_or(0.50).clamp(0.0, 1.0),
                 "set_war_support" => hist.war_support = s.as_f32().unwrap_or(0.50).clamp(0.0, 1.0),
                 "set_convoys" => hist.convoys = s.as_i64().unwrap_or(0).max(0) as u32,
+                "starting_train_buffer" => hist.starting_train_buffer = s.as_f32().unwrap_or(0.0).max(0.0),
                 "oob" | "set_oob" => hist.oob = Some(ctx.intern_sym(s.as_scalar().unwrap_or(""))),
                 "set_air_oob" => hist.air_oob = Some(ctx.intern_sym(s.as_scalar().unwrap_or(""))),
                 "set_naval_oob" => hist.naval_oob = Some(ctx.intern_sym(s.as_scalar().unwrap_or(""))),
@@ -3702,7 +4331,9 @@ pub fn compile_script_db(corpus: &LoadedCorpus) -> Result<CompiledScriptDb> {
                                                 } else if t.key == "ship" {
                                                     if let Some(sf) = t.as_block() {
                                                         for s in sf {
-                                                            if s.key == "definition" {
+                                                            if s.key == "pride_of_the_fleet" && s.as_bool() == Some(true) {
+                                                                oob.has_pride_of_the_fleet = true;
+                                                            } else if s.key == "definition" {
                                                                 let hc = match s.as_scalar().unwrap_or("") {
                                                                     "destroyer" => 0,
                                                                     "light_cruiser" => 1,
@@ -3712,6 +4343,10 @@ pub fn compile_script_db(corpus: &LoadedCorpus) -> Result<CompiledScriptDb> {
                                                                     "carrier" => 5,
                                                                     _ => 0,
                                                                 };
+                                                                // Exact HOI4 MtG rule: any nation starting with a capital ship (CA/BB/BC/CV) auto-assigns a Pride of the Fleet if none is explicitly marked!
+                                                                if hc == 2 || hc == 3 || hc == 5 {
+                                                                    oob.has_pride_of_the_fleet = true;
+                                                                }
                                                                 counts[hc] = counts[hc].saturating_add(1);
                                                             }
                                                         }
@@ -3765,9 +4400,191 @@ pub fn compile_script_db(corpus: &LoadedCorpus) -> Result<CompiledScriptDb> {
 
     let enabled_dlcs: Vec<SymId> = FULL_STEAM_DLCS.iter().map(|d| ctx.intern_sym(d)).collect();
 
+    // Compile dynamic `common/country_tag_aliases/*.txt` (`SPA`, `SPD`, `SPB`, `SPC`, `VIC`, `SOU`, `RSI`, `RDS`, `FGR`, ...)
+    let mut tag_aliases: HashMap<TagId, CompiledTagAlias> = HashMap::new();
+    for (idx, pf) in corpus.parsed.iter().enumerate() {
+        if corpus.file_categories[idx] != ScriptCategory::CountryTagAliases {
+            continue;
+        }
+        for st in &pf.stmts {
+            let Some(fields) = st.as_block() else { continue };
+            let alias_tag = ctx.intern_tag(&st.key);
+            let mut original_tag = None;
+            let mut var_ref = None;
+            let mut flag_any = Vec::new();
+            let mut cosmetic_tag = None;
+            let mut focus_tree_sym = None;
+            let mut ruling_party = None;
+            let mut fallback = None;
+            fn collect_alias_fields(
+                ctx: &mut CompilerCtx,
+                stmts: &[Stmt],
+                original_tag: &mut Option<TagId>,
+                var_ref: &mut Option<VarRef>,
+                flag_any: &mut Vec<SymId>,
+                cosmetic_tag: &mut Option<SymId>,
+                focus_tree_sym: &mut Option<SymId>,
+                ruling_party: &mut Option<u8>,
+                fallback: &mut Option<TagId>,
+            ) {
+                for f in stmts {
+                    match f.key.to_ascii_lowercase().as_str() {
+                        "original_tag" => {
+                            if let Some(sv) = f.as_scalar() {
+                                *original_tag = Some(ctx.intern_tag(sv));
+                            }
+                        }
+                        "variable" => {
+                            if let Some(sv) = f.as_scalar() {
+                                *var_ref = Some(ctx.parse_var_ref(sv));
+                            }
+                        }
+                        "has_country_flag" => {
+                            if let Some(sv) = f.as_scalar() {
+                                flag_any.push(ctx.intern_sym(sv));
+                            }
+                        }
+                        "has_cosmetic_tag" => {
+                            if let Some(sv) = f.as_scalar() {
+                                *cosmetic_tag = Some(ctx.intern_sym(sv));
+                            }
+                        }
+                        "has_focus_tree" => {
+                            if let Some(sv) = f.as_scalar() {
+                                *focus_tree_sym = Some(ctx.intern_sym(sv));
+                            }
+                        }
+                        "has_government" => {
+                            if let Some(sv) = f.as_scalar() {
+                                *ruling_party = parse_ideology(sv);
+                            }
+                        }
+                        "fallback" => {
+                            if let Some(sv) = f.as_scalar() {
+                                *fallback = Some(ctx.intern_tag(sv));
+                            }
+                        }
+                        "or" | "and" => {
+                            if let Some(kids) = f.as_block() {
+                                collect_alias_fields(ctx, kids, original_tag, var_ref, flag_any, cosmetic_tag, focus_tree_sym, ruling_party, fallback);
+                            }
+                        }
+                        _ => {}
+                    }
+                }
+            }
+            collect_alias_fields(
+                &mut ctx,
+                fields,
+                &mut original_tag,
+                &mut var_ref,
+                &mut flag_any,
+                &mut cosmetic_tag,
+                &mut focus_tree_sym,
+                &mut ruling_party,
+                &mut fallback,
+            );
+            tag_aliases.insert(
+                alias_tag,
+                CompiledTagAlias {
+                    alias_tag,
+                    original_tag,
+                    var_ref,
+                    flag_any,
+                    cosmetic_tag,
+                    focus_tree_sym,
+                    ruling_party,
+                    fallback,
+                },
+            );
+        }
+    }
+
+    for (sidx, lnm) in state_landmark_names {
+        if let Some((en_tags, mods)) = landmark_defs.get(&lnm) {
+            let sym = ctx.intern_sym(&lnm);
+            landmarks.push(CompiledLandmark {
+                sym,
+                state_idx: sidx,
+                enable_for_controllers: en_tags.clone(),
+                modifier: mods.clone(),
+            });
+        }
+    }
+
+    // Compile HOI4 v1.20.1 Faction Templates (`goals = { ... }`) & Faction Goals (`common/factions/goals/*.txt`)!
+    let mut faction_template_goals: HashMap<SymId, Vec<SymId>> = HashMap::new();
+    let mut faction_goals: Vec<CompiledFactionGoal> = Vec::new();
+    for (idx, pf) in corpus.parsed.iter().enumerate() {
+        match corpus.file_categories[idx] {
+            ScriptCategory::Factions => {
+                for st in &pf.stmts {
+                    let Some(fields) = st.as_block() else { continue };
+                    let tsym = ctx.intern_sym(&st.key);
+                    let mut name_sym: Option<SymId> = None;
+                    let mut goals: Vec<SymId> = Vec::new();
+                    for f in fields {
+                        if f.key == "name" {
+                            if let Some(sv) = f.as_scalar() {
+                                name_sym = Some(ctx.intern_sym(sv));
+                            }
+                        } else if f.key == "goals" {
+                            if let Some(gk) = f.as_block() {
+                                for g in gk {
+                                    let raw = g.as_scalar().unwrap_or(&g.key);
+                                    if !raw.is_empty() {
+                                        goals.push(ctx.intern_sym(raw));
+                                    }
+                                }
+                            }
+                        }
+                    }
+                    if !goals.is_empty() {
+                        faction_template_goals.insert(tsym, goals.clone());
+                        if let Some(ns) = name_sym {
+                            faction_template_goals.entry(ns).or_insert(goals);
+                        }
+                    }
+                }
+            }
+            ScriptCategory::FactionGoals => {
+                for st in &pf.stmts {
+                    let Some(fields) = st.as_block() else { continue };
+                    let gsym = ctx.intern_sym(&st.key);
+                    let mut visible = Vec::new();
+                    let mut cancel = Vec::new();
+                    let mut completed = Vec::new();
+                    let mut complete_effect = Vec::new();
+                    for f in fields {
+                        match f.key.as_str() {
+                            "visible" => if let Some(k) = f.as_block() { visible = ctx.compile_triggers(k); },
+                            "cancel" => if let Some(k) = f.as_block() { cancel = ctx.compile_triggers(k); },
+                            "completed" => if let Some(k) = f.as_block() { completed = ctx.compile_triggers(k); },
+                            "complete_effect" => if let Some(k) = f.as_block() { complete_effect = ctx.compile_effects(k); },
+                            _ => {}
+                        }
+                    }
+                    if !completed.is_empty() && !complete_effect.is_empty() {
+                        faction_goals.push(CompiledFactionGoal {
+                            sym: gsym,
+                            name: st.key.clone(),
+                            visible,
+                            cancel,
+                            completed,
+                            complete_effect,
+                        });
+                    }
+                }
+            }
+            _ => {}
+        }
+    }
+
     Ok(CompiledScriptDb {
         tags: ctx.tags,
         tag_to_id: ctx.tag_to_id,
+        tag_aliases,
+        landmarks,
         symbols: ctx.symbols,
         sym_to_id: ctx.sym_to_id,
         states,
@@ -3795,8 +4612,11 @@ pub fn compile_script_db(corpus: &LoadedCorpus) -> Result<CompiledScriptDb> {
         autonomy_sym_to_id,
         country_histories,
         oobs,
+        char_leaders,
         prov_to_state,
         enabled_dlcs,
+        faction_goals,
+        faction_template_goals,
     })
 }
 
@@ -3808,6 +4628,7 @@ fn compile_single_focus(
 ) -> Option<CompiledFocus> {
     let mut name = String::new();
     let mut cost_weeks = 10.0f32;
+    let mut available_if_capitulated = false;
     let mut x = 0i16;
     let mut y = 0i16;
     let mut prereq_groups: Vec<Vec<SymId>> = Vec::new();
@@ -3819,11 +4640,13 @@ fn compile_single_focus(
     let mut select_effect = Vec::new();
     let mut completion_reward = Vec::new();
     let mut ai_will_do = WeightIr { base: 1.0, modifiers: Vec::new() };
+    let mut historical_ai = Vec::new();
 
     for f in fields {
         match f.key.as_str() {
             "id" => name = f.as_scalar().unwrap_or("").to_string(),
             "cost" => cost_weeks = f.as_f32().unwrap_or(10.0),
+            "available_if_capitulated" => available_if_capitulated = f.as_bool().unwrap_or(false),
             "x" => x = f.as_i64().unwrap_or(0) as i16,
             "y" => y = f.as_i64().unwrap_or(0) as i16,
             "prerequisite" => if let Some(pk) = f.as_block() {
@@ -3855,6 +4678,7 @@ fn compile_single_focus(
             "select_effect" => if let Some(k) = f.as_block() { select_effect = ctx.compile_effects(k); },
             "completion_reward" => if let Some(k) = f.as_block() { completion_reward = ctx.compile_effects(k); },
             "ai_will_do" => if let Some(k) = f.as_block() { ai_will_do = ctx.compile_weight(k, 1.0); },
+            "historical_ai" => if let Some(k) = f.as_block() { historical_ai = ctx.compile_triggers(k); },
             _ => {}
         }
     }
@@ -3870,6 +4694,7 @@ fn compile_single_focus(
         name,
         tree_id,
         cost_days,
+        available_if_capitulated,
         x,
         y,
         prereq_groups,
@@ -3881,6 +4706,7 @@ fn compile_single_focus(
         select_effect,
         completion_reward,
         ai_will_do,
+        historical_ai,
         ir_feat,
     })
 }

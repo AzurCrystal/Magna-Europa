@@ -5,7 +5,7 @@ use crate::designer::{EQ_TRAIN, EQ_TRUCK};
 use crate::SimState;
 use me_core::*;
 use rand::Rng;
-use std::collections::HashMap;
+use std::collections::BTreeMap;
 
 /// Active air wing instance inside `SimState`.
 #[derive(Debug, Clone)]
@@ -185,7 +185,7 @@ pub fn auto_retarget_air_wings(state: &mut SimState) {
     }
 
     // Score each region per coalition by active combat intensity + hostile frontline density!
-    let mut combat_score: HashMap<u16, Vec<f32>> = HashMap::new();
+    let mut combat_score: BTreeMap<u16, Vec<f32>> = BTreeMap::new();
     for c in &state.combats {
         let ri = state.scenario.provinces[c.defender_prov as usize].region_local_id as usize;
         let intensity = 10.0 + (c.attacker_count as f32 + c.defender_count as f32);
@@ -366,9 +366,9 @@ pub fn resolve_air_4h_tick(state: &mut SimState, is_night: bool) {
     let n_slots = state.slot_to_tag.len();
     let mut am_slot = vec![crate::grand_systems::DerivedAirMods::default(); n_slots];
     let mut sp_air_slot = vec![1.0f32; n_slots];
-    let mut coal_radar: HashMap<u16, f32> = HashMap::new();
-    let mut coal_aa: HashMap<u16, f32> = HashMap::new();
-    let mut coal_mag: HashMap<u16, bool> = HashMap::new();
+    let mut coal_radar: BTreeMap<u16, f32> = BTreeMap::new();
+    let mut coal_aa: BTreeMap<u16, f32> = BTreeMap::new();
+    let mut coal_mag: BTreeMap<u16, bool> = BTreeMap::new();
 
     for si in 0..n_slots {
         let tid = state.slot_to_tag[si];
@@ -402,7 +402,7 @@ pub fn resolve_air_4h_tick(state: &mut SimState, is_night: bool) {
     }
 
     // Dominant target nation per (region, coalition) for Logistics/Strategic bombing
-    let mut reg_coal_lead_tag: Vec<HashMap<u16, (TagId, u16)>> = vec![HashMap::new(); n_reg];
+    let mut reg_coal_lead_tag: Vec<BTreeMap<u16, (TagId, u16)>> = vec![BTreeMap::new(); n_reg];
     for (pid, p) in sc.provinces.iter().enumerate() {
         let ctrl = state.controllers[pid];
         if ctrl == TAG_NONE || !state.script.is_at_war(ctrl) {

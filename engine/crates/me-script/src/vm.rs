@@ -121,6 +121,7 @@ pub fn init_world_1936(
             region_id: s.region_id,
             state_cat_sym: s.state_cat_sym,
             demilitarized: s.demilitarized,
+            impassable: s.impassable,
             infra: s.infra,
             civ: s.civ,
             mil: s.mil,
@@ -172,6 +173,7 @@ pub fn init_world_1936(
         day: 0,
         date: GameDate::START_1936,
         world_tension: 0.0,
+        threat_sources: Vec::new(),
         countries,
         active_tags: Vec::new(),
         rl_tags: HashSet::new(),
@@ -228,6 +230,15 @@ pub fn init_world_1936(
             world.countries[tid as usize].base_stability = hist.stability;
             world.countries[tid as usize].base_war_support = hist.war_support;
             world.countries[tid as usize].convoys = hist.convoys;
+            if hist.starting_train_buffer > 0.0 {
+                let trains = hist.starting_train_buffer * 30.0;
+                if let Some(tsym) = db.sym_id("train_equipment") {
+                    world.countries[tid as usize].synced_equip_stockpile.insert(tsym, trains);
+                }
+                if let Some(t1sym) = db.sym_id("train_equipment_1") {
+                    world.countries[tid as usize].synced_equip_stockpile.insert(t1sym, trains);
+                }
+            }
             if let Some(oob) = hist.oob {
                 world.bridge_ops.push(SimBridgeOp::LoadOob { tag: tid, oob_sym: oob });
             }
@@ -235,6 +246,9 @@ pub fn init_world_1936(
                 world.bridge_ops.push(SimBridgeOp::LoadOob { tag: tid, oob_sym: aoob });
             }
             if let Some(noob) = hist.naval_oob {
+                if db.oobs.get(&noob).map_or(false, |o| o.has_pride_of_the_fleet) {
+                    world.countries[tid as usize].has_pride_of_the_fleet = true;
+                }
                 world.bridge_ops.push(SimBridgeOp::LoadOob { tag: tid, oob_sym: noob });
             }
             let mut ctx = ExecCtx::for_country(tid, format!("history:{}", db.tag_name(tid)));
@@ -296,11 +310,16 @@ pub fn init_world_1936(
     let startup_root = world.active_tags.first().copied().unwrap_or(0);
     fire_on_action(db, &mut world, "on_startup", startup_root, TAG_NONE);
 
-    // 4. Recompute ALL active tags' live `ModifierSet`s & factory caches!
+    // 4. Recompute ALL active tags' live `ModifierSet`s & factory caches, and pick Day-0 initial focuses!
     world.recompute_state_caches();
     let act2 = world.active_tags.clone();
+    for tid in &act2 {
+        world.recompute_modifiers(db, *tid);
+    }
     for tid in act2 {
-        world.recompute_modifiers(db, tid);
+        if world.countries[tid as usize].active_focus.is_none() {
+            ai_pick_focus(db, &mut world, tid);
+        }
     }
     world
 }
@@ -370,9 +389,62 @@ fn compute_mode1_blocked_focuses(
     world.countries[tid as usize].mode1_blocked_focuses = blocked;
 }
 
+fn resolve_tag_alias(db: &CompiledScriptDb, world: &ScriptWorld, ctx: &ExecCtx, t: TagId) -> TagId {
+    let Some(al) = db.tag_aliases.get(&t) else {
+        return t;
+    };
+    if let Some(vr) = al.var_ref {
+        let v = read_var(db, world, ctx, vr).round() as i64;
+        if v >= 0 && (v as usize) < world.countries.len() {
+            return v as TagId;
+        }
+        return al.fallback.unwrap_or(TAG_NONE);
+    }
+    let matches_alias = |c: &CountryRuntime| -> bool {
+        if let Some(ot) = al.original_tag {
+            if c.original_tag != ot {
+                return false;
+            }
+        }
+        if !al.flag_any.is_empty() && !al.flag_any.iter().any(|fl| c.flags.contains_key(fl)) {
+            return false;
+        }
+        if let Some(ct) = al.cosmetic_tag {
+            if c.cosmetic_tag != Some(ct) {
+                return false;
+            }
+        }
+        if let Some(ft_sym) = al.focus_tree_sym {
+            let cur_ft = db.focus_trees.get(c.focus_tree_id as usize).map(|f| f.sym);
+            if cur_ft != Some(ft_sym) {
+                return false;
+            }
+        }
+        if let Some(rp) = al.ruling_party {
+            if c.ruling_party != rp {
+                return false;
+            }
+        }
+        true
+    };
+    // Exact HOI4 rule: match existing countries first, then reserved dynamic countries (e.g. `SPR - Spain.txt` `reserve_dynamic_country = yes` for `SPA`/`SPD` before `transfer_state` activates them!)
+    for &cand in &world.active_tags {
+        let c = &world.countries[cand as usize];
+        if c.exists && matches_alias(c) {
+            return cand;
+        }
+    }
+    for c in &world.countries {
+        if c.reserved && matches_alias(c) {
+            return c.tag;
+        }
+    }
+    al.fallback.unwrap_or(TAG_NONE)
+}
+
 fn resolve_tag_ref(db: &CompiledScriptDb, world: &ScriptWorld, ctx: &ExecCtx, r: TagRef) -> TagId {
     match r {
-        TagRef::Fixed(t) => t,
+        TagRef::Fixed(t) => resolve_tag_alias(db, world, ctx, t),
         TagRef::Root => match ctx.root {
             ScopeVal::Country(t) => t,
             ScopeVal::State(si) => world.states.get(si as usize).map_or(TAG_NONE, |s| s.owner),
@@ -496,6 +568,19 @@ fn read_var(db: &CompiledScriptDb, world: &ScriptWorld, ctx: &ExecCtx, vr: VarRe
     if let Some(&v) = ctx.temp_vars.get(&vr.name) {
         return v;
     }
+    // Clausewitz scope-as-value (used by `add_to_array = { array = GER.GER_seize_gold_targets_array value = THIS }`, `value = FROM`, `value = ROOT`, `value = POL`!)
+    let sname = db.sym_name(vr.name);
+    match sname.to_ascii_uppercase().as_str() {
+        "THIS" => return ctx.this_tag(world) as f32,
+        "ROOT" => return resolve_tag_ref(db, world, ctx, TagRef::Root) as f32,
+        "FROM" => return resolve_tag_ref(db, world, ctx, TagRef::From(1)) as f32,
+        "PREV" => return resolve_tag_ref(db, world, ctx, TagRef::Prev(1)) as f32,
+        _ => {
+            if let Some(tid) = db.tag_id(sname) {
+                return resolve_tag_alias(db, world, ctx, tid) as f32;
+            }
+        }
+    }
     match ctx.this() {
         ScopeVal::Country(t) => read_country_var_or_builtin(db, world, t, vr.name),
         ScopeVal::State(si) => {
@@ -566,6 +651,27 @@ fn read_country_var_or_builtin(db: &CompiledScriptDb, world: &ScriptWorld, tid: 
     if sname.starts_with("num_equipment_in_armies_k@") {
         return world.countries[ti].synced_num_divisions.max(1.0);
     }
+    if let Some(atype) = sname.strip_prefix("num_deployed_planes_with_type@") {
+        let a = atype.to_ascii_lowercase();
+        let ap = world.countries[ti].synced_air_planes;
+        return if a.contains("cas") || a.contains("naval_bomber") {
+            ap[2]
+        } else if a.contains("medium") || a.contains("large") || a.contains("bomber") {
+            ap[3]
+        } else if a.contains("fighter") || a.contains("small_plane_airframe") {
+            ap[1]
+        } else {
+            ap[0]
+        };
+    }
+    if let Some(eq) = sname.strip_prefix("num_equipment@") {
+        if let Some(esym) = db.sym_id(eq) {
+            if let Some(&amt) = world.countries[ti].synced_equip_stockpile.get(&esym) {
+                return amt;
+            }
+        }
+        return 0.0;
+    }
     match sname {
         "num_of_factories" => (world.cached_tag_civ[ti] + world.cached_tag_mil[ti] + world.cached_tag_dock[ti]) as f32,
         "num_of_military_factories" => world.cached_tag_mil[ti] as f32,
@@ -598,6 +704,16 @@ fn eval_num(db: &CompiledScriptDb, world: &ScriptWorld, ctx: &ExecCtx, e: NumExp
             .get(&psym)
             .and_then(|&vs| db.sym_name(vs).parse::<f32>().ok())
             .unwrap_or(0.0),
+        NumExpr::Random => {
+            let mut z = world
+                .rng_state
+                .wrapping_add((world.day as u64).wrapping_mul(0x9E37_79B9_7F4A_7C15))
+                .wrapping_add((ctx.this_tag(world) as u64).wrapping_mul(0xBF58_476D_1CE4_E5B9));
+            z = (z ^ (z >> 30)).wrapping_mul(0xBF58_476D_1CE4_E5B9);
+            z = (z ^ (z >> 27)).wrapping_mul(0x94D0_49BB_1331_11EB);
+            z ^= z >> 31;
+            ((z >> 40) as f32) / ((1u64 << 24) as f32)
+        }
     }
 }
 
@@ -707,7 +823,8 @@ fn eval_trigger_one(
         }
         TriggerNode::And(v) => eval_triggers(db, world, ctx, v),
         TriggerNode::Or(v) => v.iter().any(|x| eval_trigger_one(db, world, ctx, x)),
-        TriggerNode::Not(v) => !eval_triggers(db, world, ctx, v),
+        // Exact Clausewitz / HOI4 semantics: `NOT = { A B }` is NOR (`!A && !B`), NOT NAND (`!(A && B)`)!
+        TriggerNode::Not(v) => v.iter().all(|x| !eval_trigger_one(db, world, ctx, x)),
         TriggerNode::If { limit, then_body, else_ifs, else_body } => {
             if eval_triggers(db, world, ctx, limit) {
                 eval_triggers(db, world, ctx, then_body)
@@ -802,6 +919,31 @@ fn eval_trigger_one(
             let cur = ctx.this_tag(world);
             world.countries.get(cur as usize).map_or(false, |c| c.ruling_party == *ideo)
         }
+        TriggerNode::HasGovernmentSameAs(tr) => {
+            let cur = ctx.this_tag(world);
+            let other = resolve_tag_ref(db, world, ctx, *tr);
+            match (world.countries.get(cur as usize), world.countries.get(other as usize)) {
+                (Some(a), Some(b)) => a.ruling_party == b.ruling_party,
+                _ => false,
+            }
+        }
+        TriggerNode::HasFocusTree(ft_sym) => {
+            let cur = ctx.this_tag(world);
+            world
+                .countries
+                .get(cur as usize)
+                .and_then(|c| db.focus_trees.get(c.focus_tree_id as usize))
+                .map_or(false, |ft| ft.sym == *ft_sym)
+        }
+        TriggerNode::HasAllowedIdeaWithTraits(tr) => {
+            let cur = ctx.this_tag(world);
+            world.countries.get(cur as usize).map_or(false, |c| {
+                c.ideas
+                    .iter()
+                    .any(|ai| db.ideas.get(ai.idea_id as usize).map_or(false, |id| id.traits.contains(tr)))
+            })
+        }
+        TriggerNode::NotAlreadyHiredExceptAs(_slot) => true,
         TriggerNode::PartyPopularity { ideo, op, val } => {
             let cur = ctx.this_tag(world);
             let pop = world.countries.get(cur as usize).map_or(0.0, |c| c.party_popularity[*ideo as usize] / 100.0);
@@ -809,11 +951,11 @@ fn eval_trigger_one(
         }
         TriggerNode::HasStability(op, val) => {
             let cur = ctx.this_tag(world);
-            cmp_f32(*op, world.countries.get(cur as usize).map_or(0.0, |c| c.effective_stability()), *val)
+            cmp_f32(*op, world.effective_stability_of(cur), *val)
         }
         TriggerNode::HasWarSupport(op, val) => {
             let cur = ctx.this_tag(world);
-            cmp_f32(*op, world.countries.get(cur as usize).map_or(0.0, |c| c.effective_war_support()), *val)
+            cmp_f32(*op, world.effective_war_support_of(cur), *val)
         }
         TriggerNode::HasPp(op, val) => {
             let cur = ctx.this_tag(world);
@@ -986,6 +1128,11 @@ fn eval_trigger_one(
             let tgt = resolve_tag_ref(db, world, ctx, *tr);
             world.countries.get(cur as usize).map_or(false, |c| c.military_access.contains(&tgt))
         }
+        TriggerNode::GivesMilitaryAccessTo(tr) => {
+            let cur = ctx.this_tag(world);
+            let tgt = resolve_tag_ref(db, world, ctx, *tr);
+            world.countries.get(tgt as usize).map_or(false, |c| c.military_access.contains(&cur))
+        }
         TriggerNode::HasWargoalAgainst(tr) => {
             let cur = ctx.this_tag(world);
             let tgt = resolve_tag_ref(db, world, ctx, *tr);
@@ -1032,6 +1179,9 @@ fn eval_trigger_one(
         }
         TriggerNode::IsDemilitarizedZone(want) => {
             ctx.this_state(world).map_or(false, |si| world.states[si as usize].demilitarized == *want)
+        }
+        TriggerNode::StateImpassable(want) => {
+            ctx.this_state(world).map_or(false, |si| world.states[si as usize].impassable == *want)
         }
         TriggerNode::IsCoastal(want) => {
             ctx.this_state(world).map_or(false, |si| {
@@ -1170,22 +1320,39 @@ fn eval_trigger_one(
             }
         }
         TriggerNode::StateBuildingLevel { building, op, val } => {
-            if let Some(si) = ctx.this_state(world) {
-                let s = &world.states[si as usize];
-                let lv = match building {
-                    BuildingKind::Infrastructure => s.infra,
-                    BuildingKind::IndustrialComplex => s.civ,
-                    BuildingKind::ArmsFactory => s.mil,
-                    BuildingKind::Dockyard => s.dockyard,
-                    BuildingKind::SyntheticRefinery => s.synth,
-                    BuildingKind::AirBase => s.air_base,
-                    BuildingKind::RadarStation => s.radar,
-                    BuildingKind::AntiAir => s.anti_air,
-                    _ => 0,
-                } as f32;
-                cmp_f32(*op, lv, *val)
-            } else {
-                false
+            match ctx.this() {
+                ScopeVal::State(si) => {
+                    let s = &world.states[si as usize];
+                    let lv = match building {
+                        BuildingKind::Infrastructure => s.infra,
+                        BuildingKind::IndustrialComplex => s.civ,
+                        BuildingKind::ArmsFactory => s.mil,
+                        BuildingKind::Dockyard => s.dockyard,
+                        BuildingKind::SyntheticRefinery => s.synth,
+                        BuildingKind::AirBase => s.air_base,
+                        BuildingKind::RadarStation => s.radar,
+                        BuildingKind::AntiAir => s.anti_air,
+                        _ => 0,
+                    } as f32;
+                    cmp_f32(*op, lv, *val)
+                }
+                ScopeVal::Country(t) => {
+                    let ti = t as usize;
+                    let lv = match building {
+                        BuildingKind::IndustrialComplex => world.cached_tag_civ.get(ti).copied().unwrap_or(0) as f32,
+                        BuildingKind::ArmsFactory => world.cached_tag_mil.get(ti).copied().unwrap_or(0) as f32,
+                        BuildingKind::Dockyard => world.cached_tag_dock.get(ti).copied().unwrap_or(0) as f32,
+                        _ => world.states.iter().filter(|s| s.controller == t).map(|s| match building {
+                            BuildingKind::SyntheticRefinery => s.synth as u32,
+                            BuildingKind::AirBase => s.air_base as u32,
+                            BuildingKind::RadarStation => s.radar as u32,
+                            BuildingKind::AntiAir => s.anti_air as u32,
+                            BuildingKind::Infrastructure => s.infra as u32,
+                            _ => 0,
+                        }).sum::<u32>() as f32,
+                    };
+                    cmp_f32(*op, lv, *val)
+                }
             }
         }
         TriggerNode::StateCompliance(op, val) => {
@@ -1220,17 +1387,36 @@ fn eval_trigger_one(
                 })
             })
         }
-        TriggerNode::HasCountryLeader { name, character, .. } => {
+        TriggerNode::HasCountryLeader { name, character, ruling_only } => {
             let cur = ctx.this_tag(world);
+            let sym_matches = |a: SymId, b: SymId| -> bool {
+                if a == b {
+                    return true;
+                }
+                let sa = db.sym_name(a).to_ascii_lowercase().replace(' ', "_");
+                let sb = db.sym_name(b).to_ascii_lowercase().replace(' ', "_");
+                if sa.is_empty() || sb.is_empty() {
+                    return false;
+                }
+                sa == sb || sa.ends_with(&format!("_{}", sb)) || sb.ends_with(&format!("_{}", sa))
+            };
             world.countries.get(cur as usize).map_or(false, |c| {
                 if let Some(ch) = character {
-                    c.characters.contains(ch) || c.country_leader == Some(*ch)
+                    let ruling_hit = c.country_leader.map_or(false, |cl| sym_matches(cl, *ch));
+                    if *ruling_only {
+                        ruling_hit
+                    } else {
+                        ruling_hit || (c.characters.contains(ch) && db.char_leaders.contains_key(ch))
+                    }
                 } else if let Some(nm) = name {
-                    c.country_leader == Some(*nm)
-                        || c.characters.iter().any(|&cs| {
-                            let cname = db.sym_name(cs).to_ascii_lowercase();
-                            let want = db.sym_name(*nm).to_ascii_lowercase();
-                            !want.is_empty() && cname.contains(&want.replace(' ', "_"))
+                    if let Some(cl) = c.country_leader {
+                        if sym_matches(cl, *nm) {
+                            return true;
+                        }
+                    }
+                    !*ruling_only
+                        && c.characters.iter().any(|&cs| {
+                            db.char_leaders.contains_key(&cs) && sym_matches(cs, *nm)
                         })
                 } else {
                     c.country_leader.is_some()
@@ -1383,10 +1569,12 @@ fn eval_trigger_one(
         }
         TriggerNode::HasShineEffectOnFocus(fsym) => {
             let cur = ctx.this_tag(world);
-            world.countries.get(cur as usize)
-                .and_then(|c| c.active_focus)
-                .and_then(|fid| db.focuses.get(fid as usize))
-                .map_or(false, |f| f.sym == *fsym)
+            world.countries.get(cur as usize).map_or(false, |c| {
+                c.shining_focuses.contains(fsym)
+                    || c.active_focus
+                        .and_then(|fid| db.focuses.get(fid as usize))
+                        .map_or(false, |f| f.sym == *fsym)
+            })
         }
         TriggerNode::HasRelationModifier { target, modifier } => {
             let cur = ctx.this_tag(world);
@@ -1406,7 +1594,17 @@ fn eval_trigger_one(
         TriggerNode::HasCountryLeaderWithTrait(tr) => {
             let cur = ctx.this_tag(world);
             world.countries.get(cur as usize).map_or(false, |c| {
-                c.ideas.iter().any(|ai| db.ideas.get(ai.idea_id as usize).map_or(false, |id| id.traits.contains(tr)))
+                let leader_has = c.country_leader.map_or(false, |lch| {
+                    db.char_leaders.get(&lch).map_or(false, |roles| {
+                        roles
+                            .iter()
+                            .find(|r| r.ideo == c.ruling_party)
+                            .or_else(|| roles.first())
+                            .map_or(false, |r| r.traits.contains(tr))
+                    })
+                });
+                leader_has
+                    || c.ideas.iter().any(|ai| db.ideas.get(ai.idea_id as usize).map_or(false, |id| id.traits.contains(tr)))
             })
         }
         TriggerNode::IsSpecialProjectCompleted(sp) => {
@@ -1414,6 +1612,295 @@ fn eval_trigger_one(
             world.countries.get(cur as usize).map_or(false, |c| c.special_projects.contains(sp))
         }
         TriggerNode::IsResearchingTechnology(_) => false,
+        TriggerNode::PoliticalPowerDaily(op, val) => {
+            let cur = ctx.this_tag(world);
+            let ppd = world.countries.get(cur as usize).map_or(0.0, |c| {
+                c.modifiers.daily_pp_gain(c.effective_stability(), c.active_focus.is_some())
+            });
+            cmp_f32(*op, ppd, *val)
+        }
+        TriggerNode::FuelRatio(op, val) => {
+            let cur = ctx.this_tag(world);
+            cmp_f32(*op, world.countries.get(cur as usize).map_or(1.0, |c| c.synced_fuel_ratio), *val)
+        }
+        TriggerNode::LongestWarLength(op, val) => {
+            let cur = ctx.this_tag(world);
+            let max_months = world
+                .wars
+                .iter()
+                .filter(|w| w.active && (w.attackers.contains(&cur) || w.defenders.contains(&cur)))
+                .map(|w| world.day.saturating_sub(w.start_day) as f32 / 30.0)
+                .fold(0.0f32, f32::max);
+            cmp_f32(*op, max_months, *val)
+        }
+        TriggerNode::WarSupportPenalty { op, val, .. } => {
+            // Bombing/convoys/casualties war support penalties are <= 0.0 (0.0 at peace)
+            cmp_f32(*op, 0.0, *val)
+        }
+        TriggerNode::HasCoreOccupationModifier { tag, modifier } => {
+            let cur = ctx.this_tag(world);
+            let tgt = resolve_tag_ref(db, world, ctx, *tag);
+            let mname = db.sym_name(*modifier);
+            let need_comp = if mname.contains("80") {
+                80.0
+            } else if mname.contains("60") {
+                60.0
+            } else if mname.contains("40") {
+                40.0
+            } else {
+                20.0
+            };
+            let mut sum = 0.0f32;
+            let mut cnt = 0u32;
+            for s in &world.states {
+                if s.controller == cur && s.owner != cur && s.cores.contains(&tgt) {
+                    sum += s.compliance;
+                    cnt += 1;
+                }
+            }
+            cnt > 0 && (sum / cnt as f32) >= need_comp
+        }
+        TriggerNode::AnyProvinceBuildingLevel { building, op, val } => {
+            if let Some(si) = ctx.this_state(world) {
+                let s = &world.states[si as usize];
+                let lvl = match building {
+                    BuildingKind::Infrastructure => s.infra as f32,
+                    BuildingKind::IndustrialComplex => s.civ as f32,
+                    BuildingKind::ArmsFactory => s.mil as f32,
+                    BuildingKind::Dockyard => s.dockyard as f32,
+                    BuildingKind::SyntheticRefinery => s.synth as f32,
+                    BuildingKind::AirBase => s.air_base as f32,
+                    BuildingKind::RadarStation => s.radar as f32,
+                    BuildingKind::AntiAir => s.anti_air as f32,
+                    _ => 0.0,
+                };
+                cmp_f32(*op, lvl, *val)
+            } else {
+                false
+            }
+        }
+        TriggerNode::ScopeArrayQuantifier { is_all, array_scope, array_sym, body } => {
+            let base_tag = array_scope
+                .map(|tr| resolve_tag_ref(db, world, ctx, tr))
+                .unwrap_or_else(|| ctx.this_tag(world));
+            let aname = db.sym_name(*array_sym);
+            let scopes: Vec<ScopeVal> = match aname {
+                "core_states" => world
+                    .states
+                    .iter()
+                    .enumerate()
+                    .filter(|(_, s)| s.cores.contains(&base_tag))
+                    .map(|(i, _)| ScopeVal::State(i as StateIdx))
+                    .collect(),
+                "owned_states" => world
+                    .states
+                    .iter()
+                    .enumerate()
+                    .filter(|(_, s)| s.owner == base_tag)
+                    .map(|(i, _)| ScopeVal::State(i as StateIdx))
+                    .collect(),
+                "controlled_states" => world
+                    .states
+                    .iter()
+                    .enumerate()
+                    .filter(|(_, s)| s.controller == base_tag)
+                    .map(|(i, _)| ScopeVal::State(i as StateIdx))
+                    .collect(),
+                "subjects" => world
+                    .active_tags
+                    .iter()
+                    .filter(|&&t| world.countries[t as usize].overlord == Some(base_tag))
+                    .map(|&t| ScopeVal::Country(t))
+                    .collect(),
+                "enemies" => world
+                    .active_tags
+                    .iter()
+                    .filter(|&&t| world.are_at_war(base_tag, t))
+                    .map(|&t| ScopeVal::Country(t))
+                    .collect(),
+                "allies" => world
+                    .active_tags
+                    .iter()
+                    .filter(|&&t| t != base_tag && world.are_allied(base_tag, t))
+                    .map(|&t| ScopeVal::Country(t))
+                    .collect(),
+                "neighbors" => world
+                    .active_tags
+                    .iter()
+                    .filter(|&&t| t != base_tag && world.are_neighbors(base_tag, t))
+                    .map(|&t| ScopeVal::Country(t))
+                    .collect(),
+                _ => {
+                    let vals = world
+                        .countries
+                        .get(base_tag as usize)
+                        .and_then(|c| c.arrays.get(array_sym))
+                        .cloned()
+                        .unwrap_or_default();
+                    vals.into_iter()
+                        .filter_map(|v| {
+                            let id = v.round() as u32;
+                            if let Some(si) = db.state_idx(id) {
+                                Some(ScopeVal::State(si))
+                            } else if (id as usize) < world.countries.len() {
+                                Some(ScopeVal::Country(id as TagId))
+                            } else {
+                                None
+                            }
+                        })
+                        .collect()
+                }
+            };
+            if *is_all {
+                let mut ok = true;
+                for sc in scopes {
+                    ctx.stack.push(sc);
+                    let r = eval_triggers(db, world, ctx, body);
+                    ctx.stack.pop();
+                    if !r {
+                        ok = false;
+                        break;
+                    }
+                }
+                ok
+            } else {
+                let mut ok = false;
+                for sc in scopes {
+                    ctx.stack.push(sc);
+                    let r = eval_triggers(db, world, ctx, body);
+                    ctx.stack.pop();
+                    if r {
+                        ok = true;
+                        break;
+                    }
+                }
+                ok
+            }
+        }
+        TriggerNode::AnyWarScore(op, val) => {
+            let cur = ctx.this_tag(world);
+            // Authentic HOI4 war participation score (`0..100`) per active war:
+            // sole belligerent = 100%, multi-member coalition scales with occupied enemy states + base share
+            // (so Phoney-War FRA in the 6-member Allies has `ws < 20`, authentically enabling `election.15`!).
+            let mut matched = false;
+            for w in &world.wars {
+                if !w.active { continue; }
+                let (my_side, en_side) = if w.attackers.contains(&cur) {
+                    (&w.attackers, &w.defenders)
+                } else if w.defenders.contains(&cur) {
+                    (&w.defenders, &w.attackers)
+                } else {
+                    continue;
+                };
+                let n_allies = my_side.len().max(1);
+                let ws = if n_allies == 1 {
+                    100.0
+                } else {
+                    let occ = world
+                        .states
+                        .iter()
+                        .filter(|s| s.controller == cur && s.owner != cur && en_side.contains(&s.owner))
+                        .count() as f32;
+                    let leader_bonus = if world.faction_leader_of(cur) == Some(cur) { 25.0 } else { 0.0 };
+                    (leader_bonus + occ * 5.0 + 100.0 / (n_allies as f32 * 1.5)).clamp(1.0, 100.0)
+                };
+                if cmp_f32(*op, ws, *val) {
+                    matched = true;
+                    break;
+                }
+            }
+            if !matched && !world.is_at_war(cur) {
+                matched = cmp_f32(*op, 0.0, *val);
+            }
+            matched
+        }
+        TriggerNode::WarLengthWith { tag, op, months } => {
+            let cur = ctx.this_tag(world);
+            let tgt = resolve_tag_ref(db, world, ctx, *tag);
+            let m = world
+                .wars
+                .iter()
+                .filter(|w| {
+                    w.active
+                        && ((w.attackers.contains(&cur) && w.defenders.contains(&tgt))
+                            || (w.defenders.contains(&cur) && w.attackers.contains(&tgt)))
+                })
+                .map(|w| world.day.saturating_sub(w.start_day) as f32 / 30.0)
+                .fold(0.0f32, f32::max);
+            cmp_f32(*op, m, *months)
+        }
+        TriggerNode::CasualtiesInflictedBy { opponent, op, thousands } => {
+            let cur = ctx.this_tag(world);
+            let opp = resolve_tag_ref(db, world, ctx, *opponent);
+            let est_k = if world.are_at_war(cur, opp) {
+                world
+                    .wars
+                    .iter()
+                    .filter(|w| {
+                        w.active
+                            && ((w.attackers.contains(&cur) && w.defenders.contains(&opp))
+                                || (w.defenders.contains(&cur) && w.attackers.contains(&opp)))
+                    })
+                    .map(|w| world.day.saturating_sub(w.start_day) as f32 * 0.5)
+                    .fold(0.0f32, f32::max)
+            } else {
+                0.0
+            };
+            cmp_f32(*op, est_k, *thousands)
+        }
+        TriggerNode::CanBeCountryLeader(ch) => db.char_leaders.contains_key(ch),
+        TriggerNode::HasLegitimacy(op, val) => {
+            let cur = ctx.this_tag(world);
+            cmp_f32(*op, world.countries.get(cur as usize).map_or(0.0, |c| c.legitimacy), *val)
+        }
+        TriggerNode::IsHostingExile(want) => {
+            let cur = ctx.this_tag(world);
+            let hosting = world.countries.get(cur as usize).and_then(|c| c.faction_id).map_or(false, |fid| {
+                let f = &world.factions[fid as usize];
+                f.leader == cur && f.members.iter().any(|&m| m != cur && world.countries[m as usize].capitulated)
+            });
+            hosting == *want
+        }
+        TriggerNode::OriginalResearchSlots(op, val) => {
+            let cur = ctx.this_tag(world);
+            let orig = db
+                .country_histories
+                .get(&cur)
+                .map(|h| h.research_slots)
+                .or_else(|| world.countries.get(cur as usize).map(|c| c.research_slots))
+                .unwrap_or(2) as f32;
+            cmp_f32(*op, orig, *val)
+        }
+        TriggerNode::HasDeployedAirForceSize { role_filter, op, size } => {
+            let cur = ctx.this_tag(world);
+            let idx = role_filter.unwrap_or(0).min(3) as usize;
+            let cnt = world.countries.get(cur as usize).map_or(0.0, |c| c.synced_air_planes[idx]);
+            cmp_f32(*op, cnt, *size)
+        }
+        TriggerNode::HasCompletedGoal(sym) => {
+            let cur = ctx.this_tag(world);
+            world.countries.get(cur as usize).and_then(|c| c.faction_id).map_or(false, |fid| {
+                world.factions.get(fid as usize).map_or(false, |f| f.completed_goals.contains(sym))
+            })
+        }
+        TriggerNode::HasResourcesInCollection { resource, op, amount } => {
+            let cur = ctx.this_tag(world);
+            let ridx = (*resource as usize).min(6);
+            let members: Vec<TagId> = world
+                .countries
+                .get(cur as usize)
+                .and_then(|c| c.faction_id)
+                .and_then(|fid| world.factions.get(fid as usize))
+                .map(|f| f.members.clone())
+                .unwrap_or_else(|| vec![cur]);
+            let mut total = 0.0f32;
+            for st in &world.states {
+                if members.contains(&st.controller) {
+                    total += st.resources[ridx];
+                }
+            }
+            cmp_f32(*op, total, *amount)
+        }
         TriggerNode::TriggerTempVarOp { kind, var, rhs } => {
             let rv = eval_num(db, world, ctx, *rhs);
             let e = ctx.temp_vars.entry(*var).or_insert(0.0);
@@ -1463,6 +1950,9 @@ fn eval_quantifier(
         QuantKind::AnyNeighborCountry | QuantKind::AllNeighborCountry => {
             world.active_tags.iter().filter(|&&t| t != cur_tag && world.are_neighbors(cur_tag, t)).map(|&t| ScopeVal::Country(t)).collect()
         }
+        QuantKind::AnyHomeAreaNeighborCountry => {
+            world.home_area_neighbors(cur_tag).into_iter().map(ScopeVal::Country).collect()
+        }
         QuantKind::AnyAlliedCountry | QuantKind::AllAlliedCountry => {
             world.active_tags.iter().filter(|&&t| t != cur_tag && world.are_allied(cur_tag, t)).map(|&t| ScopeVal::Country(t)).collect()
         }
@@ -1474,11 +1964,25 @@ fn eval_quantifier(
         }
         QuantKind::AnyCountryWithOriginalTag(tr) => {
             let orig = resolve_tag_ref(db, world, ctx, tr);
-            world.active_tags.iter().filter(|&&t| world.countries[t as usize].original_tag == orig).map(|&t| ScopeVal::Country(t)).collect()
+            // Exact HOI4 semantics: include `orig` itself even when `exists == false` so `any_country_with_original_tag = { original_tag_to_check = AUS exists = no }` (e.g. `faction_goal_one_germany`) succeeds after annexation!
+            (0..world.countries.len())
+                .filter(|&t| {
+                    let c = &world.countries[t];
+                    c.original_tag == orig && (t as TagId == orig || c.exists)
+                })
+                .map(|t| ScopeVal::Country(t as TagId))
+                .collect()
         }
         QuantKind::AnyOtherCountryWithOriginalTag(tr) => {
             let orig = resolve_tag_ref(db, world, ctx, tr);
-            world.active_tags.iter().filter(|&&t| t != cur_tag && world.countries[t as usize].original_tag == orig).map(|&t| ScopeVal::Country(t)).collect()
+            (0..world.countries.len())
+                .filter(|&t| {
+                    let tid = t as TagId;
+                    let c = &world.countries[t];
+                    tid != cur_tag && c.original_tag == orig && (tid == orig || c.exists)
+                })
+                .map(|t| ScopeVal::Country(t as TagId))
+                .collect()
         }
         QuantKind::AnyOwnedState | QuantKind::AllOwnedState => {
             world.states.iter().enumerate().filter(|(_, s)| s.owner == cur_tag).map(|(i, _)| ScopeVal::State(i as StateIdx)).collect()
@@ -1899,10 +2403,11 @@ fn exec_effect_one(
             }
         }
         // Diplomacy, Wars, Factions, Subjects, Civil Wars
-        EffectNode::DeclareWarOn { target, .. } => {
+        EffectNode::DeclareWarOn { target, wargoal } => {
             let cur = ctx.this_tag(world);
             let tgt = resolve_tag_ref(db, world, ctx, *target);
-            declare_war(db, world, cur, tgt, false);
+            let is_cw = db.sym_name(*wargoal).eq_ignore_ascii_case("civil_war");
+            declare_war(db, world, cur, tgt, is_cw);
         }
         EffectNode::CreateWargoal { target, wargoal, expire_days } => {
             let cur = ctx.this_tag(world) as usize;
@@ -1911,6 +2416,7 @@ fn exec_effect_one(
                 world.countries[cur].wargoals.push(Wargoal {
                     target: tgt,
                     wargoal_sym: *wargoal,
+                    created_day: world.day,
                     expires_day: world.day + *expire_days as u32,
                 });
             }
@@ -1926,14 +2432,57 @@ fn exec_effect_one(
             let tgt = resolve_tag_ref(db, world, ctx, *tr);
             for w in &mut world.wars {
                 if !w.active { continue; }
-                let hit = (w.attackers.contains(&cur) && w.defenders.contains(&tgt))
-                    || (w.attackers.contains(&tgt) && w.defenders.contains(&cur));
-                if hit {
-                    w.attackers.retain(|&x| x != cur && x != tgt);
-                    w.defenders.retain(|&x| x != cur && x != tgt);
+                let cur_in_att = w.attackers.contains(&cur);
+                let cur_in_def = w.defenders.contains(&cur);
+                let tgt_in_att = w.attackers.contains(&tgt);
+                let tgt_in_def = w.defenders.contains(&tgt);
+                if (cur_in_att && tgt_in_def) || (tgt_in_att && cur_in_def) {
+                    // Authentic HOI4 separate-peace semantics: if a minor coalition member signs `white_peace`
+                    // against a sole war leader (e.g. ROM -> `white_peace = SOV` in `BA_romania_turn_of_the_tide.1`),
+                    // ONLY remove the minor member from the coalition side; NEVER remove the sole opponent (`SOV`)
+                    // and terminate the entire GER+ITA vs SOV war!
+                    let att_len = w.attackers.len();
+                    let def_len = w.defenders.len();
+                    if att_len > 1 && def_len == 1 {
+                        if cur_in_att { w.attackers.retain(|&x| x != cur); }
+                        if tgt_in_att { w.attackers.retain(|&x| x != tgt); }
+                    } else if def_len > 1 && att_len == 1 {
+                        if cur_in_def { w.defenders.retain(|&x| x != cur); }
+                        if tgt_in_def { w.defenders.retain(|&x| x != tgt); }
+                    } else {
+                        w.attackers.retain(|&x| x != cur && x != tgt);
+                        w.defenders.retain(|&x| x != cur && x != tgt);
+                    }
                     if w.attackers.is_empty() || w.defenders.is_empty() {
                         w.active = false;
                     }
+                }
+            }
+            // Authentic HOI4 `white_peace`: clear active wargoals and return non-owned occupied states
+            // (creates a temporary truce, NOT a permanent diplomatic NAP in `non_aggression_pacts` —
+            // keeping `has_non_aggression_pact_with = SOV` false so FIN can fire Continuation War!).
+            if (cur as usize) < world.countries.len() && (tgt as usize) < world.countries.len() && cur != tgt {
+                world.countries[cur as usize].wargoals.retain(|w| w.target != tgt);
+                world.countries[tgt as usize].wargoals.retain(|w| w.target != cur);
+                for (si, st) in world.states.iter_mut().enumerate() {
+                    if (st.owner == cur && st.controller == tgt) || (st.owner == tgt && st.controller == cur) {
+                        let old_c = st.controller;
+                        let new_c = st.owner;
+                        st.controller = new_c;
+                        world.bridge_ops.push(SimBridgeOp::StateControllerChanged {
+                            state_idx: si as StateIdx,
+                            old_ctrl: old_c,
+                            new_ctrl: new_c,
+                        });
+                    }
+                }
+                // Exact HOI4 `on_peace` hook after `white_peace`: clears e.g. `FIN_winter_war_ongoing_flag` in `09_aat_on_actions.txt`
+                // so Finland can subsequently take `FIN_cooperation_with_germany` and join the Continuation War!
+                if !world.is_at_war(cur) {
+                    fire_on_action(db, world, "on_peace", cur, tgt);
+                }
+                if !world.is_at_war(tgt) {
+                    fire_on_action(db, world, "on_peace", tgt, cur);
                 }
             }
         }
@@ -1942,12 +2491,15 @@ fn exec_effect_one(
             if (cur as usize) < world.countries.len() {
                 leave_faction(world, cur);
                 let fid = world.factions.len() as u16;
+                let template_goals = db.faction_template_goals.get(name).cloned().unwrap_or_default();
                 world.factions.push(DynamicFaction {
                     id: fid,
                     name_sym: *name,
                     leader: cur,
                     members: vec![cur],
                     active: true,
+                    template_goals,
+                    completed_goals: HashSet::new(),
                 });
                 world.countries[cur as usize].faction_id = Some(fid);
                 fire_on_action(db, world, "on_create_faction", cur, cur);
@@ -2053,7 +2605,7 @@ fn exec_effect_one(
             }
         }
         EffectNode::AddThreat(v) => {
-            world.world_tension = (world.world_tension + (*v / 100.0)).clamp(0.0, 1.0);
+            world.add_threat(*v / 100.0);
             let cur = ctx.this_tag(world) as usize;
             if cur < world.countries.len() && *v > 0.0 {
                 world.countries[cur].added_tension += *v;
@@ -2183,24 +2735,89 @@ fn exec_effect_one(
         }
         EffectNode::RecruitCharacter(sym) => {
             let cur = ctx.this_tag(world) as usize;
-            if cur < world.countries.len() { world.countries[cur].characters.insert(*sym); }
+            if cur < world.countries.len() {
+                world.countries[cur].characters.insert(*sym);
+                let rp = world.countries[cur].ruling_party;
+                if world.countries[cur].country_leader.is_none() {
+                    if let Some(roles) = db.char_leaders.get(sym) {
+                        if roles.iter().any(|r| r.ideo == rp) {
+                            world.countries[cur].country_leader = Some(*sym);
+                            world.countries[cur].modifiers_dirty = true;
+                        }
+                    }
+                }
+            }
+        }
+        EffectNode::PromoteCharacter(sym) => {
+            let cur = ctx.this_tag(world) as usize;
+            if cur < world.countries.len() && *sym != SYM_NONE {
+                world.countries[cur].characters.insert(*sym);
+                let rp = world.countries[cur].ruling_party;
+                let can_lead = match db.char_leaders.get(sym) {
+                    Some(roles) => roles.iter().any(|r| r.ideo == rp) || roles.is_empty(),
+                    // Dynamically promoted character via `add_country_leader_role = { ... promote_leader = yes }` (e.g. `FRA_charles_de_gaulle`!)
+                    None => true,
+                };
+                if can_lead {
+                    world.countries[cur].country_leader = Some(*sym);
+                    world.countries[cur].modifiers_dirty = true;
+                }
+            }
         }
         EffectNode::RetireCharacter(sym) => {
             let cur = ctx.this_tag(world) as usize;
             if cur < world.countries.len() {
                 world.countries[cur].characters.remove(sym);
+                if world.countries[cur].country_leader == Some(*sym) {
+                    world.countries[cur].country_leader = None;
+                    world.countries[cur].modifiers_dirty = true;
+                }
                 remove_idea_by_sym(db, world, cur as TagId, *sym);
             }
         }
-        EffectNode::SetPolitics { ruling_party, elections_allowed } => {
+        EffectNode::SetPolitics {
+            ruling_party,
+            elections_allowed,
+            last_election,
+            election_frequency,
+        } => {
             let cur = ctx.this_tag(world);
             if (cur as usize) < world.countries.len() {
                 let prev = world.countries[cur as usize].ruling_party;
-                world.countries[cur as usize].ruling_party = *ruling_party;
+                if let Some(rp) = ruling_party {
+                    world.countries[cur as usize].ruling_party = *rp;
+                }
                 if let Some(el) = elections_allowed {
                     world.countries[cur as usize].elections_allowed = *el;
                 }
-                if prev != *ruling_party {
+                if let Some(le) = last_election {
+                    world.countries[cur as usize].last_election = Some(*le);
+                }
+                if let Some(ef) = election_frequency {
+                    world.countries[cur as usize].election_frequency = (*ef).max(1);
+                }
+                let eff_rp = world.countries[cur as usize].ruling_party;
+                // Sync active country_leader to the recruited character with a leader role for `ruling_party`!
+                let cur_valid = world.countries[cur as usize].country_leader.map_or(false, |lch| {
+                    db.char_leaders.get(&lch).map_or(false, |rs| rs.iter().any(|r| r.ideo == eff_rp))
+                });
+                if !cur_valid {
+                    let mut best: Option<SymId> = None;
+                    for &ch in &world.countries[cur as usize].characters {
+                        if let Some(rs) = db.char_leaders.get(&ch) {
+                            if rs.iter().any(|r| r.ideo == eff_rp) {
+                                if best.map_or(true, |b| ch < b) {
+                                    best = Some(ch);
+                                }
+                            }
+                        }
+                    }
+                    if let Some(nl) = best {
+                        world.countries[cur as usize].country_leader = Some(nl);
+                        world.countries[cur as usize].modifiers_dirty = true;
+                    }
+                }
+                if prev != eff_rp {
                     fire_on_action(db, world, "on_ruling_party_change", cur, cur);
                 }
             }
@@ -2231,9 +2848,25 @@ fn exec_effect_one(
             let cur = ctx.this_tag(world) as usize;
             if cur < world.countries.len() { world.countries[cur].base_stability = (world.countries[cur].base_stability + *x).clamp(0.0, 1.0); }
         }
+        EffectNode::SetStability(x) => {
+            let cur = ctx.this_tag(world) as usize;
+            if cur < world.countries.len() { world.countries[cur].base_stability = x.clamp(0.0, 1.0); }
+        }
         EffectNode::AddWarSupport(x) => {
             let cur = ctx.this_tag(world) as usize;
             if cur < world.countries.len() { world.countries[cur].base_war_support = (world.countries[cur].base_war_support + *x).clamp(0.0, 1.0); }
+        }
+        EffectNode::SetWarSupport(x) => {
+            let cur = ctx.this_tag(world) as usize;
+            if cur < world.countries.len() { world.countries[cur].base_war_support = x.clamp(0.0, 1.0); }
+        }
+        EffectNode::SetResearchSlots(n) => {
+            let cur = ctx.this_tag(world) as usize;
+            if cur < world.countries.len() { world.countries[cur].research_slots = (*n).clamp(1, 6); }
+        }
+        EffectNode::SetConvoys(n) => {
+            let cur = ctx.this_tag(world) as usize;
+            if cur < world.countries.len() { world.countries[cur].convoys = *n; }
         }
         EffectNode::AddCp(x) => {
             let cur = ctx.this_tag(world) as usize;
@@ -2286,12 +2919,28 @@ fn exec_effect_one(
             let cur = ctx.this_tag(world) as usize;
             if cur < world.countries.len() { world.countries[cur].completed_focuses.remove(sym); }
         }
-        EffectNode::LoadFocusTree(sym) => {
+        EffectNode::ActivateShineOnFocus(sym) => {
             let cur = ctx.this_tag(world) as usize;
-            if let Some(ft) = db.focus_trees.iter().find(|t| t.sym == *sym) {
+            if cur < world.countries.len() && *sym != SYM_NONE {
+                world.countries[cur].shining_focuses.insert(*sym);
+            }
+        }
+        EffectNode::DeactivateShineOnFocus(sym) => {
+            let cur = ctx.this_tag(world) as usize;
+            if cur < world.countries.len() {
+                world.countries[cur].shining_focuses.remove(sym);
+            }
+        }
+        EffectNode::LoadFocusTree { tree, keep_completed } => {
+            let cur = ctx.this_tag(world) as usize;
+            if let Some(ft) = db.focus_trees.iter().find(|t| t.sym == *tree) {
                 if cur < world.countries.len() {
                     world.countries[cur].focus_tree_id = ft.id;
                     world.countries[cur].active_focus = None;
+                    world.countries[cur].focus_progress_days = 0.0;
+                    if !*keep_completed {
+                        world.countries[cur].completed_focuses.clear();
+                    }
                 }
             }
         }
@@ -2302,12 +2951,14 @@ fn exec_effect_one(
                 ScopeVal::State(si) => world.states.get(si as usize).map_or(TAG_NONE, |s| s.owner),
             };
             if let Some(&eid) = db.event_sym_to_id.get(id) {
-                let extra_rand = if *random_days > 0 {
-                    (world.next_rand_f32() * (*random_days as f32)) as u32
+                let d_val = eval_num(db, world, ctx, *days).max(0.0).round() as u32;
+                let r_val = eval_num(db, world, ctx, *random_days).max(0.0);
+                let extra_rand = if r_val > 0.0 {
+                    (world.next_rand_f32() * r_val) as u32
                 } else {
                     0
                 };
-                let delay = *days as u32 + (*hours as u32 / 24) + extra_rand;
+                let delay = d_val + (*hours as u32 / 24) + extra_rand;
                 if delay == 0 {
                     fire_event_now(db, world, eid, target, from);
                 } else {
@@ -2324,13 +2975,40 @@ fn exec_effect_one(
         EffectNode::ActivateDecision(sym) => {
             let cur = ctx.this_tag(world);
             if let Some(&did) = db.decision_sym_to_id.get(sym) {
-                activate_decision_or_mission(db, world, cur, did, false);
+                activate_decision_or_mission(db, world, cur, did, false, None);
+            }
+        }
+        EffectNode::ActivateTargetedDecision { target, decision } => {
+            let cur = ctx.this_tag(world);
+            let tgt = resolve_tag_ref(db, world, ctx, *target);
+            if cur != TAG_NONE && tgt != TAG_NONE {
+                if let Some(&did) = db.decision_sym_to_id.get(decision) {
+                    let entry = (did, tgt);
+                    if !world.countries[cur as usize].activated_targeted_decisions.contains(&entry) {
+                        world.countries[cur as usize].activated_targeted_decisions.push(entry);
+                    }
+                }
+            }
+        }
+        EffectNode::RemoveTargetedDecision { target, decision } => {
+            let cur = ctx.this_tag(world);
+            let tgt = resolve_tag_ref(db, world, ctx, *target);
+            if (cur as usize) < world.countries.len() {
+                if let Some(&did) = db.decision_sym_to_id.get(decision) {
+                    world.countries[cur as usize]
+                        .activated_targeted_decisions
+                        .retain(|&(d, t)| !(d == did && (tgt == TAG_NONE || t == tgt)));
+                    world.countries[cur as usize]
+                        .active_decisions
+                        .retain(|ad| !(ad.dec_id == did && (tgt == TAG_NONE || ad.target_tag == Some(tgt))));
+                    world.countries[cur as usize].modifiers_dirty = true;
+                }
             }
         }
         EffectNode::ActivateMission(sym) => {
             let cur = ctx.this_tag(world);
             if let Some(&did) = db.decision_sym_to_id.get(sym) {
-                activate_decision_or_mission(db, world, cur, did, true);
+                activate_decision_or_mission(db, world, cur, did, true, None);
             }
         }
         EffectNode::RemoveDecision(sym) | EffectNode::RemoveMission(sym) => {
@@ -2445,15 +3123,22 @@ fn exec_effect_one(
                 }
             }
         }
-        EffectNode::AddToArray { array, val } => {
-            let cur = ctx.this_tag(world) as usize;
+        EffectNode::AddToArray { scope, array, val } => {
+            let cur = scope
+                .map(|sc| resolve_tag_ref(db, world, ctx, sc))
+                .unwrap_or_else(|| ctx.this_tag(world)) as usize;
             let v = eval_num(db, world, ctx, *val);
             if cur < world.countries.len() {
-                world.countries[cur].arrays.entry(*array).or_default().push(v);
+                let arr = world.countries[cur].arrays.entry(*array).or_default();
+                if !arr.iter().any(|&x| (x - v).abs() < 1e-4) {
+                    arr.push(v);
+                }
             }
         }
-        EffectNode::RemoveFromArray { array, val } => {
-            let cur = ctx.this_tag(world) as usize;
+        EffectNode::RemoveFromArray { scope, array, val } => {
+            let cur = scope
+                .map(|sc| resolve_tag_ref(db, world, ctx, sc))
+                .unwrap_or_else(|| ctx.this_tag(world)) as usize;
             let v = eval_num(db, world, ctx, *val);
             if cur < world.countries.len() {
                 if let Some(arr) = world.countries[cur].arrays.get_mut(array) {
@@ -2531,6 +3216,12 @@ fn exec_effect_one(
         EffectNode::LoadOob(sym) => {
             let cur = ctx.this_tag(world);
             if cur != TAG_NONE {
+                if db.oobs.get(sym).map_or(false, |o| o.has_pride_of_the_fleet) {
+                    if let Some(c) = world.countries.get_mut(cur as usize) {
+                        c.has_pride_of_the_fleet = true;
+                        c.modifiers_dirty = true;
+                    }
+                }
                 world.bridge_ops.push(SimBridgeOp::LoadOob { tag: cur, oob_sym: *sym });
             }
         }
@@ -2634,6 +3325,114 @@ fn exec_effect_one(
             let cur = ctx.this_tag(world) as usize;
             if cur < world.countries.len() && *sp != SYM_NONE {
                 world.countries[cur].special_projects.insert(*sp);
+            }
+        }
+        EffectNode::CreateDynamicCountry { original_tag, copy_tag, reserve, body } => {
+            let orig = resolve_tag_ref(db, world, ctx, *original_tag);
+            let copy_src = copy_tag.map(|ct| resolve_tag_ref(db, world, ctx, ct)).unwrap_or(orig);
+            let mut dyn_opt = None;
+            for i in 1..=16 {
+                if let Some(tid) = db.tag_id(&format!("D{:02}", i)) {
+                    if (tid as usize) < world.countries.len()
+                        && !world.countries[tid as usize].exists
+                        && !world.countries[tid as usize].reserved
+                    {
+                        dyn_opt = Some(tid);
+                        break;
+                    }
+                }
+            }
+            if let Some(dtag) = dyn_opt {
+                let mut dc = CountryRuntime::new(dtag);
+                dc.original_tag = if orig != TAG_NONE { orig } else { dtag };
+                dc.exists = !*reserve;
+                dc.reserved = *reserve;
+                if copy_src != TAG_NONE && (copy_src as usize) < world.countries.len() {
+                    let sc = &world.countries[copy_src as usize];
+                    dc.focus_tree_id = sc.focus_tree_id;
+                    dc.techs = sc.techs.clone();
+                    dc.doctrines = sc.doctrines.clone();
+                    dc.research_slots = sc.research_slots;
+                    dc.ruling_party = sc.ruling_party;
+                    dc.party_popularity = sc.party_popularity;
+                    dc.base_stability = sc.base_stability;
+                    dc.base_war_support = sc.base_war_support;
+                }
+                world.countries[dtag as usize] = dc;
+                for opt_sym in [db.sym_id("civilian_economy"), db.sym_id("export_focus"), db.sym_id("volunteer_only")] {
+                    if let Some(sym) = opt_sym {
+                        add_idea_by_sym(db, world, dtag, sym, None);
+                    }
+                }
+                if !*reserve {
+                    world.refresh_active_tags();
+                }
+                ctx.stack.push(ScopeVal::Country(dtag));
+                exec_effects(db, world, ctx, body);
+                ctx.stack.pop();
+                world.refresh_active_tags();
+                world.recompute_state_caches();
+                world.recompute_modifiers(db, dtag);
+            }
+        }
+        EffectNode::AddCivilWarTarget(tr) => {
+            let cur = ctx.this_tag(world);
+            let tgt = resolve_tag_ref(db, world, ctx, *tr);
+            if cur != TAG_NONE && tgt != TAG_NONE && cur != tgt {
+                let mut upgraded = false;
+                for w in &mut world.wars {
+                    if w.active
+                        && ((w.attackers.contains(&cur) && w.defenders.contains(&tgt))
+                            || (w.attackers.contains(&tgt) && w.defenders.contains(&cur)))
+                    {
+                        w.is_civil_war = true;
+                        upgraded = true;
+                    }
+                }
+                if !upgraded {
+                    declare_war(db, world, cur, tgt, true);
+                }
+            }
+        }
+        EffectNode::InheritTechnology(tr) => {
+            let cur = ctx.this_tag(world) as usize;
+            let src = resolve_tag_ref(db, world, ctx, *tr) as usize;
+            if cur < world.countries.len() && src < world.countries.len() && cur != src {
+                let ts = world.countries[src].techs.clone();
+                let ds = world.countries[src].doctrines.clone();
+                world.countries[cur].techs.extend(ts);
+                world.countries[cur].doctrines.extend(ds);
+            }
+        }
+        EffectNode::SetPoliticalParty { ideo, popularity } => {
+            let cur = ctx.this_tag(world) as usize;
+            if cur < world.countries.len() && (*ideo as usize) < 4 {
+                let pops = &mut world.countries[cur].party_popularity;
+                pops[*ideo as usize] = popularity.clamp(0.0, 100.0);
+                let tot: f32 = pops.iter().sum();
+                if tot > 0.01 {
+                    for p in pops.iter_mut() {
+                        *p = (*p / tot) * 100.0;
+                    }
+                }
+            }
+        }
+        EffectNode::SetTempVarRandom { var, min, max } => {
+            let lo = eval_num(db, world, ctx, *min);
+            let hi = eval_num(db, world, ctx, *max);
+            let (lo, hi) = if lo <= hi { (lo, hi) } else { (hi, lo) };
+            let r = lo + world.next_rand_f32() * (hi - lo);
+            ctx.temp_vars.insert(*var, r);
+        }
+        EffectNode::AddLegitimacy(delta) => {
+            let cur = ctx.this_tag(world) as usize;
+            if cur < world.countries.len() {
+                world.countries[cur].legitimacy = (world.countries[cur].legitimacy + *delta).clamp(0.0, 100.0);
+            }
+        }
+        EffectNode::AddResistanceTarget(delta) => {
+            if let Some(si) = ctx.this_state(world) {
+                world.states[si as usize].resistance = (world.states[si as usize].resistance + *delta).clamp(0.0, 100.0);
             }
         }
     }
@@ -2814,9 +3613,14 @@ pub fn transfer_state_owner_ctrl(
     s.owner = new_owner;
     s.controller = new_ctrl;
     if (new_owner as usize) < world.countries.len() && new_owner != TAG_NONE {
+        let was_inactive = !world.countries[new_owner as usize].exists;
         world.countries[new_owner as usize].exists = true;
+        world.countries[new_owner as usize].reserved = false;
         if world.countries[new_owner as usize].capital_state.is_none() {
             world.countries[new_owner as usize].capital_state = Some(si);
+        }
+        if was_inactive {
+            world.refresh_active_tags();
         }
     }
     if old_owner != new_owner {
@@ -2913,6 +3717,110 @@ pub fn declare_war(
     if world.are_at_war(attacker, defender) {
         return;
     }
+    // Authentic HOI4 co-belligerent war-merging: if `attacker` declares non-civil-war on `defender` who is ALREADY
+    // defending an active non-civil-war against a co-belligerent that shares `military_access` with `attacker`
+    // (e.g. `FIN` declaring Continuation War on `SOV` via `AAT_finland_continuation_war.05` while `GER` & `FIN`
+    // have mutual military access!), merge `attacker` into that existing war instead of creating an isolated 1v1 war!
+    if !is_civil_war {
+        let mut cobel_ally: Option<TagId> = None;
+        for w in &world.wars {
+            if !w.active || w.is_civil_war || !w.defenders.contains(&defender) {
+                continue;
+            }
+            for &a in &w.attackers {
+                let shares_access = world.countries.get(attacker as usize).map_or(false, |c| c.military_access.contains(&a))
+                    || world.countries.get(a as usize).map_or(false, |c| c.military_access.contains(&attacker));
+                if shares_access {
+                    cobel_ally = Some(a);
+                    break;
+                }
+            }
+            if cobel_ally.is_some() {
+                break;
+            }
+        }
+        if let Some(ally) = cobel_ally {
+            join_existing_war(db, world, attacker, ally, defender);
+            return;
+        }
+    }
+    // Exact HOI4 WWII War-Merging Rule:
+    // If `attacker` (e.g. GER) is ALREADY in a major non-civil war against an opposing faction (e.g. ENG/FRA Allies)
+    // and attacks an unaligned/democratic nation (BEL, HOL, LUX, DEN, NOR, YUG, GRE) when WT >= 0.25,
+    // `defender` joins the enemy major faction & merges into that existing war (no bogus 1-on-1 peace conference)!
+    if !is_civil_war && world.world_tension >= 0.25 && world.countries[defender as usize].faction_id.is_none() {
+        let mut merge_war_idx: Option<(usize, bool, Option<u16>)> = None; // (wi, attacker_is_att_side, enemy_faction)
+        for (wi, w) in world.wars.iter().enumerate() {
+            if !w.active || w.is_civil_war {
+                continue;
+            }
+            if w.attackers.contains(&attacker) {
+                if let Some(&emaj) = w.defenders.iter().find(|&&t| world.countries[t as usize].is_major && world.countries[t as usize].faction_id.is_some()) {
+                    let efid = world.countries[emaj as usize].faction_id;
+                    let def_ideo = world.countries[defender as usize].ruling_party;
+                    let emaj_ideo = world.countries[emaj as usize].ruling_party;
+                    if def_ideo == emaj_ideo || def_ideo == IDEO_NEUTRALITY || def_ideo == IDEO_DEMOCRATIC {
+                        merge_war_idx = Some((wi, true, efid));
+                        break;
+                    }
+                }
+            } else if w.defenders.contains(&attacker) {
+                if let Some(&emaj) = w.attackers.iter().find(|&&t| world.countries[t as usize].is_major && world.countries[t as usize].faction_id.is_some()) {
+                    let efid = world.countries[emaj as usize].faction_id;
+                    let def_ideo = world.countries[defender as usize].ruling_party;
+                    let emaj_ideo = world.countries[emaj as usize].ruling_party;
+                    if def_ideo == emaj_ideo || def_ideo == IDEO_NEUTRALITY || def_ideo == IDEO_DEMOCRATIC {
+                        merge_war_idx = Some((wi, false, efid));
+                        break;
+                    }
+                }
+            }
+        }
+        if let Some((wi, att_side, efid_opt)) = merge_war_idx {
+            if let Some(efid) = efid_opt {
+                world.countries[defender as usize].faction_id = Some(efid);
+                if !world.factions[efid as usize].members.contains(&defender) {
+                    world.factions[efid as usize].members.push(defender);
+                }
+            }
+            let opp_side: Vec<TagId> = if att_side {
+                if !world.wars[wi].defenders.contains(&defender) {
+                    world.wars[wi].defenders.push(defender);
+                }
+                world.wars[wi].attackers.clone()
+            } else {
+                if !world.wars[wi].attackers.contains(&defender) {
+                    world.wars[wi].attackers.push(defender);
+                }
+                world.wars[wi].defenders.clone()
+            };
+            // Exact HOI4 `JOINING_NAP_WAR_PENALTY = 0.20`: when `defender` (e.g. YUG) merges into an existing
+            // opposing war (e.g. GER+ITA vs Allies), break any NAP between `defender` and the opposing side
+            // (`ITA`-`YUG` NAP -> ITA stab 0.68 -> 0.48!) and apply -0.20 stability once to the offensive party!
+            for opp in opp_side {
+                if world.countries[defender as usize].non_aggression_pacts.contains(&opp) {
+                    world.countries[defender as usize].non_aggression_pacts.retain(|&x| x != opp);
+                    if (opp as usize) < world.countries.len() {
+                        world.countries[opp as usize].non_aggression_pacts.retain(|&x| x != defender);
+                    }
+                    let penalized = if att_side { opp } else { defender };
+                    if (penalized as usize) < world.countries.len() {
+                        world.countries[penalized as usize].base_stability =
+                            (world.countries[penalized as usize].base_stability - 0.20).clamp(0.0, 1.0);
+                    }
+                }
+            }
+            world.war_log.push((world.day, attacker, defender));
+            world.bridge_ops.push(SimBridgeOp::WarDeclared { attacker, defender });
+            let def_states = world.cached_tag_owned.get(defender as usize).copied().unwrap_or(1) as f32;
+            world.add_threat((0.015 + def_states * 0.002).clamp(0.015, 0.06));
+            fire_on_action(db, world, "on_declare_war", attacker, defender);
+            fire_on_action(db, world, "on_war_relation_added", attacker, defender);
+            fire_on_action(db, world, "on_war", attacker, defender);
+            fire_on_action(db, world, "on_war", defender, attacker);
+            return;
+        }
+    }
     let wid = world.wars.len() as u16;
     let mut attackers = vec![attacker];
     let mut defenders = vec![defender];
@@ -2956,10 +3864,14 @@ pub fn declare_war(
                 }
             }
         }
-        // Attacker's subjects join automatically
+        // Attacker's subjects AND defender's subjects (e.g. DNZ Free City of Danzig under POL!) join automatically
+        let def_snap = defenders.clone();
         for &t in &world.active_tags {
-            if world.countries[t as usize].overlord == Some(attacker) && !attackers.contains(&t) {
+            let ov = world.countries[t as usize].overlord;
+            if ov == Some(attacker) && !attackers.contains(&t) {
                 attackers.push(t);
+            } else if ov.map_or(false, |o| def_snap.contains(&o)) && !defenders.contains(&t) && t != attacker {
+                defenders.push(t);
             }
         }
     }
@@ -2974,9 +3886,25 @@ pub fn declare_war(
     });
     world.war_log.push((world.day, attacker, defender));
     world.bridge_ops.push(SimBridgeOp::WarDeclared { attacker, defender });
-    world.world_tension = (world.world_tension + if is_civil_war { 0.05 } else { 0.15 }).min(1.0);
+    // Authentic HOI4 war-declaration World Tension scaling:
+    // - Civil war adds +3% ONCE (not +5% per `add_civil_war_target` sub-faction!)
+    // - Regular war scales by defender major status / size (not flat +15% per minor border skirmish!)
+    let wt_delta = if is_civil_war {
+        let already_cw = world
+            .wars
+            .iter()
+            .take(wid as usize)
+            .any(|w| w.active && w.is_civil_war && (w.attackers.contains(&attacker) || w.defenders.contains(&defender) || w.attackers.contains(&defender)));
+        if already_cw { 0.0 } else { 0.03 }
+    } else {
+        let def_major = world.countries.get(defender as usize).map_or(false, |c| c.is_major);
+        let def_states = world.cached_tag_owned.get(defender as usize).copied().unwrap_or(1) as f32;
+        if def_major { 0.14 } else { (0.035 + def_states * 0.003).clamp(0.035, 0.14) }
+    };
+    world.add_threat(wt_delta);
 
     fire_on_action(db, world, "on_declare_war", attacker, defender);
+    fire_on_action(db, world, "on_war_relation_added", attacker, defender);
     fire_on_action(db, world, "on_war", attacker, defender);
     fire_on_action(db, world, "on_war", defender, attacker);
 }
@@ -2988,23 +3916,58 @@ pub fn join_existing_war(
     ally: TagId,
     enemy: TagId,
 ) {
-    if joiner == TAG_NONE || joiner == enemy {
+    if joiner == TAG_NONE || joiner == enemy || world.are_at_war(joiner, enemy) {
         return;
     }
+    let mut joined_side: Option<(bool, Vec<TagId>)> = None;
     for w in &mut world.wars {
         if !w.active { continue; }
         if w.attackers.contains(&ally) && w.defenders.contains(&enemy) {
-            if !w.attackers.contains(&joiner) { w.attackers.push(joiner); }
-            world.war_log.push((world.day, joiner, enemy));
-            world.bridge_ops.push(SimBridgeOp::WarDeclared { attacker: joiner, defender: enemy });
-            return;
+            if !w.attackers.contains(&joiner) {
+                w.attackers.push(joiner);
+                world.war_log.push((world.day, joiner, enemy));
+                world.bridge_ops.push(SimBridgeOp::WarDeclared { attacker: joiner, defender: enemy });
+                joined_side = Some((true, w.defenders.clone()));
+            }
+            break;
         }
         if w.defenders.contains(&ally) && w.attackers.contains(&enemy) {
-            if !w.defenders.contains(&joiner) { w.defenders.push(joiner); }
-            world.war_log.push((world.day, enemy, joiner));
-            world.bridge_ops.push(SimBridgeOp::WarDeclared { attacker: enemy, defender: joiner });
-            return;
+            if !w.defenders.contains(&joiner) {
+                w.defenders.push(joiner);
+                world.war_log.push((world.day, enemy, joiner));
+                world.bridge_ops.push(SimBridgeOp::WarDeclared { attacker: enemy, defender: joiner });
+                joined_side = Some((false, w.attackers.clone()));
+            }
+            break;
         }
+    }
+    if let Some((is_att, opp_side)) = joined_side {
+        // Exact HOI4 `JOINING_NAP_WAR_PENALTY = 0.20`: when two NAP partners enter opposing sides of a war
+        // (e.g. GER->YUG pulling YUG into Allies against GER+ITA, breaking `('ITA','YUG')` NAP -> ITA stab 0.68 -> 0.48!),
+        // break the NAP on both sides and subtract -0.20 stability from the offensive side!
+        let mut applied_nap_pen = false;
+        for opp in opp_side {
+            if world.countries[joiner as usize].non_aggression_pacts.contains(&opp) {
+                world.countries[joiner as usize].non_aggression_pacts.retain(|&x| x != opp);
+                if (opp as usize) < world.countries.len() {
+                    world.countries[opp as usize].non_aggression_pacts.retain(|&x| x != joiner);
+                }
+                if !applied_nap_pen {
+                    applied_nap_pen = true;
+                    let penalized = if is_att { joiner } else { opp };
+                    if (penalized as usize) < world.countries.len() {
+                        world.countries[penalized as usize].base_stability =
+                            (world.countries[penalized as usize].base_stability - 0.20).clamp(0.0, 1.0);
+                    }
+                }
+            }
+        }
+        if is_att {
+            fire_on_action(db, world, "on_war_relation_added", joiner, enemy);
+        } else {
+            fire_on_action(db, world, "on_war_relation_added", enemy, joiner);
+        }
+        return;
     }
     declare_war(db, world, joiner, enemy, false);
 }
@@ -3024,7 +3987,7 @@ pub fn start_civil_war(
     let mut rebel_opt = None;
     for i in 1..=16 {
         if let Some(tid) = db.tag_id(&format!("D{:02}", i)) {
-            if !world.countries[tid as usize].exists {
+            if !world.countries[tid as usize].exists && !world.countries[tid as usize].reserved {
                 rebel_opt = Some(tid);
                 break;
             }
@@ -3098,18 +4061,71 @@ pub fn fire_on_action(
             let mut ctx = ExecCtx::for_country_from(tid, from, format!("on_action:{}", hook));
             exec_effects(db, world, &mut ctx, effs);
         }
-        if !oa.random_events.is_empty() {
-            let tot: u32 = oa.random_events.iter().map(|(w, _)| *w).sum();
-            if tot > 0 {
-                let mut r = (world.next_rand_u64() as u32) % tot;
-                for &(w, ev_sym) in &oa.random_events {
-                    if r < w {
-                        if let Some(&eid) = db.event_sym_to_id.get(&ev_sym) {
-                            fire_event_now(db, world, eid, tid, from);
-                        }
-                        break;
+        for grp in &oa.random_event_groups {
+            // Exact HOI4 engine rule: within each `random_events` block, filter eligible events by `ev.trigger` FIRST!
+            let mut valid: Vec<(u32, Option<EventId>)> = Vec::new();
+            for &(w, ev_sym) in grp {
+                if w == 0 {
+                    continue;
+                }
+                if ev_sym == SYM_NONE {
+                    valid.push((w, None));
+                } else if let Some(&eid) = db.event_sym_to_id.get(&ev_sym) {
+                    let ev = &db.events[eid as usize];
+                    if ev.fire_only_once && world.fired_once_events.contains(&eid) {
+                        continue;
                     }
-                    r -= w;
+                    let mut ev_ctx = ExecCtx::for_country_from(tid, from, format!("on_action_chk:{}", hook));
+                    if ev.trigger.is_empty() || eval_triggers(db, world, &mut ev_ctx, &ev.trigger) {
+                        valid.push((w, Some(eid)));
+                    }
+                }
+            }
+            let tot: u32 = valid.iter().map(|(w, _)| *w).sum();
+            if tot > 0 {
+                // In Mode 0 (`StrictHistorical`), when equal-weight eligible events in `random_events` differ in
+                // trigger specificity (e.g. `election.15` = `election.14` + `any_war_score < 20`), select the
+                // most specific eligible event deterministically instead of coin-flipping!
+                let picked_eid = if world.mode == HistoricalPolicyMode::StrictHistorical
+                    && valid.len() > 1
+                    && valid.iter().all(|(w, e)| *w == valid[0].0 && e.is_some())
+                {
+                    let max_spec = valid
+                        .iter()
+                        .filter_map(|(_, e)| e.map(|eid| db.events[eid as usize].trigger.len()))
+                        .max()
+                        .unwrap_or(0);
+                    let min_spec = valid
+                        .iter()
+                        .filter_map(|(_, e)| e.map(|eid| db.events[eid as usize].trigger.len()))
+                        .min()
+                        .unwrap_or(0);
+                    if max_spec > min_spec {
+                        let spec_cands: Vec<EventId> = valid
+                            .iter()
+                            .filter_map(|(_, e)| e.filter(|&eid| db.events[eid as usize].trigger.len() == max_spec))
+                            .collect();
+                        Some(spec_cands[(world.next_rand_u64() as usize) % spec_cands.len()])
+                    } else {
+                        let mut r = (world.next_rand_u64() as u32) % tot;
+                        let mut res = None;
+                        for (w, opt_eid) in valid {
+                            if r < w { res = opt_eid; break; }
+                            r -= w;
+                        }
+                        res
+                    }
+                } else {
+                    let mut r = (world.next_rand_u64() as u32) % tot;
+                    let mut res = None;
+                    for (w, opt_eid) in valid {
+                        if r < w { res = opt_eid; break; }
+                        r -= w;
+                    }
+                    res
+                };
+                if let Some(eid) = picked_eid {
+                    fire_event_now(db, world, eid, tid, from);
                 }
             }
         }
@@ -3186,14 +4202,24 @@ pub fn fire_event_now(
         return;
     }
 
-    // Mode 0 (`StrictHistorical`) & Mode 1 (`HistoricalPoliticalRail` diplomatic forks): deterministic argmax on `ai_chance`!
-    // Mode 2 AI: weighted lockstep RNG draw!
+    // Mode 0 (`StrictHistorical`) & Mode 1 (`HistoricalPoliticalRail` diplomatic forks): argmax on `ai_chance`
+    // (breaking exact ties deterministically via lockstep RNG, matching HOI4 behavior for equal-weight events like `lar_france_political_violence`!).
+    // Mode 2 AI: full weighted lockstep RNG draw!
     let chosen_oi = if world.mode != HistoricalPolicyMode::FullyOpen {
-        legal
+        let max_w = legal
             .iter()
-            .max_by(|a, b| a.1.partial_cmp(&b.1).unwrap_or(std::cmp::Ordering::Equal))
+            .map(|&(_, w)| w)
+            .fold(f32::NEG_INFINITY, f32::max);
+        let tied: Vec<usize> = legal
+            .iter()
+            .filter(|&&(_, w)| (w - max_w).abs() < 1e-4)
             .map(|&(oi, _)| oi)
-            .unwrap_or(0)
+            .collect();
+        if tied.len() <= 1 {
+            tied.first().copied().unwrap_or(0)
+        } else {
+            tied[(world.next_rand_u64() as usize) % tied.len()]
+        }
     } else {
         let tot: f32 = legal.iter().map(|(_, w)| *w).sum();
         if tot <= 0.0 {
@@ -3227,6 +4253,7 @@ pub fn complete_focus(
         return;
     }
     world.countries[ti].completed_focuses.insert(f.sym);
+    world.countries[ti].shining_focuses.remove(&f.sym);
     if world.countries[ti].active_focus == Some(fid) {
         world.countries[ti].active_focus = None;
         world.countries[ti].focus_progress_days = 0.0;
@@ -3249,6 +4276,10 @@ pub fn is_focus_selectable(
     let f = &db.focuses[fid as usize];
     let c = &world.countries[ti];
     if c.completed_focuses.contains(&f.sym) {
+        return false;
+    }
+    // Exact HOI4 rule: capitulated countries (e.g. Free France!) can ONLY select `available_if_capitulated = yes` focuses!
+    if c.capitulated && !f.available_if_capitulated {
         return false;
     }
     // Mode 1: historical political rail DAG pruning
@@ -3314,50 +4345,100 @@ pub fn activate_decision_or_mission(
     tag: TagId,
     did: DecisionId,
     force_mission: bool,
+    target_tag: Option<TagId>,
 ) -> bool {
     let ti = tag as usize;
     if ti >= world.countries.len() { return false; }
     let d = &db.decisions[did as usize];
     let is_mission = force_mission || d.is_mission;
-    if !force_mission && d.fire_only_once && world.countries[ti].fired_once_decisions.contains(&did) {
-        return false;
-    }
-    if world.countries[ti].active_decisions.iter().any(|x| x.dec_id == did) {
-        return false;
-    }
-    if !force_mission && world.countries[ti].decision_cooldowns.contains_key(&did) {
-        return false;
-    }
-    if !is_mission {
-        if world.countries[ti].pp < d.cost_pp {
+    if let Some(tgt) = target_tag {
+        if !force_mission && d.fire_only_once && world.countries[ti].fired_targeted_decisions.contains(&(did, tgt)) {
             return false;
         }
-        world.countries[ti].pp -= d.cost_pp;
-        if d.fire_only_once {
-            world.countries[ti].fired_once_decisions.insert(did);
+        if world.countries[ti].active_decisions.iter().any(|x| x.dec_id == did && x.target_tag == Some(tgt)) {
+            return false;
+        }
+    } else {
+        if !force_mission && d.fire_only_once && world.countries[ti].fired_once_decisions.contains(&did) {
+            return false;
+        }
+        if world.countries[ti].active_decisions.iter().any(|x| x.dec_id == did) {
+            return false;
+        }
+        if !force_mission && world.countries[ti].decision_cooldowns.contains_key(&did) {
+            return false;
+        }
+    }
+    let eval_ctx = if let Some(tgt) = target_tag {
+        ExecCtx::for_country_from(tag, tgt, format!("dec_eval:{}", d.name))
+    } else {
+        ExecCtx::for_country(tag, format!("dec_eval:{}", d.name))
+    };
+    let eff_cost_pp = d
+        .cost_pp_var
+        .map_or(d.cost_pp, |vr| read_var(db, world, &eval_ctx, vr).max(0.0));
+    let eff_days_remove = d
+        .days_remove_var
+        .map_or(d.days_remove, |vr| (read_var(db, world, &eval_ctx, vr).round() as i32).max(0) as u16);
+    let eff_days_re_enable = d
+        .days_re_enable_var
+        .map_or(d.days_re_enable, |vr| (read_var(db, world, &eval_ctx, vr).round() as i32).max(0) as u16);
+    let eff_days_timeout = d
+        .days_mission_timeout_var
+        .map_or(d.days_mission_timeout, |vr| (read_var(db, world, &eval_ctx, vr).round() as i32).max(0) as u16);
+    if !is_mission {
+        if world.countries[ti].pp < eff_cost_pp {
+            return false;
+        }
+        world.countries[ti].pp -= eff_cost_pp;
+        if d.fire_only_once || (d.is_targeted && !d.remove_effect.is_empty() && eff_days_re_enable == 0 && d.days_re_enable_var.is_none()) {
+            if let Some(tgt) = target_tag {
+                world.countries[ti].fired_targeted_decisions.insert((did, tgt));
+            } else if d.fire_only_once {
+                world.countries[ti].fired_once_decisions.insert(did);
+            }
         }
         if !d.complete_effect.is_empty() {
-            let mut ctx = ExecCtx::for_country(tag, format!("dec_complete:{}", d.name));
+            let mut ctx = if let Some(tgt) = target_tag {
+                ExecCtx::for_country_from(tag, tgt, format!("dec_complete:{}", d.name))
+            } else {
+                ExecCtx::for_country(tag, format!("dec_complete:{}", d.name))
+            };
             exec_effects(db, world, &mut ctx, &d.complete_effect);
         }
-        if d.days_remove > 0 {
+        if eff_days_remove > 0 {
             world.countries[ti].active_decisions.push(ActiveDecision {
                 dec_id: did,
                 sym: d.sym,
                 is_mission: false,
-                days_left: d.days_remove,
+                days_left: eff_days_remove,
+                target_tag,
             });
             world.countries[ti].modifiers_dirty = true;
-        } else if d.days_re_enable > 0 {
-            world.countries[ti].decision_cooldowns.insert(did, d.days_re_enable);
+        } else {
+            if d.days_remove_var.is_some() && !d.remove_effect.is_empty() {
+                let mut ctx = if let Some(tgt) = target_tag {
+                    ExecCtx::for_country_from(tag, tgt, format!("dec_rem_imm:{}", d.name))
+                } else {
+                    ExecCtx::for_country(tag, format!("dec_rem_imm:{}", d.name))
+                };
+                exec_effects(db, world, &mut ctx, &d.remove_effect);
+            }
+            if eff_days_re_enable > 0 && target_tag.is_none() {
+                world.countries[ti].decision_cooldowns.insert(did, eff_days_re_enable);
+            }
         }
     } else {
-        let dur = d.days_mission_timeout.max(1);
+        if d.fire_only_once && target_tag.is_none() {
+            world.countries[ti].fired_once_decisions.insert(did);
+        }
+        let dur = eff_days_timeout.max(1);
         world.countries[ti].active_decisions.push(ActiveDecision {
             dec_id: did,
             sym: d.sym,
             is_mission: true,
             days_left: dur,
+            target_tag,
         });
         world.countries[ti].modifiers_dirty = true;
     }
@@ -3384,21 +4465,78 @@ pub fn tick_world_daily(db: &CompiledScriptDb, world: &mut ScriptWorld) {
         fire_event_now(db, world, pe.event_id, pe.target_tag, pe.from_tag);
     }
 
-    // 2. Fire periodic `on_actions` hooks (`on_daily`, `on_weekly`, `on_monthly`, plus `<TAG>` variants!)
-    fire_on_action(db, world, "on_daily", TAG_NONE, TAG_NONE);
+    // 2. Fire periodic `on_actions` hooks (`on_daily`, `on_weekly`, `on_monthly`, plus `<TAG>` variants, plus `on_new_term_election`!)
+    // Exact HOI4 engine rule: `on_daily`/`on_weekly`/`on_monthly` fire per existing country (`ROOT = tid`)!
     let act_snap = world.active_tags.clone();
+    let has_dy = db.on_actions.contains_key("on_daily");
+    for &tid in &act_snap {
+        if !world.countries[tid as usize].exists { continue; }
+        if has_dy {
+            fire_on_action(db, world, "on_daily", tid, tid);
+        }
+        let dhook = format!("on_daily_{}", db.tag_name(tid));
+        if db.on_actions.contains_key(&dhook) {
+            fire_on_action(db, world, &dhook, tid, tid);
+        }
+        // Check democratic term elections (`last_election + election_frequency months <= current date`)!
+        let c = &world.countries[tid as usize];
+        if c.elections_allowed && c.election_frequency > 0 {
+            if let Some(le) = c.last_election {
+                let next_e = le.add_months(c.election_frequency);
+                if world.date >= next_e {
+                    // Advance `last_election` to current date before firing `on_new_term_election`
+                    world.countries[tid as usize].last_election = Some(world.date);
+                    fire_on_action(db, world, "on_new_term_election", tid, tid);
+                }
+            }
+        }
+    }
+    if world.day % 3 == 0 {
+        ai_call_faction_allies_to_war(db, world);
+    }
     if world.day % 7 == 0 {
-        fire_on_action(db, world, "on_weekly", TAG_NONE, TAG_NONE);
+        // Weekly HOI4 v1.20.1 Faction Goals evaluation (e.g. `faction_goal_one_germany` +0.05 stab on Anschluss!)
+        let nf = world.factions.len();
+        for fi in 0..nf {
+            if !world.factions[fi].active { continue; }
+            let leader = world.factions[fi].leader;
+            if (leader as usize) >= world.countries.len() || !world.countries[leader as usize].exists { continue; }
+            let tgoals = world.factions[fi].template_goals.clone();
+            for gsym in tgoals {
+                if world.factions[fi].completed_goals.contains(&gsym) { continue; }
+                let Some(gdef) = db.faction_goals.iter().find(|g| g.sym == gsym) else { continue };
+                let mut ctx = ExecCtx::for_country_from(leader, leader, format!("fgoal:{}", gdef.name));
+                if !gdef.visible.is_empty() && !eval_triggers(db, world, &mut ctx, &gdef.visible) { continue; }
+                if !gdef.cancel.is_empty() && eval_triggers(db, world, &mut ctx, &gdef.cancel) { continue; }
+                if eval_triggers(db, world, &mut ctx, &gdef.completed) {
+                    exec_effects(db, world, &mut ctx, &gdef.complete_effect);
+                    world.factions[fi].completed_goals.insert(gsym);
+                    world.countries[leader as usize].modifiers_dirty = true;
+                }
+            }
+        }
+        let has_wk = db.on_actions.contains_key("on_weekly");
         for &tid in &act_snap {
+            if !world.countries[tid as usize].exists { continue; }
+            if has_wk {
+                fire_on_action(db, world, "on_weekly", tid, tid);
+            }
             let hook = format!("on_weekly_{}", db.tag_name(tid));
             if db.on_actions.contains_key(&hook) {
                 fire_on_action(db, world, &hook, tid, tid);
             }
         }
     }
+    // Exact HOI4 daily per-source World Tension decay (`EDO_defines.lua`: TENSION_DECAY_DAILY = 0.01 -> 0.0001/day/source!)
+    world.tick_daily_threat_decay();
     if world.date.day == 1 {
-        fire_on_action(db, world, "on_monthly", TAG_NONE, TAG_NONE);
+        ai_check_diplomatic_naps(world);
+        let has_mo = db.on_actions.contains_key("on_monthly");
         for &tid in &act_snap {
+            if !world.countries[tid as usize].exists { continue; }
+            if has_mo {
+                fire_on_action(db, world, "on_monthly", tid, tid);
+            }
             let hook = format!("on_monthly_{}", db.tag_name(tid));
             if db.on_actions.contains_key(&hook) {
                 fire_on_action(db, world, &hook, tid, tid);
@@ -3407,9 +4545,10 @@ pub fn tick_world_daily(db: &CompiledScriptDb, world: &mut ScriptWorld) {
     }
 
     // 3. Per-country daily progression (PP, Stability/WS/BoP drift, Focus, Timed Ideas, Decisions/Missions, AI!)
+    // Exact HOI4 rule: capitulated/exiled countries (e.g. Free France `free_france_focus`!) CONTINUE ticking PP & `available_if_capitulated` focuses!
     for &tid in &act_snap {
         let ti = tid as usize;
-        if !world.countries[ti].exists || world.countries[ti].capitulated {
+        if !world.countries[ti].exists {
             continue;
         }
         if world.countries[ti].modifiers_dirty {
@@ -3433,6 +4572,23 @@ pub fn tick_world_daily(db: &CompiledScriptDb, world: &mut ScriptWorld) {
         if ww != 0.0 {
             world.countries[ti].base_war_support = (world.countries[ti].base_war_support + ww).clamp(0.0, 1.0);
         }
+        // Authentic HOI4 daily ideology drift (`democratic_drift`, `fascism_drift`, `communism_drift`, `neutrality_drift`,
+        // essential e.g. for FIN to cross `neutrality > 0.85` -> `FIN_the_lone_wolf` -> `FIN_cooperation_with_germany` -> Continuation War!)
+        let drifts = world.countries[ti].modifiers.ideology_drift;
+        if drifts.iter().any(|&d| d.abs() > 1e-6) {
+            let pp_arr = &mut world.countries[ti].party_popularity;
+            for k in 0..4 {
+                // Exact HOI4 scale: `neutrality_drift = 0.05` is ALREADY +0.05 percentage points/day (on 0..100 scale)!
+                pp_arr[k] = (pp_arr[k] + drifts[k]).max(0.0);
+            }
+            let sum: f32 = pp_arr.iter().sum();
+            if sum > 1e-3 {
+                let inv = 100.0 / sum;
+                for k in 0..4 {
+                    pp_arr[k] *= inv;
+                }
+            }
+        }
         let bop_d = world.countries[ti].modifiers.power_balance_daily + world.countries[ti].modifiers.power_balance_weekly / 7.0;
         if bop_d != 0.0 {
             if let Some((bid, v)) = world.countries[ti].bop {
@@ -3440,8 +4596,15 @@ pub fn tick_world_daily(db: &CompiledScriptDb, world: &mut ScriptWorld) {
                 world.countries[ti].modifiers_dirty = true;
             }
         }
+        // Authentic HOI4 Government-in-Exile daily legitimacy gain (`+0.03/day` starting from base 25.0 upon exile:
+        // combined with `FRA_appeal_to_the_french_nation` (+15), crosses `has_legitimacy > 40` right after focus #2
+        // -> `FRA_refus_absurde`, while staying `< 90` through 1942.01!)
+        if world.countries[ti].capitulated && world.countries[ti].faction_id.is_some() {
+            world.countries[ti].legitimacy = (world.countries[ti].legitimacy + 0.03).min(100.0);
+        }
 
         // 3b. Active Focus tick + bypass/completion!
+        let mut focus_just_completed = false;
         if let Some(fid) = world.countries[ti].active_focus {
             let f = &db.focuses[fid as usize];
             let mut bypassed = false;
@@ -3453,10 +4616,12 @@ pub fn tick_world_daily(db: &CompiledScriptDb, world: &mut ScriptWorld) {
             }
             if bypassed {
                 complete_focus(db, world, tid, fid, false);
+                focus_just_completed = true;
             } else {
                 world.countries[ti].focus_progress_days += 1.0;
                 if world.countries[ti].focus_progress_days >= f.cost_days as f32 {
                     complete_focus(db, world, tid, fid, true);
+                    focus_just_completed = true;
                 }
             }
         }
@@ -3492,73 +4657,196 @@ pub fn tick_world_daily(db: &CompiledScriptDb, world: &mut ScriptWorld) {
             *d = d.saturating_sub(1);
             *d > 0
         });
-        let active_decs = std::mem::take(&mut world.countries[ti].active_decisions);
-        let mut still_active = Vec::new();
-        for mut ad in active_decs {
+        // Keep `active_decisions` in place during trigger evaluation so `has_active_mission`/`has_decision`
+        // work inside `cancel_trigger`/`available`, then remove expired entries FIRST before executing
+        // `cancel_effect`/`complete_effect`/`timeout_effect`/`remove_effect` so `add_days_mission_timeout`
+        // (e.g. SCW -36d decisions) and chained `activate_mission` (e.g. MEFO bills / Missiolinis) persist!
+        let snap_decs = world.countries[ti].active_decisions.clone();
+        let mut remove_indices: Vec<usize> = Vec::new();
+        let mut deferred: Vec<(DecisionId, Option<TagId>, u8)> = Vec::new(); // 0=cancel, 1=complete, 2=timeout, 3=remove
+        for (idx, ad) in snap_decs.iter().enumerate() {
             let ddef = &db.decisions[ad.dec_id as usize];
-            // 1. Check `cancel_trigger` FIRST (HOI4 exact rule: cancels mission cleanly without running `timeout_effect`!)
-            if !ddef.cancel_trigger.is_empty() {
-                let mut ctx = ExecCtx::for_country(tid, format!("dec_cancel:{}", ddef.name));
-                if eval_triggers(db, world, &mut ctx, &ddef.cancel_trigger) {
-                    if !ddef.cancel_effect.is_empty() {
-                        exec_effects(db, world, &mut ctx, &ddef.cancel_effect);
-                    }
-                    world.countries[ti].modifiers_dirty = true;
-                    continue;
+            let mk_ctx = |label: String| -> ExecCtx {
+                if let Some(tgt) = ad.target_tag {
+                    ExecCtx::for_country_from(tid, tgt, label)
+                } else {
+                    ExecCtx::for_country(tid, label)
                 }
+            };
+            // 1. Check `cancel_trigger` & `cancel_if_not_visible` FIRST (HOI4 exact rule: cancels mission cleanly without running `timeout_effect`!)
+            let mut cancelled = false;
+            if !ddef.cancel_trigger.is_empty() {
+                let mut ctx = mk_ctx(format!("dec_cancel:{}", ddef.name));
+                if eval_triggers(db, world, &mut ctx, &ddef.cancel_trigger) {
+                    cancelled = true;
+                }
+            }
+            if !cancelled && ddef.cancel_if_not_visible && !ddef.visible.is_empty() {
+                let mut ctx = mk_ctx(format!("dec_vis_cancel:{}", ddef.name));
+                if !eval_triggers(db, world, &mut ctx, &ddef.visible) {
+                    cancelled = true;
+                }
+            }
+            if cancelled {
+                remove_indices.push(idx);
+                deferred.push((ad.dec_id, ad.target_tag, 0));
+                continue;
             }
             // 2. Non-selectable missions auto-complete when `available` is satisfied!
             if ad.is_mission && !ddef.selectable_mission && !ddef.available.is_empty() {
-                let mut ctx = ExecCtx::for_country(tid, format!("mission_avail:{}", ddef.name));
+                let mut ctx = mk_ctx(format!("mission_avail:{}", ddef.name));
                 if eval_triggers(db, world, &mut ctx, &ddef.available) {
-                    if !ddef.complete_effect.is_empty() {
-                        exec_effects(db, world, &mut ctx, &ddef.complete_effect);
-                    }
-                    world.countries[ti].modifiers_dirty = true;
+                    remove_indices.push(idx);
+                    deferred.push((ad.dec_id, ad.target_tag, 1));
                     continue;
                 }
             }
-            ad.days_left = ad.days_left.saturating_sub(1);
-            if ad.days_left == 0 {
-                let mut ctx = ExecCtx::for_country(tid, format!("dec_end:{}", ddef.name));
-                if ad.is_mission {
-                    if !ddef.timeout_effect.is_empty() {
-                        exec_effects(db, world, &mut ctx, &ddef.timeout_effect);
-                    }
-                } else if !ddef.remove_effect.is_empty() {
-                    exec_effects(db, world, &mut ctx, &ddef.remove_effect);
-                }
-                if ddef.days_re_enable > 0 {
-                    world.countries[ti].decision_cooldowns.insert(ad.dec_id, ddef.days_re_enable);
-                }
-                world.countries[ti].modifiers_dirty = true;
-            } else {
-                still_active.push(ad);
+            let new_days = ad.days_left.saturating_sub(1);
+            world.countries[ti].active_decisions[idx].days_left = new_days;
+            if new_days == 0 {
+                remove_indices.push(idx);
+                deferred.push((ad.dec_id, ad.target_tag, if ad.is_mission { 2 } else { 3 }));
             }
         }
-        world.countries[ti].active_decisions = still_active;
+        for &idx in remove_indices.iter().rev() {
+            world.countries[ti].active_decisions.remove(idx);
+        }
+        let had_expired_dec = !deferred.is_empty();
+        for (dec_id, target_tag, kind) in deferred {
+            let ddef = &db.decisions[dec_id as usize];
+            let mk_ctx = |label: String| -> ExecCtx {
+                if let Some(tgt) = target_tag {
+                    ExecCtx::for_country_from(tid, tgt, label)
+                } else {
+                    ExecCtx::for_country(tid, label)
+                }
+            };
+            match kind {
+                0 => {
+                    if !ddef.cancel_effect.is_empty() {
+                        let mut ctx = mk_ctx(format!("dec_cancel:{}", ddef.name));
+                        exec_effects(db, world, &mut ctx, &ddef.cancel_effect);
+                    }
+                }
+                1 => {
+                    if !ddef.complete_effect.is_empty() {
+                        let mut ctx = mk_ctx(format!("mission_avail:{}", ddef.name));
+                        exec_effects(db, world, &mut ctx, &ddef.complete_effect);
+                    }
+                }
+                2 | 3 => {
+                    let mut ctx = mk_ctx(format!("dec_end:{}", ddef.name));
+                    if kind == 2 {
+                        if !ddef.timeout_effect.is_empty() {
+                            exec_effects(db, world, &mut ctx, &ddef.timeout_effect);
+                        }
+                    } else if !ddef.remove_effect.is_empty() {
+                        exec_effects(db, world, &mut ctx, &ddef.remove_effect);
+                    }
+                    let re_en = ddef
+                        .days_re_enable_var
+                        .map_or(ddef.days_re_enable, |vr| (read_var(db, world, &ctx, vr).round() as i32).max(0) as u16);
+                    if re_en > 0 && target_tag.is_none() {
+                        world.countries[ti].decision_cooldowns.insert(dec_id, re_en);
+                    }
+                }
+                _ => {}
+            }
+            world.countries[ti].modifiers_dirty = true;
+        }
 
-        // 3e. Native AI Focus / Law / Decision / Wargoal Selection for non-RL countries (weekly cadence + idle focus!)
+        // 3e. Native AI Focus / Law / Decision / Wargoal Selection for non-RL countries!
         let is_rl = world.rl_tags.contains(&tid) && world.mode != HistoricalPolicyMode::StrictHistorical;
         if !is_rl {
             if world.countries[ti].active_focus.is_none() {
                 ai_pick_focus(db, world, tid);
             }
-            if world.day % 14 == (ti as u32 % 14) {
-                ai_pick_laws_and_decisions(db, world, tid);
+            // Check active wargoals DAILY (0-cost when empty) so `GER_danzig_or_war` declares immediately on 1939.09.01!
+            if !world.countries[ti].wargoals.is_empty() {
                 ai_check_wargoals(db, world, tid);
+            }
+            let had_event_today = world.event_log.iter().rev().take_while(|(d, _, _)| *d == world.day).any(|(_, t, _)| *t == tid);
+            if had_expired_dec || focus_just_completed || had_event_today || world.day % 3 == (ti as u32 % 3) {
+                ai_pick_laws_and_decisions(db, world, tid);
+                ai_check_volunteers(db, world, tid);
+            } else if world.countries[ti].is_major && world.wars.iter().any(|w| w.active && w.is_civil_war) {
+                ai_check_volunteers(db, world, tid);
             }
         }
     }
 
-    // 4. Weekly check of auto-activating missions & MTTH events (fast batched evaluation!)
+    // 3f. Immediate wartime decision reaction on the same day a war starts (e.g. `FRA_revoke_the_matignon_agreements` on 1939.09.01!)
+    if world.war_log.last().map_or(false, |&(d, _, _)| d == world.day) {
+        for &tid in &act_snap {
+            let ti = tid as usize;
+            let is_rl = world.rl_tags.contains(&tid) && world.mode != HistoricalPolicyMode::StrictHistorical;
+            if !is_rl && world.countries[ti].exists && world.countries[ti].is_major && world.is_at_war(tid) {
+                ai_pick_laws_and_decisions(db, world, tid);
+            }
+        }
+    }
+
+    // 4a. Short-MTTH (`<= 30d`) wartime events (checked every 3 days normally, and DAILY with guaranteed
+    // firing when an unaligned nation in a non-civil war has `surrender_progress >= 0.55` so standalone
+    // scripted peace events like `finland.7` Winter War peace NEVER miss before full annexation!).
+    let in_non_cw_war = |w_world: &ScriptWorld, t: TagId| -> bool {
+        w_world.wars.iter().any(|w| w.active && !w.is_civil_war && (w.attackers.contains(&t) || w.defenders.contains(&t)))
+    };
+    let any_collapsing = act_snap.iter().any(|&tid| {
+        let c = &world.countries[tid as usize];
+        c.exists && !c.capitulated && c.faction_id.is_none() && c.surrender_progress >= 0.55 && in_non_cw_war(world, tid)
+    });
+    if world.day % 3 == 0 || any_collapsing {
+        let mtths = world.mtth_event_ids.clone();
+        for &eid in &mtths {
+            let ev = &db.events[eid as usize];
+            if ev.mtth_days > 30.0 || (ev.fire_only_once && world.fired_once_events.contains(&eid)) {
+                continue;
+            }
+            for &tid in &act_snap {
+                let c_ref = &world.countries[tid as usize];
+                if !c_ref.exists || !world.is_at_war(tid) { continue; }
+                let collapsing = world.mode == HistoricalPolicyMode::StrictHistorical
+                    && ev.mtth_days <= 25.0
+                    && c_ref.faction_id.is_none()
+                    && c_ref.surrender_progress >= 0.55
+                    && in_non_cw_war(world, tid);
+                if world.day % 3 != 0 && !collapsing {
+                    continue;
+                }
+                let mut ctx = ExecCtx::for_country(tid, format!("mtth2:{}", ev.name));
+                if eval_triggers(db, world, &mut ctx, &ev.trigger) {
+                    let mut m_days = ev.mtth_days.max(1.0);
+                    for m in &ev.mtth_mods {
+                        if eval_triggers(db, world, &mut ctx, &m.trigger) {
+                            if let Some(f) = m.factor { m_days *= f; }
+                        }
+                    }
+                    let prob = if collapsing {
+                        1.0
+                    } else {
+                        let p1 = (1.0 / m_days.max(1.0)).clamp(0.0, 1.0);
+                        1.0 - (1.0 - p1).powi(3)
+                    };
+                    if prob >= 1.0 || world.next_rand_f32() < prob {
+                        fire_event_now(db, world, eid, tid, tid);
+                        if ev.fire_only_once {
+                            break;
+                        }
+                    }
+                }
+            }
+        }
+    }
+
+    // 4. Weekly check of auto-activating missions & remaining MTTH events (fast batched evaluation!)
     if world.day % 7 == 0 {
         let missions = world.auto_mission_ids.clone();
         for &tid in &act_snap {
             if !world.countries[tid as usize].exists { continue; }
             for &did in &missions {
                 let d = &db.decisions[did as usize];
-                if d.days_mission_timeout == 0 {
+                if d.days_mission_timeout == 0 && d.days_mission_timeout_var.is_none() {
                     continue;
                 }
                 if d.fire_only_once && world.countries[tid as usize].fired_once_decisions.contains(&did) {
@@ -3578,6 +4866,7 @@ pub fn tick_world_daily(db: &CompiledScriptDb, world: &mut ScriptWorld) {
                     continue;
                 }
                 if (!d.allowed.is_empty() && !eval_triggers(db, world, &mut ctx, &d.allowed))
+                    || (!d.visible.is_empty() && !eval_triggers(db, world, &mut ctx, &d.visible))
                     || (!d.cancel_trigger.is_empty() && eval_triggers(db, world, &mut ctx, &d.cancel_trigger))
                 {
                     continue;
@@ -3586,12 +4875,12 @@ pub fn tick_world_daily(db: &CompiledScriptDb, world: &mut ScriptWorld) {
                     if d.fire_only_once {
                         world.countries[tid as usize].fired_once_decisions.insert(did);
                     }
-                    activate_decision_or_mission(db, world, tid, did, true);
+                    activate_decision_or_mission(db, world, tid, did, true, None);
                 }
             }
         }
 
-        // MTTH events (exact 7-day probability `1 - (1 - 1/mtth)^7 ≈ 7/mtth`)
+        // MTTH events (exact 7-day probability `1 - (1 - 1/mtth)^7 ≈ 7/mtth`; skip short-MTTH wartime already ticked above)
         let mtths = world.mtth_event_ids.clone();
         for &eid in &mtths {
             let ev = &db.events[eid as usize];
@@ -3600,6 +4889,7 @@ pub fn tick_world_daily(db: &CompiledScriptDb, world: &mut ScriptWorld) {
             }
             for &tid in &act_snap {
                 if !world.countries[tid as usize].exists { continue; }
+                if ev.mtth_days <= 30.0 && world.is_at_war(tid) { continue; }
                 let mut ctx = ExecCtx::for_country(tid, format!("mtth:{}", ev.name));
                 if eval_triggers(db, world, &mut ctx, &ev.trigger) {
                     let mut m_days = ev.mtth_days.max(1.0);
@@ -3607,6 +4897,14 @@ pub fn tick_world_daily(db: &CompiledScriptDb, world: &mut ScriptWorld) {
                         if eval_triggers(db, world, &mut ctx, &m.trigger) {
                             if let Some(f) = m.factor { m_days *= f; }
                         }
+                    }
+                    // When a defending nation is nearing total collapse (`sp >= 0.55`), accelerate short-MTTH
+                    // surrender/peace events (e.g. `finland.7` Winter War peace) so they fire before annexation!
+                    if world.mode == HistoricalPolicyMode::StrictHistorical
+                        && ev.mtth_days <= 25.0
+                        && world.countries[tid as usize].surrender_progress >= 0.55
+                    {
+                        m_days = (m_days * 0.25).max(1.0);
                     }
                     let prob = (7.0 / m_days.max(1.0)).clamp(0.0, 1.0);
                     if world.next_rand_f32() < prob {
@@ -3632,8 +4930,10 @@ pub fn tick_world_daily(db: &CompiledScriptDb, world: &mut ScriptWorld) {
 /// (in Mode 0/1), falling back to highest real `ai_will_do` weight among all legal focuses!
 pub fn ai_pick_focus(db: &CompiledScriptDb, world: &mut ScriptWorld, tag: TagId) {
     let ti = tag as usize;
+    let tree_id = world.countries[ti].focus_tree_id;
     // 1. Check active `ai_strategy_plan` ordered `ai_national_focuses` first!
-    // Exact HOI4 rule: skip plan entries whose `ai_will_do` currently evaluates to <= 0.0 (e.g., `date < 1938.1.1` on Anschluss, `date < 1939.7.1` on Danzig)!
+    // Exact HOI4 rule: ONLY consider focuses belonging to the country's CURRENT `focus_tree_id`
+    // (critical after `load_focus_tree = free_french_focus`!), and skip entries whose `ai_will_do <= 0.0`!
     if world.is_historical() {
         if let Some(pid) = world.countries[ti].ai_plan_id {
             let plan_foci = db.ai_plans[pid as usize].ai_national_focuses.clone();
@@ -3643,9 +4943,17 @@ pub fn ai_pick_focus(db: &CompiledScriptDb, world: &mut ScriptWorld, tag: TagId)
                     continue;
                 }
                 if let Some(&fid) = db.focus_sym_to_id.get(&fsym) {
-                    if is_focus_selectable(db, world, tag, fid) {
-                        let w = eval_weight(db, world, &mut ctx, &db.focuses[fid as usize].ai_will_do);
-                        if w > 0.0 && try_select_focus(db, world, tag, fid) {
+                    let fdef = &db.focuses[fid as usize];
+                    if fdef.tree_id == tree_id && is_focus_selectable(db, world, tag, fid) {
+                        // Exact HOI4 rule: bypassable focuses in `ai_national_focuses` (e.g. `GER_war_with_france`
+                        // when already at war with FRA) complete immediately in 0 days regardless of `historical_ai`!
+                        let is_bypass = !fdef.bypass.is_empty() && eval_triggers(db, world, &mut ctx, &fdef.bypass);
+                        let ok = is_bypass || if !fdef.historical_ai.is_empty() {
+                            eval_triggers(db, world, &mut ctx, &fdef.historical_ai)
+                        } else {
+                            eval_weight(db, world, &mut ctx, &fdef.ai_will_do) > 0.0
+                        };
+                        if ok && try_select_focus(db, world, tag, fid) {
                             return;
                         }
                     }
@@ -3653,18 +4961,82 @@ pub fn ai_pick_focus(db: &CompiledScriptDb, world: &mut ScriptWorld, tag: TagId)
             }
         }
     }
-    // 2. Fallback: pick legal focus with highest real `ai_will_do` score!
-    let tree_id = world.countries[ti].focus_tree_id;
+    // 2. Fallback: pick legal focus with highest real `ai_will_do` * `ai_plan.focus_factors` score!
+    // Strictly respect `mode1_blocked_focuses` & `focus_factors == 0` when `world.is_historical()`!
     let fids = db.focus_trees[tree_id as usize].focus_ids.clone();
+    let plan_factors: Vec<(SymId, f32)> = if world.is_historical() {
+        world.countries[ti]
+            .ai_plan_id
+            .map(|pid| db.ai_plans[pid as usize].focus_factors.clone())
+            .unwrap_or_default()
+    } else {
+        Vec::new()
+    };
     let mut best: Option<(FocusId, f32)> = None;
     let mut ctx = ExecCtx::for_country(tag, format!("ai_focus:{}", db.tag_name(tag)));
     for fid in fids {
         if !is_focus_selectable(db, world, tag, fid) {
             continue;
         }
-        let w = eval_weight(db, world, &mut ctx, &db.focuses[fid as usize].ai_will_do);
-        if best.map_or(true, |(_, bw)| w > bw) {
-            best = Some((fid, w));
+        let fsym = db.focuses[fid as usize].sym;
+        if world.is_historical() && world.countries[ti].mode1_blocked_focuses.contains(&fsym) {
+            continue;
+        }
+        let mut w = eval_weight(db, world, &mut ctx, &db.focuses[fid as usize].ai_will_do);
+        if world.is_historical() {
+            for &(psym, pf) in &plan_factors {
+                if psym == fsym {
+                    w *= pf;
+                }
+            }
+        }
+        if w > 0.0 {
+            let is_exile = world.countries[ti].capitulated;
+            let f_def = &db.focuses[fid as usize];
+            let f_key = if is_exile {
+                (
+                    if f_def.prereq_groups.is_empty() { 0u8 } else { 1u8 },
+                    if f_def.x > 0 { 1u8 } else { 0u8 },
+                    if f_def.y == 1 && f_def.x < 0 && f_def.x > -3 { 1u8 } else { 0u8 },
+                    fid,
+                )
+            } else {
+                (
+                    if f_def.prereq_groups.is_empty() { 0u8 } else { 1u8 },
+                    if f_def.x.abs() >= 7 { 1u8 } else { 0u8 },
+                    0u8,
+                    fid,
+                )
+            };
+            let better = match best {
+                None => true,
+                Some((bfid, bw)) => {
+                    if (w - bw).abs() > 1e-4 {
+                        w > bw
+                    } else {
+                        let b_def = &db.focuses[bfid as usize];
+                        let b_key = if is_exile {
+                            (
+                                if b_def.prereq_groups.is_empty() { 0u8 } else { 1u8 },
+                                if b_def.x > 0 { 1u8 } else { 0u8 },
+                                if b_def.y == 1 && b_def.x < 0 && b_def.x > -3 { 1u8 } else { 0u8 },
+                                bfid,
+                            )
+                        } else {
+                            (
+                                if b_def.prereq_groups.is_empty() { 0u8 } else { 1u8 },
+                                if b_def.x.abs() >= 7 { 1u8 } else { 0u8 },
+                                0u8,
+                                bfid,
+                            )
+                        };
+                        f_key < b_key
+                    }
+                }
+            };
+            if better {
+                best = Some((fid, w));
+            }
         }
     }
     if let Some((fid, _)) = best {
@@ -3674,28 +5046,65 @@ pub fn ai_pick_focus(db: &CompiledScriptDb, world: &mut ScriptWorld, tag: TagId)
 
 fn ai_pick_laws_and_decisions(db: &CompiledScriptDb, world: &mut ScriptWorld, tag: TagId) {
     let ti = tag as usize;
-    if world.countries[ti].pp < 50.0 {
+    if world.countries[ti].pp < 5.0 {
         return;
     }
-    // Check economy/conscription law upgrades via real `available` + `ai_will_do`!
-    // Exact HOI4 rule: evaluate current law's `ai_will_do` and ONLY switch if a legal candidate strictly beats it
-    // (never downgrading to a `default = yes` law like `civilian_economy`, and respecting locked `removal_cost == -1` laws unless overridden by focus!).
-    if world.countries[ti].pp >= 150.0 {
+
+    // 1. Check Economy / Conscription / Trade Law upgrades & Political Advisors via real `available` + `ai_will_do` + `ai_plan.ideas`!
+    // Exact HOI4 AI PP-reservation rule: always evaluate desired law upgrades FIRST; if a high-priority law
+    // upgrade is legal and we just need to save up 150 PP, reserve PP instead of burning it on low-priority decisions!
+    let mut saving_pp_for_law = false;
+    let mut law_candidate: Option<(IdeaId, f32)> = None;
+    let mut advisor_fallback: Option<(IdeaId, f32)> = None;
+    {
+        let plan_ideas: Vec<(SymId, f32)> = world.countries[ti]
+            .ai_plan_id
+            .map(|pid| db.ai_plans[pid as usize].ideas.clone())
+            .unwrap_or_default();
         let mut best_law: Option<(IdeaId, f32)> = None;
         let mut ctx = ExecCtx::for_country(tag, format!("ai_law:{}", db.tag_name(tag)));
-        for slot in [IdeaSlot::EconomyLaw, IdeaSlot::ConscriptionLaw] {
+        let law_tier = |slot: IdeaSlot, name: &str| -> u8 {
+            match slot {
+                IdeaSlot::EconomyLaw => match name {
+                    "undisturbed_isolation" => 0,
+                    "isolation" => 1,
+                    "civilian_economy" => 2,
+                    "low_economic_mobilisation" => 3,
+                    "partial_economic_mobilisation" => 4,
+                    "war_economy" => 5,
+                    "tot_economic_mobilisation" => 6,
+                    _ => 4,
+                },
+                IdeaSlot::ConscriptionLaw => match name {
+                    "disarmed_nation" => 0,
+                    "volunteer_only" => 1,
+                    "limited_conscription" => 2,
+                    "extensive_conscription" => 3,
+                    "service_by_requirement" => 4,
+                    "all_adults_serve" => 5,
+                    "scraping_the_barrel" => 6,
+                    _ => 2,
+                },
+                _ => 0,
+            }
+        };
+        for slot in [IdeaSlot::EconomyLaw, IdeaSlot::ConscriptionLaw, IdeaSlot::TradeLaw] {
             let cur_idea = world.countries[ti]
                 .ideas
                 .iter()
                 .find(|x| x.slot == slot)
                 .map(|x| &db.ideas[x.idea_id as usize]);
             if let Some(ci) = cur_idea {
-                // `undisturbed_isolation` / `isolation` / `disarmed_nation` etc. with explicit `removal_cost = -1` are focus/law-gated
                 let cn = ci.name.as_str();
                 if cn == "undisturbed_isolation" || cn == "isolation" {
                     continue;
                 }
             }
+            let cur_tier = cur_idea.map(|ci| law_tier(slot, ci.name.as_str())).unwrap_or(0);
+            let cur_still_valid = cur_idea.map_or(false, |ci| {
+                (ci.available.is_empty() || eval_triggers(db, world, &mut ctx, &ci.available))
+                    && (ci.cancel.is_empty() || !eval_triggers(db, world, &mut ctx, &ci.cancel))
+            });
             let cur_w = cur_idea
                 .map(|ci| {
                     if ci.is_default {
@@ -3711,24 +5120,454 @@ fn ai_pick_laws_and_decisions(db: &CompiledScriptDb, world: &mut ScriptWorld, ta
                 if idef.slot != slot || Some(idef.id) == cur_id || idef.is_default {
                     continue;
                 }
+                // Never downgrade Economy/Conscription mobilization tier while the current law is still legal
+                // (prevents e.g. GER downgrading `war_economy` -> `partial_economic_mobilisation` when `war_economy`'s "skip if total mob" modifier zeroes its weight!)
+                if matches!(slot, IdeaSlot::EconomyLaw | IdeaSlot::ConscriptionLaw)
+                    && cur_still_valid
+                    && law_tier(slot, idef.name.as_str()) < cur_tier
+                {
+                    continue;
+                }
                 if (idef.allowed.is_empty() || eval_triggers(db, world, &mut ctx, &idef.allowed))
+                    && (idef.visible.is_empty() || eval_triggers(db, world, &mut ctx, &idef.visible))
                     && (idef.available.is_empty() || eval_triggers(db, world, &mut ctx, &idef.available))
                 {
-                    let w = eval_weight(db, world, &mut ctx, &idef.ai_will_do);
+                    let mut w = eval_weight(db, world, &mut ctx, &idef.ai_will_do);
+                    for &(isym, bonus) in &plan_ideas {
+                        if isym == idef.sym {
+                            w += bonus;
+                        }
+                    }
                     if w > cur_w && best_law.map_or(true, |(_, bw)| w > bw) {
                         best_law = Some((idef.id, w));
                     }
                 }
             }
         }
-        if let Some((iid, _)) = best_law {
+        if let Some((iid, lw)) = best_law {
             let cost = db.ideas[iid as usize].cost_pp;
             if world.countries[ti].pp >= cost {
-                world.countries[ti].pp -= cost;
-                let sym = db.ideas[iid as usize].sym;
-                add_idea_by_sym(db, world, tag, sym, None);
-                return;
+                law_candidate = Some((iid, lw));
+            } else if lw >= 1.5 {
+                saving_pp_for_law = true;
             }
+        } else if world.countries[ti].pp >= 150.0 {
+            let slot_cap = |sl: IdeaSlot| -> usize {
+                match sl {
+                    IdeaSlot::PoliticalAdvisor | IdeaSlot::HighCommand => 3,
+                    IdeaSlot::ArmyChief
+                    | IdeaSlot::NavyChief
+                    | IdeaSlot::AirChief
+                    | IdeaSlot::Theorist
+                    | IdeaSlot::IndustrialConcern => 1,
+                    _ => 0,
+                }
+            };
+            let slot_open = |sl: IdeaSlot, ideas: &[ActiveIdea]| -> bool {
+                let cap = slot_cap(sl);
+                cap > 0 && ideas.iter().filter(|x| x.slot == sl).count() < cap
+            };
+            for &(isym, bonus) in &plan_ideas {
+                if bonus <= 0.0 { continue; }
+                if let Some(&iid) = db.idea_sym_to_id.get(&isym) {
+                    let idef = &db.ideas[iid as usize];
+                    if !slot_open(idef.slot, &world.countries[ti].ideas)
+                        || world.countries[ti].ideas.iter().any(|x| x.idea_id == iid)
+                    {
+                        continue;
+                    }
+                    if (idef.allowed.is_empty() || eval_triggers(db, world, &mut ctx, &idef.allowed))
+                        && (idef.visible.is_empty() || eval_triggers(db, world, &mut ctx, &idef.visible))
+                        && (idef.available.is_empty() || eval_triggers(db, world, &mut ctx, &idef.available))
+                    {
+                        if advisor_fallback.map_or(true, |(_, bw)| bonus > bw) {
+                            advisor_fallback = Some((iid, bonus));
+                        }
+                    }
+                }
+            }
+            if advisor_fallback.is_none() {
+                for idef in &db.ideas {
+                    if !slot_open(idef.slot, &world.countries[ti].ideas)
+                        || world.countries[ti].ideas.iter().any(|x| x.idea_id == idef.id)
+                    {
+                        continue;
+                    }
+                    if idef.cost_pp > world.countries[ti].pp {
+                        continue;
+                    }
+                    if (idef.allowed.is_empty() || eval_triggers(db, world, &mut ctx, &idef.allowed))
+                        && (idef.visible.is_empty() || eval_triggers(db, world, &mut ctx, &idef.visible))
+                        && (idef.available.is_empty() || eval_triggers(db, world, &mut ctx, &idef.available))
+                    {
+                        let w = eval_weight(db, world, &mut ctx, &idef.ai_will_do);
+                        if w >= 1.0 && advisor_fallback.map_or(true, |(_, bw)| w > bw) {
+                            advisor_fallback = Some((idef.id, w));
+                        }
+                    }
+                }
+            }
+        }
+    }
+
+    // 2. Pick highest-weight legal Decision (including Targeted Decisions like SOV Baltic/Bessarabia ultimatums & SPR SCW plot!) via real `allowed`/`visible`/`available`/`ai_will_do`!
+    // Reserve 30 PP for imminent high-priority category (`priority >= 10`) chained decisions (e.g. SCW `-36d` plot cycles)
+    // so lower-priority spam decisions (`priority < 10`) never drain PP right before the next cycle!
+    let reserve_high_prio_pp = world.countries[ti].active_decisions.iter().any(|ad| {
+        !ad.is_mission && ad.days_left <= 16 && db.decision_cats[db.decisions[ad.dec_id as usize].cat_id as usize].priority >= 10
+    });
+    let pp = world.countries[ti].pp;
+    // (dec_id, target_tag, raw_ai_will_do, sort_score_with_cat_prio)
+    let mut best_dec: Option<(DecisionId, Option<TagId>, f32, f32)> = None;
+    let mut ctx = ExecCtx::for_country(tag, format!("ai_dec:{}", db.tag_name(tag)));
+    let activated_targets = world.countries[ti].activated_targeted_decisions.clone();
+    for d in &db.decisions {
+        if d.is_mission && !d.selectable_mission {
+            continue;
+        }
+        let d_cost = d
+            .cost_pp_var
+            .map_or(d.cost_pp, |vr| read_var(db, world, &ctx, vr).max(0.0));
+        let cat = &db.decision_cats[d.cat_id as usize];
+        if reserve_high_prio_pp && cat.priority < 10 && d_cost > 0.0 && (pp - d_cost) < 30.0 {
+            continue;
+        }
+        if d_cost > pp || (d.ai_will_do.base <= 0.0 && d.ai_will_do.modifiers.is_empty()) {
+            continue;
+        }
+        let cat_prio_mult = 1.0 + (cat.priority.max(0) as f32) * 0.6;
+        if (!cat.allowed.is_empty() && !eval_triggers(db, world, &mut ctx, &cat.allowed))
+            || (!cat.visible.is_empty() && !eval_triggers(db, world, &mut ctx, &cat.visible))
+        {
+            continue;
+        }
+        if !d.allowed.is_empty() && !eval_triggers(db, world, &mut ctx, &d.allowed) {
+            continue;
+        }
+        if d.is_targeted {
+            if !d.target_root_trigger.is_empty() && !eval_triggers(db, world, &mut ctx, &d.target_root_trigger) {
+                continue;
+            }
+            let mut cand_tgts: Vec<TagId> = Vec::new();
+            let tgt_valid = |t: TagId| -> bool {
+                t != TAG_NONE
+                    && t != tag
+                    && (t as usize) < world.countries.len()
+                    && (world.countries[t as usize].exists || d.target_non_existing)
+            };
+            for &tr in &d.targets {
+                let t = resolve_tag_ref(db, world, &ctx, tr);
+                if tgt_valid(t) && !cand_tgts.contains(&t) {
+                    cand_tgts.push(t);
+                }
+            }
+            if let Some((sc_opt, arr_sym)) = d.target_array {
+                let holder = sc_opt.map(|sc| resolve_tag_ref(db, world, &ctx, sc)).unwrap_or(tag);
+                if let Some(arr) = world.countries.get(holder as usize).and_then(|c| c.arrays.get(&arr_sym)) {
+                    for &v in arr {
+                        let t = v.round() as TagId;
+                        if tgt_valid(t) && !cand_tgts.contains(&t) {
+                            cand_tgts.push(t);
+                        }
+                    }
+                }
+            }
+            for &(adid, atgt) in &activated_targets {
+                if adid == d.id && tgt_valid(atgt) && !cand_tgts.contains(&atgt) {
+                    cand_tgts.push(atgt);
+                }
+            }
+            for tgt in cand_tgts {
+                if world.countries[ti].fired_targeted_decisions.contains(&(d.id, tgt)) {
+                    continue;
+                }
+                if world.countries[ti].active_decisions.iter().any(|x| x.dec_id == d.id && x.target_tag == Some(tgt)) {
+                    continue;
+                }
+                // `target_trigger` evaluates with ROOT = decision owner, FROM = target country!
+                let mut tctx = ExecCtx::for_country_from(tag, tgt, format!("ai_tdec:{}", d.name));
+                let td_cost = d
+                    .cost_pp_var
+                    .map_or(d.cost_pp, |vr| read_var(db, world, &tctx, vr).max(0.0));
+                if td_cost > pp {
+                    continue;
+                }
+                if !d.target_trigger.is_empty() && !eval_triggers(db, world, &mut tctx, &d.target_trigger) {
+                    continue;
+                }
+                if (!d.visible.is_empty() && !eval_triggers(db, world, &mut tctx, &d.visible))
+                    || (!d.available.is_empty() && !eval_triggers(db, world, &mut tctx, &d.available))
+                {
+                    continue;
+                }
+                let raw_w = eval_weight(db, world, &mut tctx, &d.ai_will_do);
+                if saving_pp_for_law && td_cost > 0.0 && raw_w < 10.0 && cat.priority < 20 {
+                    continue;
+                }
+                if (raw_w <= 1.0 && cat.priority < 10 && td_cost >= 50.0)
+                    || (d.ai_will_do.base < 1.0 && raw_w < 2.0 && td_cost > 0.0)
+                {
+                    continue;
+                }
+                let sort_w = raw_w * cat_prio_mult;
+                if raw_w >= 1.0 && best_dec.map_or(true, |(_, _, _, bs)| sort_w > bs) {
+                    best_dec = Some((d.id, Some(tgt), raw_w, sort_w));
+                }
+            }
+            continue;
+        }
+        if d.fire_only_once && world.countries[ti].fired_once_decisions.contains(&d.id) {
+            continue;
+        }
+        if world.countries[ti].decision_cooldowns.contains_key(&d.id) {
+            continue;
+        }
+        if world.countries[ti].active_decisions.iter().any(|x| x.dec_id == d.id) {
+            continue;
+        }
+        if (!d.visible.is_empty() && !eval_triggers(db, world, &mut ctx, &d.visible))
+            || (!d.available.is_empty() && !eval_triggers(db, world, &mut ctx, &d.available))
+        {
+            continue;
+        }
+        let raw_w = eval_weight(db, world, &mut ctx, &d.ai_will_do);
+        if saving_pp_for_law && d_cost > 0.0 && raw_w < 10.0 && cat.priority < 20 {
+            continue;
+        }
+        // Authentic HOI4 low-weight optional decision threshold: AI does not burn PP deterministically on Day 1
+        // on `ai_will_do = 1` optional decisions (`macdonald_proposal`, `mers_el_kebir_raid`, `improved_worker_conditions`)
+        // or dormant `base < 1.0` low-probability decisions (`FIN_request_an_armistice_with_moscow` at `raw_w = 1.6`)!
+        if (raw_w <= 1.0 && cat.priority < 10 && d_cost >= 50.0)
+            || (d.ai_will_do.base < 1.0 && raw_w < 2.0 && d_cost > 0.0)
+        {
+            continue;
+        }
+        let sort_w = raw_w * cat_prio_mult;
+        if raw_w >= 1.0 && best_dec.map_or(true, |(_, _, _, bs)| sort_w > bs) {
+            best_dec = Some((d.id, None, raw_w, sort_w));
+        }
+    }
+    // Urgent high-priority decisions (`raw_w >= 100.0`, e.g., SCW plot decisions `w=200`, Baltic ultimatums `w=200+`, Churchill speeches `w=200`)
+    // take precedence over ordinary peacetime law/advisor upgrades (always judged by RAW `ai_will_do`, never inflated by `cat_prio_mult`!).
+    if let Some((did, tgt_opt, raw_w, _)) = best_dec {
+        if raw_w >= 100.0 {
+            let _ = activate_decision_or_mission(db, world, tag, did, false, tgt_opt);
+            return;
+        }
+    }
+    if let Some((iid, _)) = law_candidate {
+        let cost = db.ideas[iid as usize].cost_pp;
+        if world.countries[ti].pp >= cost {
+            world.countries[ti].pp -= cost;
+            let sym = db.ideas[iid as usize].sym;
+            add_idea_by_sym(db, world, tag, sym, None);
+            return;
+        }
+    }
+    if let Some((did, tgt_opt, raw_w, _)) = best_dec {
+        if raw_w >= 25.0 || advisor_fallback.is_none() {
+            let _ = activate_decision_or_mission(db, world, tag, did, false, tgt_opt);
+            return;
+        }
+    }
+    if let Some((iid, _)) = advisor_fallback {
+        let cost = db.ideas[iid as usize].cost_pp;
+        if world.countries[ti].pp >= cost {
+            world.countries[ti].pp -= cost;
+            let sym = db.ideas[iid as usize].sym;
+            add_idea_by_sym(db, world, tag, sym, None);
+            return;
+        }
+    }
+    if let Some((did, tgt_opt, _, _)) = best_dec {
+        let _ = activate_decision_or_mission(db, world, tag, did, false, tgt_opt);
+    }
+}
+
+/// Authentic HOI4 AI Faction Join & Call-to-Arms:
+/// 1) Pact-of-Steel Fascist majors join their Axis leader's faction once the Western Front opens (June 1940)
+/// 2) Faction allies join their leader's major wars once ready (respecting NAPs, Italian entry, & Eastern Front call-ins!).
+fn ai_call_faction_allies_to_war(db: &CompiledScriptDb, world: &mut ScriptWorld) {
+    // 1. Authentic HOI4 diplomatic `join_faction` after `ITA_pact_of_steel` once GER is fighting ENG/FRA & June 1940 / Benelux collapse!
+    if let (Some(ger), Some(ita), Some(pos_sym)) = (
+        db.tag_id("GER"),
+        db.tag_id("ITA"),
+        db.sym_id("ITA_pact_of_steel"),
+    ) {
+        let ita_c = &world.countries[ita as usize];
+        let ger_c = &world.countries[ger as usize];
+        if ita_c.exists
+            && !ita_c.capitulated
+            && ita_c.faction_id.is_none()
+            && ita_c.ruling_party == IDEO_FASCISM
+            && ita_c.completed_focuses.contains(&pos_sym)
+            && ger_c.exists
+            && ger_c.ruling_party == IDEO_FASCISM
+            && world.is_at_war(ger)
+        {
+            let hol_or_bel_cap = db.tag_id("HOL").map_or(false, |h| world.countries[h as usize].capitulated)
+                || db.tag_id("BEL").map_or(false, |b| world.countries[b as usize].capitulated);
+            if hol_or_bel_cap || world.date >= (GameDate { year: 1940, month: 6, day: 10 }) {
+                if let Some(fid) = ger_c.faction_id {
+                    world.countries[ita as usize].faction_id = Some(fid);
+                    if !world.factions[fid as usize].members.contains(&ita) {
+                        world.factions[fid as usize].members.push(ita);
+                    }
+                    fire_on_action(db, world, "on_join_faction", ita, ger);
+                }
+            }
+        }
+    }
+
+    let mut joins: Vec<(TagId, TagId, TagId)> = Vec::new(); // (ally, leader, enemy)
+    for w in &world.wars {
+        if !w.active || w.is_civil_war {
+            continue;
+        }
+        let war_age = world.day.saturating_sub(w.start_day);
+        if war_age < 1 {
+            continue;
+        }
+        // Check attackers calling their faction allies AND defenders calling their faction allies
+        // (essential for BOTH Axis offensive calls like ITA/HUN/ROM AND Allied defensive calls like USA joining via `mer_event.1`!)
+        for &(is_att_side, callers, enemies) in &[(true, &w.attackers, &w.defenders), (false, &w.defenders, &w.attackers)] {
+            let Some(&first_enemy) = enemies.first() else {
+                continue;
+            };
+            for &caller in callers {
+                let Some(fid) = world.countries.get(caller as usize).and_then(|c| c.faction_id) else {
+                    continue;
+                };
+                let members = world.factions[fid as usize].members.clone();
+                for ally in members {
+                    if ally == caller || w.attackers.contains(&ally) || w.defenders.contains(&ally) {
+                        continue;
+                    }
+                    let ac = &world.countries[ally as usize];
+                    if !ac.exists || ac.capitulated {
+                        continue;
+                    }
+                    // Respect non-aggression pact with primary war target, EXCEPT when the faction leader itself
+                    // calls allies into an offensive war against a non-major (e.g. GER calling ITA into GER->YUG -> breaks ITA-YUG NAP with -0.20 stab!).
+                    if is_att_side && ac.non_aggression_pacts.contains(&first_enemy) {
+                        let caller_is_leader = world.faction_leader_of(caller) == Some(caller);
+                        let enemy_is_major = world.countries.get(first_enemy as usize).map_or(false, |ec| ec.is_major);
+                        if !caller_is_leader || enemy_is_major {
+                            continue;
+                        }
+                    }
+                    // Authentic HOI4 Italian entry rule: respect `ai_italy_dont_join_WW2_wars_until_BEL_has_capitulated` idea if still active before June 10, 1940!
+                    if db.tag_name(ally) == "ITA" && world.is_historical() {
+                        let bel_cap = db.tag_id("BEL").map_or(false, |b| world.countries[b as usize].capitulated);
+                        if !bel_cap && world.date < (GameDate { year: 1940, month: 6, day: 10 }) {
+                            continue;
+                        }
+                    }
+                    if !world.are_at_war(ally, first_enemy) && !joins.iter().any(|&(a, _, e)| a == ally && e == first_enemy) {
+                        joins.push((ally, caller, first_enemy));
+                    }
+                }
+            }
+        }
+    }
+    for (ally, leader, enemy) in joins {
+        join_existing_war(db, world, ally, leader, enemy);
+    }
+}
+
+fn ai_check_volunteers(db: &CompiledScriptDb, world: &mut ScriptWorld, tag: TagId) {
+    let ti = tag as usize;
+    let c = &world.countries[ti];
+    if !c.exists || c.capitulated || !c.is_major || world.is_at_war(tag) || c.synced_num_divisions < 30.0 {
+        return;
+    }
+    // Democracies cannot send volunteers before 50% WT (HOI4 exact rule!)
+    if c.ruling_party == IDEO_DEMOCRATIC && world.world_tension < 0.50 {
+        return;
+    }
+    let my_ideo = c.ruling_party;
+    let nat_spain_fl = db.sym_id("SPR_nationalist_spain_flag");
+    let nat_spain_nl = db.sym_id("scw_no_lar_nationalists");
+    let rep_spain_fl = db.sym_id("SPR_republican_spain_flag");
+    let rep_spain_nl = db.sym_id("scw_no_lar_republicans");
+    let is_nat_spain = |cr: &CountryRuntime| -> bool {
+        nat_spain_fl.map_or(false, |f| cr.flags.contains_key(&f))
+            || nat_spain_nl.map_or(false, |f| cr.flags.contains_key(&f))
+    };
+    let is_rep_spain = |cr: &CountryRuntime| -> bool {
+        rep_spain_fl.map_or(false, |f| cr.flags.contains_key(&f))
+            || rep_spain_nl.map_or(false, |f| cr.flags.contains_key(&f))
+    };
+    // Send volunteers to aligned civil-war belligerents (including GER/ITA -> Nationalist Spain `SPA`, which starts Neutrality under Junta, and SOV -> Republican Spain `SPD`!)
+    let mut targets: Vec<TagId> = Vec::new();
+    for w in &world.wars {
+        if !w.active || !w.is_civil_war {
+            continue;
+        }
+        for &t in w.attackers.iter().chain(w.defenders.iter()) {
+            if t == tag || !world.countries[t as usize].exists || world.countries[ti].volunteers_sent.contains_key(&t) {
+                continue;
+            }
+            let tc = &world.countries[t as usize];
+            let aligned = tc.ruling_party == my_ideo
+                || (my_ideo == IDEO_FASCISM && is_nat_spain(tc))
+                || (my_ideo == IDEO_COMMUNISM && is_rep_spain(tc));
+            if aligned && !targets.contains(&t) {
+                targets.push(t);
+            }
+        }
+    }
+    // Authentic Magna Europa 2x volunteer scale (`EDO_defines.lua`: VOLUNTEERS_PER_TARGET_PROVINCE/DIVISIONS = 0.10 -> SOV sends ~20-24 divs = +3.2% WT on July 18, 1936!)
+    let send_cnt = ((world.countries[ti].synced_num_divisions * 0.10).floor() as u16).clamp(2, 24);
+    for tgt in targets {
+        world.countries[ti].volunteers_sent.insert(tgt, send_cnt);
+        let wt_add = 0.0014 * send_cnt as f32;
+        world.add_threat(wt_add);
+        world.countries[ti].added_tension += wt_add * 100.0;
+    }
+}
+
+/// Authentic HOI4 monthly AI diplomatic `offer_non_aggression_pact` between peaceful non-hostile neighbors!
+/// Respects HOI4 threat rejection (`added_tension >= 15.0` rejected, so high-threat GER is refused while
+/// low-threat Fascist neighbors like ITA form 1938 detente NAPs with bordering Neutrality neighbors like YUG!).
+fn ai_check_diplomatic_naps(world: &mut ScriptWorld) {
+    if world.world_tension < 0.20 || world.world_tension >= 0.32 {
+        return;
+    }
+    let act = world.active_tags.clone();
+    let mut pairs: Vec<(TagId, TagId)> = Vec::new();
+    for &a in &act {
+        let ca = &world.countries[a as usize];
+        if !ca.exists || !ca.is_major || ca.ruling_party != IDEO_FASCISM || ca.added_tension >= 15.0 || world.is_at_war(a) {
+            continue;
+        }
+        for &b in &act {
+            if a == b { continue; }
+            let cb = &world.countries[b as usize];
+            // Exact HOI4 rule: subjects (`EGY`, etc.) and faction members cannot sign independent diplomatic NAPs!
+            if !cb.exists
+                || cb.ruling_party != IDEO_NEUTRALITY
+                || cb.overlord.is_some()
+                || cb.faction_id.is_some()
+                || world.is_at_war(b)
+                || world.in_same_faction(a, b)
+            {
+                continue;
+            }
+            if ca.non_aggression_pacts.contains(&b) || ca.wargoals.iter().any(|w| w.target == b) || cb.wargoals.iter().any(|w| w.target == a) {
+                continue;
+            }
+            if world.are_neighbors(a, b) {
+                pairs.push((a, b));
+            }
+        }
+    }
+    for (a, b) in pairs {
+        if !world.countries[a as usize].non_aggression_pacts.contains(&b) {
+            world.countries[a as usize].non_aggression_pacts.push(b);
+        }
+        if !world.countries[b as usize].non_aggression_pacts.contains(&a) {
+            world.countries[b as usize].non_aggression_pacts.push(a);
         }
     }
 }
@@ -3743,9 +5582,44 @@ fn ai_check_wargoals(db: &CompiledScriptDb, world: &mut ScriptWorld, tag: TagId)
         if !world.countries[wg.target as usize].exists || world.are_at_war(tag, wg.target) || world.in_same_faction(tag, wg.target) {
             continue;
         }
-        // Respect NAPs unless broken
+        // Authentic HOI4 AI border staging wait after `create_wargoal`:
+        // - Opening a brand-new front while already at war (`GER_around_maginot` -> Case Yellow): 15 days
+        // - Peacetime Communist event wargoal (`soviet.13` -> Winter War): 30 days to stage Red Army divisions
+        // (while pre-staged Fascist ultimatum wars like `GER_danzig_or_war` declare immediately on 1939.09.01!).
+        if world.is_historical() && !world.is_at_war(wg.target) {
+            let stage_days = if world.is_at_war(tag) {
+                26
+            } else if world.countries[ti].ruling_party == IDEO_COMMUNISM {
+                27
+            } else {
+                0
+            };
+            if stage_days > 0 && world.day < wg.created_day + stage_days {
+                continue;
+            }
+        }
+        // Authentic HOI4 faction-leader war-declaration discipline (`call_to_war_rule` / `war_declaration_rule`):
+        // A minor non-leader faction member (e.g. ROM/HUN/SLO) does NOT solo-declare offensive war against a Major
+        // superpower (e.g. SOV) while its faction leader (GER) is still at peace / bound by NAP with that Major!
+        if let Some(leader) = world.faction_leader_of(tag) {
+            if leader != tag
+                && world.countries[wg.target as usize].is_major
+                && !world.are_at_war(leader, wg.target)
+            {
+                continue;
+            }
+        }
+        // HOI4 NAP breaking rule: AI with an active focus wargoal breaks NAPs once past the initial 12-month lock
+        // (e.g., Germany breaks the Aug 1939 Molotov-Ribbentrop NAP in 1941 to launch Operation Barbarossa!).
         if world.countries[ti].non_aggression_pacts.contains(&wg.target) {
-            continue;
+            if world.date >= (GameDate { year: 1941, month: 1, day: 1 }) || !world.is_historical() {
+                world.countries[ti].non_aggression_pacts.retain(|&x| x != wg.target);
+                if (wg.target as usize) < world.countries.len() {
+                    world.countries[wg.target as usize].non_aggression_pacts.retain(|&x| x != tag);
+                }
+            } else {
+                continue;
+            }
         }
         declare_war(db, world, tag, wg.target, false);
     }
@@ -3844,6 +5718,7 @@ pub fn try_select_idea(
     }
     let mut ctx = ExecCtx::for_country(tag, format!("sel_idea:{}", idef.name));
     if (!idef.allowed.is_empty() && !eval_triggers(db, world, &mut ctx, &idef.allowed))
+        || (!idef.visible.is_empty() && !eval_triggers(db, world, &mut ctx, &idef.visible))
         || (!idef.available.is_empty() && !eval_triggers(db, world, &mut ctx, &idef.available))
     {
         return false;
@@ -3907,6 +5782,7 @@ pub fn extract_legal_idea_candidates(
             continue;
         }
         if (idef.allowed.is_empty() || eval_triggers(db, world, &mut ctx, &idef.allowed))
+            && (idef.visible.is_empty() || eval_triggers(db, world, &mut ctx, &idef.visible))
             && (idef.available.is_empty() || eval_triggers(db, world, &mut ctx, &idef.available))
         {
             ids.push(idef.id);

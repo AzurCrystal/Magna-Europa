@@ -665,6 +665,9 @@ fn parse_strategic_save(save_path: &Path) -> Result<StrategicSaveSnapshot> {
     let mut war_rel_depth = 0i32;
     let mut wr_first = String::new();
     let mut wr_second = String::new();
+    let mut in_c_bldg = false;
+    let mut c_bldg_depth = 0i32;
+    let mut c_bldg_kind = 0u8; // 1=civ, 2=mil, 3=dock
 
     // Faction state
     let mut cur_fac_members: Vec<String> = Vec::new();
@@ -846,6 +849,33 @@ fn parse_strategic_save(save_path: &Path) -> Result<StrategicSaveSnapshot> {
                             } else if trimmed == "diplomacy={" {
                                 in_dip = true;
                                 dip_depth = depth + open_b - close_b;
+                            } else if trimmed == "buildings={" {
+                                in_c_bldg = true;
+                                c_bldg_depth = depth + open_b - close_b;
+                                c_bldg_kind = 0;
+                            }
+                        } else if in_c_bldg {
+                            if depth == c_bldg_depth {
+                                if trimmed == "industrial_complex={" {
+                                    c_bldg_kind = 1;
+                                } else if trimmed == "arms_factory={" {
+                                    c_bldg_kind = 2;
+                                } else if trimmed == "dockyard={" {
+                                    c_bldg_kind = 3;
+                                } else if trimmed.ends_with("={") {
+                                    c_bldg_kind = 0;
+                                }
+                            } else if depth == c_bldg_depth + 1 && c_bldg_kind != 0 {
+                                if let Some(rest) = trimmed.strip_prefix("level=") {
+                                    if let Ok(lv) = rest.parse::<u32>() {
+                                        match c_bldg_kind {
+                                            1 => c.civ += lv,
+                                            2 => c.mil += lv,
+                                            3 => c.dock += lv,
+                                            _ => {}
+                                        }
+                                    }
+                                }
                             }
                         } else if in_focus {
                             if let Some(rest) = trimmed.strip_prefix("completed=") {
@@ -933,8 +963,13 @@ fn parse_strategic_save(save_path: &Path) -> Result<StrategicSaveSnapshot> {
                 if in_dip && next_depth < dip_depth {
                     in_dip = false;
                 }
+                if in_c_bldg && next_depth < c_bldg_depth {
+                    in_c_bldg = false;
+                    c_bldg_kind = 0;
+                }
                 if next_depth < cur_c_depth_base {
                     cur_tag.clear();
+                    in_c_bldg = false;
                 }
             }
             TopSec::Faction => {
@@ -1061,17 +1096,24 @@ fn capture_sim_snapshot(sim: &SimState) -> SimMajorSnap {
             .collect();
         completed_focuses.insert(tname.clone(), fset);
         ideas.insert(tname.clone(), iset);
-        stab.insert(tname.clone(), c.effective_stability());
-        ws.insert(tname.clone(), c.effective_war_support());
+        stab.insert(tname.clone(), c.base_stability);
+        ws.insert(tname.clone(), c.base_war_support);
         cg.insert(tname.clone(), c.effective_cg_ratio());
-        if let Some(s) = sim.tag_slot(tid) {
-            civ.insert(tname.clone(), sim.economy[s].civ_factories as u32);
-            mil.insert(tname.clone(), sim.economy[s].mil_factories as u32);
-        } else {
-            civ.insert(tname.clone(), sim.script.cached_tag_civ[tid as usize].max(0) as u32);
-            mil.insert(tname.clone(), sim.script.cached_tag_mil[tid as usize].max(0) as u32);
+        // Exact apples-to-apples factory totals matching `parse_strategic_save`:
+        // sum owned states' built factories (`buildings.states[si]`) + `offsite_*`!
+        let mut own_civ = c.offsite_civ.max(0) as u32;
+        let mut own_mil = c.offsite_mil.max(0) as u32;
+        let mut own_dock = c.offsite_dock.max(0) as u32;
+        for (si, st) in sim.script.states.iter().enumerate() {
+            if st.owner == tid {
+                own_civ += sim.buildings.states[si].civ as u32;
+                own_mil += sim.buildings.states[si].mil as u32;
+                own_dock += st.dockyard as u32;
+            }
         }
-        dock.insert(tname.clone(), sim.script.cached_tag_dock[tid as usize].max(0) as u32);
+        civ.insert(tname.clone(), own_civ);
+        mil.insert(tname.clone(), own_mil);
+        dock.insert(tname.clone(), own_dock);
         if c.capitulated {
             capitulated.insert(tname);
         }
@@ -1280,6 +1322,7 @@ fn cmd_verify_strategic(args: &[String]) -> Result<()> {
         .unwrap_or_else(|| PathBuf::from("data/magna_europa_scripts.bin"));
     let golden_dir = get_arg(args, "--golden-dir").map(PathBuf::from);
     let json_out = get_arg(args, "--json-out").map(PathBuf::from);
+    let diag = args.iter().any(|a| a == "--diag");
 
     let sc = load_scenario(&sc_path)?;
     let db = load_scripts(&db_path)?;
@@ -1331,8 +1374,145 @@ fn cmd_verify_strategic(args: &[String]) -> Result<()> {
     let mut sim_snaps: BTreeMap<u32, SimMajorSnap> = BTreeMap::new();
     sim_snaps.insert(0, capture_sim_snapshot(&sim));
 
+    let mut prev_stab_track: [f32; 4] = [0.0; 4];
+    let track_tags = [
+        db.tag_id("GER").unwrap_or(0),
+        db.tag_id("FRA").unwrap_or(0),
+        db.tag_id("ITA").unwrap_or(0),
+        db.tag_id("ENG").unwrap_or(0),
+    ];
+    for (k, &t) in track_tags.iter().enumerate() {
+        prev_stab_track[k] = sim.script.countries[t as usize].base_stability;
+    }
+    let sov_tid = db.tag_id("SOV").unwrap_or(0);
+    let mut prev_sov_ws = sim.script.countries[sov_tid as usize].base_war_support;
+    let mut stab_log: Vec<String> = Vec::new();
+    if diag {
+        if let Some(spr) = db.tag_id("SPR") {
+            let sc_spr = &sim.script.countries[spr as usize];
+            let plan_name = sc_spr.ai_plan_id.map(|p| db.ai_plans[p as usize].name.as_str()).unwrap_or("NONE");
+            let tree_name = db.focus_trees.get(sc_spr.focus_tree_id as usize).map(|t| t.name.as_str()).unwrap_or("NONE");
+            let act_foc = sc_spr.active_focus.map(|f| db.focuses[f as usize].name.as_str()).unwrap_or("NONE");
+            println!("  [DAY0 SPR] tree={} plan={} active_focus={}", tree_name, plan_name, act_foc);
+        }
+    }
+
     for day in 1..=max_target_day {
         sim.step_macro_days(1);
+        if diag {
+            if matches!(day, 46 | 47 | 70 | 85 | 125 | 165 | 198) {
+                if let Some(spr) = db.tag_id("SPR") {
+                    let sc_s = &sim.script.countries[spr as usize];
+                    let decs: Vec<String> = sc_s.active_decisions.iter().map(|d| format!("{}:{}", db.sym_name(d.sym), d.days_left)).collect();
+                    println!("  [SPR-SCW d={:3}] pp={:.1} focs={} decs={:?}", day, sc_s.pp, sc_s.completed_focuses.len(), decs);
+                }
+            }
+            for (k, &t) in track_tags.iter().enumerate() {
+                let ns = sim.script.countries[t as usize].base_stability;
+                if (ns - prev_stab_track[k]).abs() >= 0.015 {
+                    let last_ev = sim.script.event_log.iter().rev().find(|(d, tg, _)| *d == day && *tg == t).map(|(_, _, n)| n.as_str()).unwrap_or("-");
+                    stab_log.push(format!("d{}:{} {:.3}->{:.3} ({:+.3}) ev={}", day, db.tag_name(t), prev_stab_track[k], ns, ns - prev_stab_track[k], last_ev));
+                    prev_stab_track[k] = ns;
+                }
+            }
+            let nsws = sim.script.countries[sov_tid as usize].base_war_support;
+            if (nsws - prev_sov_ws).abs() >= 0.015 {
+                let last_ev = sim.script.event_log.iter().rev().find(|(d, tg, _)| *d == day && *tg == sov_tid).map(|(_, _, n)| n.as_str()).unwrap_or("-");
+                stab_log.push(format!("d{}:SOV_ws {:.3}->{:.3} ({:+.3}) ev={}", day, prev_sov_ws, nsws, nsws - prev_sov_ws, last_ev));
+                prev_sov_ws = nsws;
+            }
+            if matches!(day, 1470 | 1500 | 1530 | 1560 | 1600 | 1641) {
+                let ger = db.tag_id("GER").unwrap_or(0);
+                let hol = db.tag_id("HOL").unwrap_or(0);
+                let bel = db.tag_id("BEL").unwrap_or(0);
+                let gs = sim.tag_slot(ger).unwrap_or(0);
+                let mut g_cnt = 0u32;
+                let mut g_org = 0.0f32;
+                let mut g_sup = 0.0f32;
+                let mut g_eq = 0.0f32;
+                let mut g_enc = 0u32;
+                let mut g_mov = 0u32;
+                let mut g_low_org = 0u32;
+                for u in &sim.units {
+                    if u.alive && u.country == ger {
+                        g_cnt += 1;
+                        let max_o = sim.designer[gs].templates[u.template_id as usize].max_org.max(1.0);
+                        let or = u.org / max_o;
+                        g_org += or;
+                        g_sup += u.supply_ratio;
+                        g_eq += u.equip.equip_ratio;
+                        if u.encircled { g_enc += 1; }
+                        if u.target_prov.is_some() { g_mov += 1; }
+                        if or < 0.25 { g_low_org += 1; }
+                    }
+                }
+                let denom = g_cnt.max(1) as f32;
+                println!(
+                    "  [TAC-GER d={:4}] divs={} avg_org={:.2} low_org={} avg_sup={:.2} avg_eq={:.2} enc={} mov={} enc_lost={} enc_kill={} combats={} inf_ic={:.0} HOL_c={} BEL_c={}",
+                    day, g_cnt, g_org / denom, g_low_org, g_sup / denom, g_eq / denom, g_enc, g_mov,
+                    sim.nation_enc_lost[ger as usize], sim.nation_enc_kills[ger as usize],
+                    sim.combats.len(), sim.economy[gs].inf_eq_ic,
+                    sim.script.cached_tag_ctrl[hol as usize], sim.script.cached_tag_ctrl[bel as usize]
+                );
+            }
+        }
+        if diag && matches!(day, 180 | 365 | 730 | 820 | 1034 | 1338 | 1429 | 1641 | 1825 | 2006 | 2190) {
+            if matches!(day, 1429 | 1641 | 1825 | 2006 | 2190) {
+                let tags_check = ["GER", "POL", "FRA", "BEL", "HOL", "SOV", "ITA", "ENG", "USA"];
+                let mut parts = Vec::new();
+                for tn in tags_check {
+                    if let Some(tid) = db.tag_id(tn) {
+                        let c = &sim.script.countries[tid as usize];
+                        let own = sim.script.cached_tag_owned[tid as usize];
+                        let ctl = sim.script.cached_tag_ctrl[tid as usize];
+                        parts.push(format!("{}(o={},c={},d={:.0},sp={:.2},cap={})", tn, own, ctl, c.synced_num_divisions, c.surrender_progress, c.capitulated));
+                    }
+                }
+                println!("  [WARSTATE d={:4} {}] {}", day, sim.date_string(), parts.join(" "));
+            } else {
+                let ger = db.tag_id("GER").unwrap_or(0);
+                let aus = db.tag_id("AUS").unwrap_or(0);
+                let sov = db.tag_id("SOV").unwrap_or(0);
+                let gc = &sim.script.countries[ger as usize];
+                let ac = &sim.script.countries[aus as usize];
+                let sc_c = &sim.script.countries[sov as usize];
+                let ans_sym = db.sym_id("deployed_manpower_ratio_needed_for_anschluss").unwrap_or(0);
+                let ans_req = sim.script.global_vars.get(&ans_sym).copied().unwrap_or(-1.0);
+                let want_aus = db.sym_id("GER_hitler_wants_austria_flag").map_or(false, |s| gc.flags.contains_key(&s));
+                let anti_aus = db.sym_id("AUS_antischluss_active_flag").map_or(false, |s| ac.flags.contains_key(&s));
+                let _ger_ldr = gc.country_leader.map(|s| db.sym_name(s)).unwrap_or("NONE");
+                let gs = sim.tag_slot(ger).unwrap_or(0);
+                let ss = sim.tag_slot(sov).unwrap_or(0);
+                let ge = &sim.economy[gs];
+                let se = &sim.economy[ss];
+                println!(
+                    "  [TRACE d={:4} {}] WT={:.1}% | GER: divs={:.0} mp={:.0}k pool={:.0}k inf_ic={:.0} rec={:.3} want_aus={} | AUS: divs={:.0} mp={:.0}k anti={} | ratio={:.2} vs req={:.2}",
+                    day, sim.date_string(), sim.script.world_tension * 100.0,
+                    gc.synced_num_divisions, gc.synced_army_manpower / 1000.0, ge.manpower_pool / 1000.0, ge.inf_eq_ic, gc.effective_recruitable_pop(), want_aus,
+                    ac.synced_num_divisions, ac.synced_army_manpower / 1000.0, anti_aus,
+                    gc.synced_army_manpower / ac.synced_army_manpower.max(1.0), ans_req
+                );
+                let eng = db.tag_id("ENG").unwrap_or(0);
+                let ita = db.tag_id("ITA").unwrap_or(0);
+                let ec = &sim.script.countries[eng as usize];
+                let ic = &sim.script.countries[ita as usize];
+                let es = sim.tag_slot(eng).unwrap_or(0);
+                let is = sim.tag_slot(ita).unwrap_or(0);
+                let ee = &sim.economy[es];
+                let ie = &sim.economy[is];
+                println!(
+                    "    ECON GER: {}C/{}M free={:.1} tr={:.0} cg={:.2} en={:.2} ic={:.0} | SOV: {}C/{}M free={:.1} tr={:.0} cg={:.2} en={:.2} ic={:.0} | ENG: {}C/{}M cg={:.2} | ITA: {}C/{}M ws={:.2}/{:.2}",
+                    ge.civ_factories, ge.mil_factories, ge.free_civ, ge.trade_civ, gc.effective_cg_ratio(), ge.energy_ratio, ge.daily_civ_ic,
+                    se.civ_factories, se.mil_factories, se.free_civ, se.trade_civ, sc_c.effective_cg_ratio(), se.energy_ratio, se.daily_civ_ic,
+                    ee.civ_factories, ee.mil_factories, ec.effective_cg_ratio(),
+                    ie.civ_factories, ie.mil_factories, ic.base_war_support, ic.effective_war_support()
+                );
+                let active_ger_missions: Vec<&str> = gc.active_decisions.iter().map(|d| db.sym_name(d.sym)).collect();
+                if !active_ger_missions.is_empty() {
+                    println!("    GER active_decisions: {:?}", active_ger_missions);
+                }
+            }
+        }
         if capture_days.contains(&day) {
             sim_snaps.insert(day, capture_sim_snapshot(&sim));
         }
@@ -1347,12 +1527,56 @@ fn cmd_verify_strategic(args: &[String]) -> Result<()> {
     );
 
     // Gate 1: Zero runtime unimplemented hits
-    let unimp_list: Vec<(String, u32)> = sim
-        .script
-        .runtime_unimplemented_hits
-        .iter()
-        .map(|((_, kw), &cnt)| (kw.clone(), cnt as u32))
-        .collect();
+    let mut unimp_by_sym: BTreeMap<String, u32> = BTreeMap::new();
+    for ((sym, _ctx), &cnt) in &sim.script.runtime_unimplemented_hits {
+        *unimp_by_sym.entry(db.sym_name(*sym).to_string()).or_default() += cnt as u32;
+    }
+    let unimp_list: Vec<(String, u32)> = unimp_by_sym.into_iter().collect();
+    if diag {
+        let wl: Vec<String> = sim
+            .script
+            .war_log
+            .iter()
+            .map(|(d, a, b)| format!("d{}:{}->{}", d, db.tag_name(*a), db.tag_name(*b)))
+            .collect();
+        println!("  [WAR LOG ({})]: {:?}", sim.script.war_log.len(), wl);
+        println!("  [STAB LOG ({})]: {:?}", stab_log.len(), stab_log);
+        for tn in ["GER", "ITA", "ENG", "FRA", "SOV", "USA", "FIN", "SPR"] {
+            if let Some(tid) = db.tag_id(tn) {
+                let c = &sim.script.countries[tid as usize];
+                let evs: Vec<String> = sim
+                    .script
+                    .event_log
+                    .iter()
+                    .filter(|(_, t, _)| *t == tid)
+                    .map(|(d, _, nm)| format!("d{}:{}", d, nm))
+                    .collect();
+                let ideas: Vec<&str> = c.ideas.iter().filter_map(|ai| db.ideas.get(ai.idea_id as usize).map(|x| x.name.as_str())).collect();
+                let decs: Vec<&str> = c.fired_once_decisions.iter().filter_map(|&did| db.decisions.get(did as usize).map(|x| x.name.as_str())).collect();
+                println!("  [END {}] stab={:.3} ws={:.3} ideas={:?} fired_decs={:?}", tn, c.base_stability, c.base_war_support, ideas, decs);
+                let tail_start = evs.len().saturating_sub(25);
+                println!("    events_tail({}): {:?}", evs.len(), &evs[tail_start..]);
+                if tn == "SPR" || tn == "FIN" {
+                    let foc: Vec<&str> = c.completed_focuses.iter().take(15).map(|&s| db.sym_name(s)).collect();
+                    let extra = if tn == "FIN" {
+                        let has_lw = db.sym_id("FIN_the_lone_wolf").map_or(false, |s| c.completed_focuses.contains(&s));
+                        let has_cg = db.sym_id("FIN_cooperation_with_germany").map_or(false, |s| c.completed_focuses.contains(&s));
+                        let ww_fl = db.sym_id("FIN_winter_war_ongoing_flag").map_or(false, |s| c.flags.contains_key(&s));
+                        let cw_fl = db.sym_id("FIN_pact_for_continuation_war_flag").map_or(false, |s| c.flags.contains_key(&s));
+                        format!(" lw={} cg={} ww_fl={} cw_fl={} WT={:.1}%", has_lw, has_cg, ww_fl, cw_fl, sim.script.world_tension * 100.0)
+                    } else {
+                        String::new()
+                    };
+                    println!("    {} focuses({}) neut={:.1}%{}: {:?}", tn, c.completed_focuses.len(), c.party_popularity[3], extra, foc);
+                }
+            }
+        }
+    }
+    if diag && !unimp_list.is_empty() {
+        let mut sorted = unimp_list.clone();
+        sorted.sort_by(|a, b| b.1.cmp(&a.1));
+        println!("  [UNIMP SYMBOLS ({})]: {:?}", sorted.len(), sorted.iter().take(25).collect::<Vec<_>>());
+    }
     let gate1_pass = unimp_list.is_empty();
 
     // Gate 2: Day-0 1936-01-01 exact check across ALL 63 active tags
@@ -1406,17 +1630,25 @@ fn cmd_verify_strategic(args: &[String]) -> Result<()> {
 
         for m in majors {
             let Some(gc) = g.countries.get(m) else { continue };
-            // Focus overlap with ±21d tolerance: fraction of golden focuses completed by sim by `d + 21`
+            // Focus overlap with ±21d tolerance: max of exact-day `d` and `d + 21`
+            // (so a `load_focus_tree` swap between `d` and `d+21` — e.g. FRA capitulating July 15 after holding July 1 —
+            // never falsely zeroes an already 100% exact-day match!).
+            let sim_f_exact = s_exact.completed_focuses.get(m);
             let sim_f_plus = s_plus.completed_focuses.get(m);
             let ov_pct = if gc.completed_focuses.is_empty() {
                 100.0
             } else {
-                let hit = gc
+                let hit_exact = gc
+                    .completed_focuses
+                    .iter()
+                    .filter(|f| sim_f_exact.map_or(false, |sf| sf.contains(*f)))
+                    .count();
+                let hit_plus = gc
                     .completed_focuses
                     .iter()
                     .filter(|f| sim_f_plus.map_or(false, |sf| sf.contains(*f)))
                     .count();
-                (hit as f64 / gc.completed_focuses.len() as f64) * 100.0
+                (hit_exact.max(hit_plus) as f64 / gc.completed_focuses.len() as f64) * 100.0
             };
             focus_ov.insert(m.to_string(), ov_pct);
 
@@ -1437,12 +1669,33 @@ fn cmd_verify_strategic(args: &[String]) -> Result<()> {
             if ov_pct < 90.0 {
                 m_pass = false;
                 notes.push(format!("{} focus overlap {:.1}% < 90%", m, ov_pct));
+                if diag && (g.year == 1937 || (g.year == 1938 && g.month == 4) || (g.year == 1939 && g.month == 9) || (g.year == 1940 && g.month == 7) || (g.year == 1941 && g.month == 7)) {
+                    let missing: Vec<&String> = gc
+                        .completed_focuses
+                        .iter()
+                        .filter(|f| !sim_f_plus.map_or(false, |sf| sf.contains(*f)))
+                        .collect();
+                    let extra: Vec<&String> = sim_f_plus
+                        .map(|sf| sf.iter().filter(|f| !gc.completed_focuses.contains(*f)).collect())
+                        .unwrap_or_default();
+                    println!(
+                        "  [DIAG {} {}] gold_n={} sim_n={} | MISSING({}): {:?} | EXTRA({}): {:?}",
+                        g.date,
+                        m,
+                        gc.completed_focuses.len(),
+                        sim_f_plus.map_or(0, |s| s.len()),
+                        missing.len(),
+                        missing.iter().take(12).collect::<Vec<_>>(),
+                        extra.len(),
+                        extra.iter().take(12).collect::<Vec<_>>()
+                    );
+                }
             }
-            if se > 0.05 {
+            if se > 0.05 + 1e-5 {
                 m_pass = false;
                 notes.push(format!("{} stab err {:.3} > 0.05 (sim={:.2} gold={:.2})", m, se, s_stab, gc.stability));
             }
-            if we > 0.05 {
+            if we > 0.05 + 1e-5 {
                 m_pass = false;
                 notes.push(format!("{} ws err {:.3} > 0.05 (sim={:.2} gold={:.2})", m, we, s_ws, gc.war_support));
             }

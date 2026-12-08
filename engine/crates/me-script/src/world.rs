@@ -49,6 +49,7 @@ pub struct ActiveDecision {
     pub sym: SymId,
     pub is_mission: bool,
     pub days_left: u16,
+    pub target_tag: Option<TagId>,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -64,6 +65,7 @@ pub struct PendingEvent {
 pub struct Wargoal {
     pub target: TagId,
     pub wargoal_sym: SymId,
+    pub created_day: u32,
     pub expires_day: u32,
 }
 
@@ -74,6 +76,8 @@ pub struct DynamicFaction {
     pub leader: TagId,
     pub members: Vec<TagId>,
     pub active: bool,
+    pub template_goals: Vec<SymId>,
+    pub completed_goals: HashSet<SymId>,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -100,6 +104,7 @@ pub struct StateRuntime {
     pub region_id: u16,
     pub state_cat_sym: SymId,
     pub demilitarized: bool,
+    pub impassable: bool,
     pub infra: u8,
     pub civ: u8,
     pub mil: u8,
@@ -142,12 +147,17 @@ pub struct CountryRuntime {
     pub tag: TagId,
     pub original_tag: TagId,
     pub exists: bool,
+    pub reserved: bool,
+    pub has_pride_of_the_fleet: bool,
     pub is_major: bool,
     pub capitulated: bool,
     pub surrender_progress: f32,
+    pub legitimacy: f32,
     pub capital_state: Option<StateIdx>,
     pub ruling_party: u8,
     pub elections_allowed: bool,
+    pub last_election: Option<GameDate>,
+    pub election_frequency: u16,
     pub party_popularity: [f32; 4],
     pub pp: f32,
     pub cp: f32,
@@ -182,11 +192,15 @@ pub struct CountryRuntime {
     pub active_focus: Option<FocusId>,
     pub focus_progress_days: f32,
     pub completed_focuses: HashSet<SymId>,
+    /// Active parallel/Inner-Circle shining focuses (`activate_shine_on_focus` / `has_shine_effect_on_focus`).
+    pub shining_focuses: HashSet<SymId>,
     pub ideas: Vec<ActiveIdea>,
     pub dyn_mods: Vec<ActiveDynMod>,
     pub active_decisions: Vec<ActiveDecision>,
     pub decision_cooldowns: HashMap<DecisionId, u16>,
     pub fired_once_decisions: HashSet<DecisionId>,
+    pub activated_targeted_decisions: Vec<(DecisionId, TagId)>,
+    pub fired_targeted_decisions: HashSet<(DecisionId, TagId)>,
     pub characters: HashSet<SymId>,
     pub techs: HashSet<SymId>,
     pub doctrines: HashSet<SymId>,
@@ -215,6 +229,7 @@ pub struct CountryRuntime {
     pub synced_manpower_pool: f32,
     pub synced_fuel: f32,
     pub synced_fuel_ratio: f32,
+    pub synced_air_planes: [f32; 4], // [all, fighter, cas, bomber]
     pub synced_equip_stockpile: HashMap<SymId, f32>,
 }
 
@@ -224,12 +239,17 @@ impl CountryRuntime {
             tag,
             original_tag: tag,
             exists: false,
+            reserved: false,
+            has_pride_of_the_fleet: false,
             is_major: false,
             capitulated: false,
             surrender_progress: 0.0,
+            legitimacy: 50.0,
             capital_state: None,
             ruling_party: IDEO_NEUTRALITY,
             elections_allowed: false,
+            last_election: None,
+            election_frequency: 48,
             party_popularity: [25.0, 25.0, 25.0, 25.0],
             pp: 0.0,
             cp: 0.0,
@@ -262,11 +282,14 @@ impl CountryRuntime {
             active_focus: None,
             focus_progress_days: 0.0,
             completed_focuses: HashSet::new(),
+            shining_focuses: HashSet::new(),
             ideas: Vec::new(),
             dyn_mods: Vec::new(),
             active_decisions: Vec::new(),
             decision_cooldowns: HashMap::new(),
             fired_once_decisions: HashSet::new(),
+            activated_targeted_decisions: Vec::new(),
+            fired_targeted_decisions: HashSet::new(),
             characters: HashSet::new(),
             techs: HashSet::new(),
             doctrines: HashSet::new(),
@@ -291,13 +314,16 @@ impl CountryRuntime {
             synced_manpower_pool: 0.0,
             synced_fuel: 0.0,
             synced_fuel_ratio: 1.0,
+            synced_air_planes: [0.0; 4],
             synced_equip_stockpile: HashMap::new(),
         }
     }
 
     #[inline]
     pub fn effective_stability(&self) -> f32 {
-        (self.base_stability + self.modifiers.stability_factor).clamp(0.0, 1.0)
+        // Exact HOI4 `00_defines.lua`: BASE_STABILITY_PARTY_POPULARITY_FACTOR = 0.15
+        let pop_bonus = (self.party_popularity[self.ruling_party.min(3) as usize] / 100.0) * 0.15;
+        (self.base_stability + pop_bonus + self.modifiers.stability_factor).clamp(0.0, 1.0)
     }
 
     #[inline]
@@ -346,6 +372,8 @@ pub struct ScriptWorld {
     pub day: u32,
     pub date: GameDate,
     pub world_tension: f32,
+    /// Exact HOI4 per-source threat ledger (`EDO_defines.lua`: `TENSION_DECAY_DAILY = 0.01` -> `0.0001/day` per source!).
+    pub threat_sources: Vec<f32>,
     pub countries: Vec<CountryRuntime>,
     pub active_tags: Vec<TagId>,
     pub rl_tags: HashSet<TagId>,
@@ -405,6 +433,38 @@ impl ScriptWorld {
             self.mode,
             HistoricalPolicyMode::StrictHistorical | HistoricalPolicyMode::HistoricalPoliticalRail
         )
+    }
+
+    /// Add a positive or negative World Tension delta using authentic HOI4 per-source threat decay!
+    pub fn add_threat(&mut self, delta: f32) {
+        if delta > 0.0 {
+            self.threat_sources.push(delta);
+        } else if delta < 0.0 {
+            let mut rem = -delta;
+            for s in self.threat_sources.iter_mut().rev() {
+                if rem <= 0.0 {
+                    break;
+                }
+                let take = (*s).min(rem);
+                *s -= take;
+                rem -= take;
+            }
+            self.threat_sources.retain(|&x| x > 1e-5);
+        }
+        self.world_tension = self.threat_sources.iter().copied().sum::<f32>().clamp(0.0, 1.0);
+    }
+
+    /// Daily World Tension decay matching `EDO_defines.lua` (`TENSION_DECAY_DAILY = 0.01` on 0..100 scale = `0.0001/day`).
+    pub fn tick_daily_threat_decay(&mut self) {
+        if self.threat_sources.is_empty() {
+            self.world_tension = 0.0;
+            return;
+        }
+        for s in &mut self.threat_sources {
+            *s = (*s - 0.0001).max(0.0);
+        }
+        self.threat_sources.retain(|&x| x > 1e-5);
+        self.world_tension = self.threat_sources.iter().copied().sum::<f32>().clamp(0.0, 1.0);
     }
 
     pub fn recompute_state_caches(&mut self) {
@@ -485,6 +545,26 @@ impl ScriptWorld {
         self.has_any_war(a)
     }
 
+    /// Exact HOI4 effective stability including war penalty (`BASE_STABILITY_WAR_FACTOR = -0.20`).
+    #[inline]
+    pub fn effective_stability_of(&self, tid: TagId) -> f32 {
+        let Some(c) = self.countries.get(tid as usize) else { return 0.5 };
+        let war_pen = if self.has_any_war(tid) { -0.20 } else { 0.0 };
+        let pop_bonus = (c.party_popularity[c.ruling_party.min(3) as usize] / 100.0) * 0.15;
+        (c.base_stability + pop_bonus + war_pen + c.modifiers.stability_factor).clamp(0.0, 1.0)
+    }
+
+    /// Exact HOI4 effective war support including World Tension (`WAR_SUPPORT_TENSION_IMPACT = 0.40`),
+    /// defensive war (`+0.20`), and offensive war (`-0.20`).
+    #[inline]
+    pub fn effective_war_support_of(&self, tid: TagId) -> f32 {
+        let Some(c) = self.countries.get(tid as usize) else { return 0.5 };
+        let wt_bonus = self.world_tension.clamp(0.0, 1.0) * 0.40;
+        let def_bonus = if self.has_defensive_war(tid, None) { 0.20 } else { 0.0 };
+        let off_pen = if self.has_offensive_war(tid, None) && def_bonus == 0.0 { -0.20 } else { 0.0 };
+        (c.base_war_support + wt_bonus + def_bonus + off_pen + c.modifiers.war_support_factor).clamp(0.0, 1.0)
+    }
+
     pub fn has_offensive_war(&self, a: TagId, target: Option<TagId>) -> bool {
         self.wars.iter().any(|w| {
             w.active
@@ -536,16 +616,66 @@ impl ScriptWorld {
             || self.countries.get(b as usize).and_then(|c| c.overlord) == Some(a)
     }
 
+    /// Exact HOI4 `any_home_area_neighbor_country`: countries bordering the contiguous land component
+    /// of controlled states connected to `tag`'s capital state (excludes overseas colonies across seas!).
+    pub fn home_area_neighbors(&self, tag: TagId) -> Vec<TagId> {
+        let mut out = Vec::new();
+        if tag == TAG_NONE || (tag as usize) >= self.countries.len() || self.state_neighbors.len() != self.states.len() {
+            return out;
+        }
+        let Some(cap) = self.countries[tag as usize].capital_state else {
+            return out;
+        };
+        if (cap as usize) >= self.states.len() {
+            return out;
+        }
+        let mut visited = vec![false; self.states.len()];
+        let mut queue = std::collections::VecDeque::new();
+        // Seed BFS from capital state (or any state owned+controlled by `tag` on the capital's continent if capital was lost)
+        if self.states[cap as usize].controller == tag {
+            visited[cap as usize] = true;
+            queue.push_back(cap as usize);
+        } else {
+            let cap_cont = self.states[cap as usize].continent;
+            for (si, st) in self.states.iter().enumerate() {
+                if st.controller == tag && st.continent == cap_cont {
+                    visited[si] = true;
+                    queue.push_back(si);
+                    break;
+                }
+            }
+        }
+        let mut seen_tags = HashSet::new();
+        while let Some(si) = queue.pop_front() {
+            for &nb in &self.state_neighbors[si] {
+                let nbi = nb as usize;
+                let nc = self.states[nbi].controller;
+                if nc == tag {
+                    if !visited[nbi] {
+                        visited[nbi] = true;
+                        queue.push_back(nbi);
+                    }
+                } else if nc != TAG_NONE && seen_tags.insert(nc) {
+                    out.push(nc);
+                }
+            }
+        }
+        out
+    }
+
     pub fn are_neighbors(&self, a: TagId, b: TagId) -> bool {
         if a == b || a == TAG_NONE || b == TAG_NONE {
             return false;
         }
         if self.state_neighbors.len() == self.states.len() {
+            // Exact HOI4 engine rule: country border adjacency uses state `controller` (NOT `owner`!),
+            // so capitulated countries controlling 0 states never block Barbarossa (`GER_war_with_the_ussr`),
+            // and GER controlling Western Poland IS recognized as neighboring SOV in Eastern Poland!
             for (si, st) in self.states.iter().enumerate() {
-                if st.controller == a || st.owner == a {
+                if st.controller == a {
                     for &nb in &self.state_neighbors[si] {
                         let nst = &self.states[nb as usize];
-                        if nst.controller == b || nst.owner == b {
+                        if nst.controller == b {
                             return true;
                         }
                     }
@@ -620,6 +750,35 @@ impl ScriptWorld {
             if let Some(adef) = db.autonomy_states.get(aid as usize) {
                 ms.apply_entries(db, &adef.modifier, &vars);
             }
+        }
+
+        // 6. Active Country Leader trait modifiers (`GER_der_fuhrer`, `dictator`, `il_duce`, etc.!)
+        if let Some(lch) = self.countries[ti].country_leader {
+            let rp = self.countries[ti].ruling_party;
+            if let Some(roles) = db.char_leaders.get(&lch) {
+                if let Some(role) = roles.iter().find(|r| r.ideo == rp).or_else(|| roles.first()) {
+                    ms.apply_entries(db, &role.modifier, &vars);
+                }
+            }
+        }
+
+        // 7. Controlled Gotterdammerung Landmark Buildings (`01_landmark_buildings.txt`: Eiffel Tower, Colosseum, Reichstag, Big Ben, Statue of Liberty, Kremlin, ...)
+        let orig = self.countries[ti].original_tag;
+        for lm in &db.landmarks {
+            if let Some(st) = self.states.get(lm.state_idx as usize) {
+                if st.controller == tag
+                    && (lm.enable_for_controllers.is_empty()
+                        || lm.enable_for_controllers.contains(&tag)
+                        || lm.enable_for_controllers.contains(&orig))
+                {
+                    ms.apply_entries(db, &lm.modifier, &vars);
+                }
+            }
+        }
+
+        // 8. Man the Guns Pride of the Fleet static modifier (`00_static_modifiers.txt`: `pride_of_the_fleet_country = { war_support_factor = 0.05 }`)
+        if self.countries[ti].has_pride_of_the_fleet {
+            ms.war_support_factor += 0.05;
         }
 
         self.countries[ti].modifiers = ms;

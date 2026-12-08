@@ -319,7 +319,7 @@ pub fn resolve_combats_hour(state: &mut SimState) {
             0.0
         };
         if raw_fort_lvl > 0.01 && !att_engaged.is_empty() {
-            state.buildings.damage_fort_in_combat(def_prov as usize, 0.008 * (att_engaged.len() as f32).min(6.0));
+            state.buildings.damage_fort_in_combat(def_prov as usize, 0.0008 * (att_engaged.len() as f32).min(6.0));
         }
 
         // Dynamic NIntel + Cipher Decryption bonus
@@ -472,7 +472,8 @@ pub fn resolve_combats_hour(state: &mut SimState) {
                 })
                 .unwrap_or(0.0);
             let eff_river = (river_pen + ta.river_attack + a_cmd.river_bonus).min(0.0);
-            let fort_pen = (-(fort_lvl * 0.15).min(0.75) + ta.fort_attack + a_cmd.fort_bonus).min(0.0);
+            // Authentic HOI4 multiplicative fort penalty (`-15%` per effective fort level up to `-95%` -> Maginot Line Level 10 holds!)
+            let fort_mult = (1.0 - (fort_lvl * 0.15 - ta.fort_attack - a_cmd.fort_bonus).clamp(0.0, 0.95)).max(0.05);
             let tmpl_terr_mod = ta.terrain_attack[terr_idx]
                 + if terrain_type == TerrainType::Mountain { a_cmd.mountain_bonus } else { 0.0 };
             let enc_pen = if a.encircled { -0.30 } else { 0.0 };
@@ -509,7 +510,6 @@ pub fn resolve_combats_hour(state: &mut SimState) {
                 + terrain.attack_modifier
                 + tmpl_terr_mod
                 + eff_river
-                + fort_pen
                 + enc_pen
                 + sup_pen
                 + exp_mod
@@ -523,8 +523,9 @@ pub fn resolve_combats_hour(state: &mut SimState) {
                 + a_tgt_atk
                 - att_over)
                 * a_cmd.attack_mult
-                * slot_sp_cbt[a_s])
-                .max(0.10);
+                * slot_sp_cbt[a_s]
+                * fort_mult)
+                .max(0.04);
 
             let def_mult = ((1.0
                 + d.entrenchment * 0.02
