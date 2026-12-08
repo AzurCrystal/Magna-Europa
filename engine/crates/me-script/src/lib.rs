@@ -2,9 +2,35 @@
 //! Mandatory 4-Tier Primitive Coverage Auditor, and (M3) Bytecode IR Compiler & VM.
 
 pub mod audit;
+pub mod compiler;
+pub mod ir;
 pub mod lexer;
+pub mod modifiers;
 pub mod parser;
 pub mod vfs;
+pub mod vm;
+pub mod world;
+
+pub use compiler::compile_script_db;
+pub use ir::CompiledScriptDb;
+pub use modifiers::ModifierSet;
+pub use vm::{init_world_1936, tick_world_daily};
+pub use world::{HistoricalPolicyMode, ScriptWorld, SimBridgeOp};
+
+pub fn save_compiled_db(db: &CompiledScriptDb, path: impl AsRef<Path>) -> Result<()> {
+    if let Some(parent) = path.as_ref().parent() {
+        std::fs::create_dir_all(parent)?;
+    }
+    let bytes = bincode::serialize(db)?;
+    std::fs::write(path, bytes)?;
+    Ok(())
+}
+
+pub fn load_compiled_db(path: impl AsRef<Path>) -> Result<CompiledScriptDb> {
+    let bytes = std::fs::read(path)?;
+    let db = bincode::deserialize(&bytes)?;
+    Ok(db)
+}
 
 use anyhow::Result;
 use audit::{CoverageAuditor, CoverageReport, KnownSymbols};
