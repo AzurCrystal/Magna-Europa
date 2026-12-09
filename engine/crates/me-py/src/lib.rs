@@ -861,6 +861,14 @@ impl MeVecEnv {
                                 *w /= rsum;
                             }
                             env.economy[slot].recruit_weights = rw;
+
+                            // Optional construction/repair queue priority override in continuous macro vector (`mdim >= 19`):
+                            // `row[17] >= 0.5` -> auto-repairs prioritized above normal builds; `row[18]` -> `repair_civ_ratio (0..1)`.
+                            if mdim >= 19 {
+                                let prio_rep = row[17] >= 0.5;
+                                let rep_ratio = row[18].clamp(0.0, 1.0);
+                                env.buildings.set_repair_policy(tag, prio_rep, rep_ratio);
+                            }
                         }
 
                         let idx_bn = i * n_rl + r;
@@ -1280,6 +1288,158 @@ impl MeVecEnv {
         dict.set_item("cur_days", PyArray1::from_vec(py, cur_days))?;
         dict.set_item("world_tension", PyArray1::from_vec(py, wt_arr))?;
         dict.set_item("pending_events", PyArray1::from_vec(py, pending_ev).reshape([b, n_rl])?)?;
+        Ok(dict)
+    }
+
+    /// Human-identical Construction UI: queue a map-bound building (`above_repairs=False` sits below auto-repairs,
+    /// matching HOI4 default; `above_repairs=True` places it manually ahead of auto-repairs).
+    #[pyo3(signature = (env_idx, tag_idx, kind, target_id, above_repairs=false))]
+    fn queue_construction(
+        &mut self,
+        env_idx: usize,
+        tag_idx: usize,
+        kind: u8,
+        target_id: u16,
+        above_repairs: bool,
+    ) -> PyResult<bool> {
+        let env = self.envs.get_mut(env_idx).ok_or_else(|| {
+            pyo3::exceptions::PyIndexError::new_err(format!("env_idx {} out of range", env_idx))
+        })?;
+        let &tag = self.rl_tags.get(tag_idx).ok_or_else(|| {
+            pyo3::exceptions::PyIndexError::new_err(format!("tag_idx {} out of range", tag_idx))
+        })?;
+        Ok(env.buildings.queue_order_with_priority(&self.scenario, tag, kind, target_id, above_repairs))
+    }
+
+    /// Human-identical Construction UI: drag/reorder a queued building from `from_idx` to `to_idx`.
+    fn reorder_construction_queue(
+        &mut self,
+        env_idx: usize,
+        tag_idx: usize,
+        from_idx: usize,
+        to_idx: usize,
+    ) -> PyResult<bool> {
+        let env = self.envs.get_mut(env_idx).ok_or_else(|| {
+            pyo3::exceptions::PyIndexError::new_err(format!("env_idx {} out of range", env_idx))
+        })?;
+        let &tag = self.rl_tags.get(tag_idx).ok_or_else(|| {
+            pyo3::exceptions::PyIndexError::new_err(format!("tag_idx {} out of range", tag_idx))
+        })?;
+        Ok(env.buildings.reorder_queue(tag, from_idx, to_idx))
+    }
+
+    /// Human-identical Construction UI: promote a queued building ABOVE auto-repairs (`above_repairs=True`)
+    /// or demote it back below auto-repairs (`above_repairs=False`).
+    #[pyo3(signature = (env_idx, tag_idx, idx, above_repairs=true))]
+    fn promote_construction_order(
+        &mut self,
+        env_idx: usize,
+        tag_idx: usize,
+        idx: usize,
+        above_repairs: bool,
+    ) -> PyResult<bool> {
+        let env = self.envs.get_mut(env_idx).ok_or_else(|| {
+            pyo3::exceptions::PyIndexError::new_err(format!("env_idx {} out of range", env_idx))
+        })?;
+        let &tag = self.rl_tags.get(tag_idx).ok_or_else(|| {
+            pyo3::exceptions::PyIndexError::new_err(format!("tag_idx {} out of range", tag_idx))
+        })?;
+        Ok(env.buildings.set_order_above_repairs(tag, idx, above_repairs))
+    }
+
+    /// Human-identical Construction UI: cancel/remove a queued building at `idx`.
+    fn cancel_construction_order(
+        &mut self,
+        env_idx: usize,
+        tag_idx: usize,
+        idx: usize,
+    ) -> PyResult<bool> {
+        let env = self.envs.get_mut(env_idx).ok_or_else(|| {
+            pyo3::exceptions::PyIndexError::new_err(format!("env_idx {} out of range", env_idx))
+        })?;
+        let &tag = self.rl_tags.get(tag_idx).ok_or_else(|| {
+            pyo3::exceptions::PyIndexError::new_err(format!("tag_idx {} out of range", tag_idx))
+        })?;
+        Ok(env.buildings.cancel_order(tag, idx))
+    }
+
+    /// Human-identical Construction UI: toggle whether auto-repairs run before normal builds (`prioritize_repairs`)
+    /// and adjust the max fraction of free CIVs allocated to auto-repairs (`repair_civ_ratio`, default `1.0`).
+    #[pyo3(signature = (env_idx, tag_idx, prioritize_repairs=true, repair_civ_ratio=1.0))]
+    fn set_repair_queue_policy(
+        &mut self,
+        env_idx: usize,
+        tag_idx: usize,
+        prioritize_repairs: bool,
+        repair_civ_ratio: f32,
+    ) -> PyResult<()> {
+        let env = self.envs.get_mut(env_idx).ok_or_else(|| {
+            pyo3::exceptions::PyIndexError::new_err(format!("env_idx {} out of range", env_idx))
+        })?;
+        let &tag = self.rl_tags.get(tag_idx).ok_or_else(|| {
+            pyo3::exceptions::PyIndexError::new_err(format!("tag_idx {} out of range", tag_idx))
+        })?;
+        env.buildings.set_repair_policy(tag, prioritize_repairs, repair_civ_ratio);
+        Ok(())
+    }
+
+    /// Batch RL control `[B, N_rl]` for auto-repair top-priority & allowed CIV repair ratio (`0.0..=1.0`).
+    fn apply_repair_policies_all<'py>(
+        &mut self,
+        prioritize_repairs: PyReadonlyArray2<'py, u8>,
+        repair_civ_ratio: PyReadonlyArray2<'py, f32>,
+    ) -> PyResult<()> {
+        let b = self.envs.len();
+        let n_rl = self.rl_tags.len();
+        if prioritize_repairs.shape() != [b, n_rl] || repair_civ_ratio.shape() != [b, n_rl] {
+            return Err(pyo3::exceptions::PyValueError::new_err(format!(
+                "Expected shapes [{}, {}], got {:?} and {:?}",
+                b, n_rl, prioritize_repairs.shape(), repair_civ_ratio.shape()
+            )));
+        }
+        let pr = prioritize_repairs.as_slice()?;
+        let rr = repair_civ_ratio.as_slice()?;
+        for (i, env) in self.envs.iter_mut().enumerate() {
+            for (r, &tag) in self.rl_tags.iter().enumerate() {
+                let idx = i * n_rl + r;
+                env.buildings.set_repair_policy(tag, pr[idx] != 0, rr[idx]);
+            }
+        }
+        Ok(())
+    }
+
+    /// Inspect live Construction & Auto-Repair Queue state for `(env_idx, tag_idx)`.
+    fn get_construction_queue<'py>(
+        &self,
+        py: Python<'py>,
+        env_idx: usize,
+        tag_idx: usize,
+    ) -> PyResult<Bound<'py, PyDict>> {
+        let env = self.envs.get(env_idx).ok_or_else(|| {
+            pyo3::exceptions::PyIndexError::new_err(format!("env_idx {} out of range", env_idx))
+        })?;
+        let &tag = self.rl_tags.get(tag_idx).ok_or_else(|| {
+            pyo3::exceptions::PyIndexError::new_err(format!("tag_idx {} out of range", tag_idx))
+        })?;
+        let ti = tag as usize;
+        let prio = env.buildings.repair_priority_top.get(ti).copied().unwrap_or(true);
+        let ratio = env.buildings.repair_civ_ratio.get(ti).copied().unwrap_or(1.0);
+        let dmg = env.buildings.total_damage_for_country(&env.controllers, &env.state_rep_prov, tag);
+        let orders: Vec<(u8, u16, f32, f32, bool)> = env
+            .buildings
+            .build_queues
+            .get(ti)
+            .map(|q| {
+                q.iter()
+                    .map(|o| (o.kind, o.target_id, o.progress_ic, o.cost_ic, o.above_repairs))
+                    .collect()
+            })
+            .unwrap_or_default();
+        let dict = PyDict::new(py);
+        dict.set_item("repair_priority_top", prio)?;
+        dict.set_item("repair_civ_ratio", ratio)?;
+        dict.set_item("damaged_total", dmg)?;
+        dict.set_item("orders", orders)?;
         Ok(dict)
     }
 

@@ -440,7 +440,8 @@ impl NavalState {
                 continue;
             }
             let c_mods = &script.countries[ti].modifiers;
-            let dock_out = (1.0 + c_mods.industrial_capacity_dockyard).clamp(0.4, 2.5);
+            let dock_out = (1.0 + c_mods.industrial_capacity_dockyard - c_mods.eq_ic_mult[5].clamp(-0.25, 0.25))
+                .clamp(0.4, 2.5);
             let daily_ic = live_dock * 2.5 * dock_out;
             // Split 20% to convoys if below 200 convoys, remainder to active `dockyard_focus`
             let conv_share = if self.nations[i].convoys < 200.0 || self.nations[i].dockyard_focus == 0 {
@@ -491,6 +492,22 @@ impl NavalState {
                 1.0
             };
             let sub_m = script.countries[ti].sp_bonus_mults(db).3;
+            let nm = &script.countries[ti].modifiers;
+            let surf_mod = (1.0
+                + nm.naval_damage_factor
+                + nm.naval_hit_chance * 0.5
+                + nm.naval_coordination * 0.35
+                + nm.positioning * 0.35
+                + nm.screening_efficiency * 0.25
+                + nm.navy_capital_attack_factor * 0.35
+                + nm.navy_screen_attack_factor * 0.35
+                + nm.eq_naval_attack.clamp(-0.20, 0.30))
+            .clamp(0.55, 2.20);
+            let sub_mod = (1.0
+                + nm.navy_sub_attack_factor
+                + nm.convoy_raiding_eff * 0.40
+                - nm.eq_sub_visibility.clamp(-0.30, 0.30) * 0.5)
+            .clamp(0.55, 2.20);
 
             let active_z = n.zone_weight.iter().filter(|&&w| w > 0.01).count().max(1);
             let decay_m = Self::strike_force_multiregion_mult(active_z);
@@ -498,8 +515,8 @@ impl NavalState {
             for h in 0..4 {
                 surf_pow += n.ships[h] * n.variants[h].dominance_power;
             }
-            surf_pow *= fuel_m * decay_m;
-            let sub_pow = n.ships[4] * n.variants[4].dominance_power * fuel_m * sub_m;
+            surf_pow *= fuel_m * decay_m * surf_mod;
+            let sub_pow = n.ships[4] * n.variants[4].dominance_power * fuel_m * sub_m * sub_mod;
 
             for z in 0..n_sz {
                 let w = n.zone_weight[z];

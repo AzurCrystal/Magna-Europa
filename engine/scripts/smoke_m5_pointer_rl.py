@@ -300,7 +300,32 @@ def main() -> None:
         assert "TECH_YEARS" not in txt, f"Found stale TECH_YEARS in {p}"
     print(f"[PASS Test 5] Static grep audit: 0 occurrences of FOCUS_PRIO_V5 / TECH_YEARS across engine/python/me_rl/", flush=True)
 
-    print(f"\n=== ALL 5 M5 POINTER RL E2E SMOKE TESTS PASSED in {time.perf_counter() - t0:.2f}s! ===", flush=True)
+    # =========================================================================
+    # TEST 6: Human-Identical Construction & Auto-Repair Queue Controls
+    # =========================================================================
+    q0 = env_m1.get_construction_queue(0, 0)
+    assert q0["repair_priority_top"] is True and abs(q0["repair_civ_ratio"] - 1.0) < 1e-6
+    assert env_m1.queue_construction(0, 0, 0, 0, False) is True   # CIV below repairs
+    assert env_m1.queue_construction(0, 0, 1, 0, False) is True   # MIL below repairs
+    assert env_m1.queue_construction(0, 0, 6, 0, False) is True   # Airbase below repairs
+    assert env_m1.reorder_construction_queue(0, 0, 2, 0) is True  # Drag Airbase to index 0
+    assert env_m1.promote_construction_order(0, 0, 2, True) is True  # Promote MIL above repairs
+    q1 = env_m1.get_construction_queue(0, 0)
+    assert [o[0] for o in q1["orders"]] == [1, 6, 0], f"Unexpected queue order: {q1['orders']}"
+    assert q1["orders"][0][4] is True and q1["orders"][1][4] is False
+    assert env_m1.cancel_construction_order(0, 0, 1) is True
+    env_m1.set_repair_queue_policy(0, 0, False, 0.5)
+    q2 = env_m1.get_construction_queue(0, 0)
+    assert len(q2["orders"]) == 2 and q2["repair_priority_top"] is False and abs(q2["repair_civ_ratio"] - 0.5) < 1e-6
+    # Verify macro observation exposes repair policy & queue telemetry
+    m_after_q = env_m1.get_macro_obs_all()
+    assert abs(float(m_after_q[0, 114]) - 0.0) < 1e-6 and abs(float(m_after_q[0, 115]) - 0.5) < 1e-6
+    print(
+        f"[PASS Test 6] Construction/Repair Queue controls verified: queue/reorder/promote-above-repairs/cancel/policy + macro obs",
+        flush=True,
+    )
+
+    print(f"\n=== ALL 6 M5 POINTER RL E2E SMOKE TESTS PASSED in {time.perf_counter() - t0:.2f}s! ===", flush=True)
 
 
 if __name__ == "__main__":

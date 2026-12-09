@@ -589,11 +589,12 @@ pub fn tick_daily_economy(state: &mut SimState) {
         let export_ratio = c_ref.modifiers.min_export.clamp(0.0, 0.90);
         let keep_frac = 1.0 - export_ratio;
         let (synth_oil, synth_rub) = grand_systems::synth_oil_rubber_per_unit(c_ref);
+        let oil_prod_m = (1.0 + c_ref.modifiers.production_oil_factor).clamp(0.5, 2.5);
         let mut dom_res = [0.0f32; 6];
         for r in 0..6 {
             dom_res[r] = res_raw[r] * ext_mult * keep_frac;
         }
-        dom_res[0] += synth_total_f * synth_oil;
+        dom_res[0] = (dom_res[0] + synth_total_f * synth_oil) * oil_prod_m;
         dom_res[5] += synth_total_f * synth_rub;
 
         let eff_base = grand_systems::prod_eff_base(c_ref);
@@ -601,8 +602,8 @@ pub fn tick_daily_economy(state: &mut SimState) {
         state.sticky_prod[s].reconcile_total_mils(total_mil, eff_base, eff_cap);
         let res_demand = state.sticky_prod[s].compute_resource_demand();
 
-        // Exact HOI4 v1.20.1 Consumer Goods directly from `ScriptWorld::effective_cg_ratio()`!
-        let eff_cg_ratio = c_ref.effective_cg_ratio();
+        // Exact HOI4 v1.20.1 Consumer Goods directly from `ScriptWorld::effective_cg_ratio_of()` (includes war stability)!
+        let eff_cg_ratio = state.script.effective_cg_ratio_of(tid);
         let cg_civ = ((total_civ + total_mil) as f32 * eff_cg_ratio).floor();
         let special_civ_use = c_ref.modifiers.civilian_factory_use.max(0.0);
         let avail_for_trade_and_build = (total_civ as f32 - cg_civ - special_civ_use).max(0.0);
@@ -637,9 +638,11 @@ pub fn tick_daily_economy(state: &mut SimState) {
             }
         }
 
-        // Coal/Energy curve (`civ_ic 4.0..5.0`, `mil_ic 3.5..4.5`)
+        // Coal/Energy curve (`civ_ic 4.0..5.0`, `mil_ic 3.5..4.5`, modulated by `factory_energy_consumption`)
+        let en_cons_m = (1.0 + c_ref.modifiers.factory_energy_consumption).clamp(0.5, 1.8);
+        let eff_fac_en = ((total_civ + total_mil) as f32 * en_cons_m).round() as u32;
         let (energy_ratio, civ_ic_unit, mil_ic_unit) =
-            MapBuildingsState::compute_v120_energy(coal_units, total_civ + total_mil);
+            MapBuildingsState::compute_v120_energy(coal_units, eff_fac_en);
         state.economy[s].coal_supply = coal_units;
         state.economy[s].energy_ratio = energy_ratio;
         state.economy[s].free_civ = (avail_for_trade_and_build - trade_civ_used).max(0.0);
@@ -647,16 +650,26 @@ pub fn tick_daily_economy(state: &mut SimState) {
         let infra_mult = 1.0 + (build_infra * 0.20).min(1.0);
         state.economy[s].daily_civ_ic = base_civ_ic * infra_mult;
 
-        let repair_used = state.buildings.tick_repairs(
-            &scenario,
-            &state.controllers,
-            &state.state_rep_prov,
-            tid,
-            base_civ_ic * 0.25,
-        );
-        let rem_after_repair = (base_civ_ic - repair_used).max(0.0);
+        // Unified Human-Identical HOI4 Construction & Auto-Repair Queue:
+        //   Pass A: Construction orders manually promoted above auto-repairs (or full queue if `!prioritize_repairs`)
+        //   Pass B: Exact `00_defines.lua` auto-repairs (`BASE_FACTORY_REPAIR=1%/day` free + `BASE_FACTORY_REPAIR_FACTOR=2.0`,
+        //           `MAX_CIV_FACTORIES_PER_LINE=15`, `INITIAL_ALLOWED_FACTORY_RATIO_FOR_REPAIRS=1.0`, user-adjustable!)
+        //   Pass C: Remaining explicit construction orders below auto-repairs
+        let prio_repairs = state.buildings.repair_priority_top.get(ti).copied().unwrap_or(true);
+        let repair_ratio = state
+            .buildings
+            .repair_civ_ratio
+            .get(ti)
+            .copied()
+            .unwrap_or(crate::buildings::INITIAL_ALLOWED_FACTORY_RATIO_FOR_REPAIRS)
+            .clamp(0.0, 1.0);
+        let free_rep_mod = state.script.countries[ti].modifiers.industry_free_repair;
+        let rep_spd_mod = state.script.countries[ti].modifiers.industry_repair;
 
-        let (rem_q, dirty_q) = state.buildings.tick_explicit_queue(
+        let mut rem_ic = base_civ_ic;
+        let mut dirty_q = false;
+
+        let (r_a, d_a) = state.buildings.tick_explicit_queue(
             &scenario,
             &mut state.script,
             &state.controllers,
@@ -664,12 +677,46 @@ pub fn tick_daily_economy(state: &mut SimState) {
             &state.prov_op_cells,
             &state.theater_directive[s],
             tid,
-            rem_after_repair,
+            rem_ic,
+            civ_ic_unit,
+            if prio_repairs { Some(true) } else { None },
         );
+        rem_ic = r_a;
+        dirty_q |= d_a;
+
+        let repair_budget = rem_ic * repair_ratio;
+        let repair_used = state.buildings.tick_repairs(
+            &scenario,
+            &state.controllers,
+            &state.state_rep_prov,
+            tid,
+            repair_budget,
+            civ_ic_unit,
+            free_rep_mod,
+            rep_spd_mod,
+        );
+        rem_ic = (rem_ic - repair_used).max(0.0);
+
+        if prio_repairs {
+            let (r_c, d_c) = state.buildings.tick_explicit_queue(
+                &scenario,
+                &mut state.script,
+                &state.controllers,
+                &state.state_rep_prov,
+                &state.prov_op_cells,
+                &state.theater_directive[s],
+                tid,
+                rem_ic,
+                civ_ic_unit,
+                Some(false),
+            );
+            rem_ic = r_c;
+            dirty_q |= d_c;
+        }
         if dirty_q {
             state.supply_dirty = true;
         }
-        let rem_civ_ic = rem_q * infra_mult;
+        let rem_civ_ic = rem_ic * infra_mult;
 
         // Continuous Macro Build Mix -> builds real buildings onto real map states & mirrors to `ScriptWorld`!
         for k in 0..NUM_BUILD_TYPES {
@@ -1086,7 +1133,7 @@ pub fn write_macro_features_v5(state: &SimState, country: CountryId, out: &mut [
     out[3] = (econ.civ_factories as f32 / 150.0).min(3.0);
     out[4] = (econ.mil_factories as f32 / 150.0).min(3.0);
     out[5] = (econ.free_civ / 100.0).min(3.0);
-    out[6] = c.effective_cg_ratio();
+    out[6] = state.script.effective_cg_ratio_of(country);
     out[7] = (econ.trade_civ as f32 / 30.0).min(2.0);
     out[8] = econ.energy_ratio;
     out[9] = econ.fuel_ratio;
@@ -1188,6 +1235,13 @@ pub fn write_macro_features_v5(state: &SimState, country: CountryId, out: &mut [
     out[111] = (own_planes / 3000.0).min(3.0);
     out[112] = if c.faction_id.is_some() { 1.0 } else { 0.0 };
     out[113] = if c.capitulated { 1.0 } else { 0.0 };
+    out[114] = if state.buildings.repair_priority_top.get(ti).copied().unwrap_or(true) { 1.0 } else { 0.0 };
+    out[115] = state.buildings.repair_civ_ratio.get(ti).copied().unwrap_or(1.0);
+    if let Some(q) = state.buildings.build_queues.get(ti) {
+        out[116] = (q.len() as f32 / 16.0).min(2.0);
+        out[117] = (q.iter().filter(|o| o.above_repairs).count() as f32 / 8.0).min(2.0);
+    }
+    out[118] = (state.buildings.total_damage_for_country(&state.controllers, &state.state_rep_prov, country) / 20.0).min(3.0);
 
     // [128..144] Allied Coalition Public Ledger
     let mut ally_civ = 0.0f32;

@@ -97,11 +97,37 @@ pub enum PlayerCommand {
         army_id: u8,
         ability_id: u8,
     },
-    /// Map-Bound Construction queue.
+    /// Map-Bound Construction queue (appends below auto-repairs, matching HOI4 default).
     QueueMapConstruction {
         country: TagId,
         kind: u8,
         target_id: u16,
+    },
+    /// Human-identical Construction UI: drag/reorder a queued building from `from_idx` to `to_idx`.
+    ReorderConstructionQueue {
+        country: TagId,
+        from_idx: u16,
+        to_idx: u16,
+    },
+    /// Human-identical Construction UI: manually promote a queued building ABOVE auto-repairs
+    /// (`above_repairs = true`) or demote it back below auto-repairs (`above_repairs = false`).
+    PromoteConstructionOrder {
+        country: TagId,
+        idx: u16,
+        above_repairs: bool,
+    },
+    /// Human-identical Construction UI: cancel/remove a queued building at index `idx`.
+    CancelConstructionOrder {
+        country: TagId,
+        idx: u16,
+    },
+    /// Human-identical Construction UI: control whether auto-repairs auto-schedule above normal
+    /// construction orders (`prioritize_repairs`, vanilla default `true`) and the max fraction of
+    /// free CIVs allowed for auto-repairs (`repair_civ_ratio`, vanilla default `1.0` = `INITIAL_ALLOWED_FACTORY_RATIO_FOR_REPAIRS`).
+    SetRepairQueuePolicy {
+        country: TagId,
+        prioritize_repairs: bool,
+        repair_civ_ratio: f32,
     },
     /// Physical Airbase rebasing & mission assignment.
     SetAirMission {

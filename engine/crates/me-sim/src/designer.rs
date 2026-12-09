@@ -357,8 +357,18 @@ impl StickyProductionState {
             }
             l.resource_factor = rf;
             // Higher tech tier yields better combat equipment value per IC (+8% per tier) + MIO output bonus!
+            // Exact HOI4 `equipment_bonus` `build_cost_ic`: negative `eq_ic_mult` lowers unit IC cost,
+            // delivering `1 / (1 + build_cost_ic)` more equipment per MIL IC!
+            let eq_cost_cat = match eq {
+                EQ_INF | EQ_SUP => 0,
+                EQ_ART | EQ_AT | EQ_AA => 1,
+                EQ_TRUCK | EQ_TRAIN | EQ_MECH => 2,
+                EQ_LTANK | EQ_MTANK | EQ_HTANK | EQ_TD | EQ_SPG | EQ_FLAME => 3,
+                _ => 4, // EQ_FIGHTER | EQ_CAS | EQ_TAC
+            };
+            let eq_cost_mult = (1.0 + c.modifiers.eq_ic_mult[eq_cost_cat]).clamp(0.50, 1.80);
             let tier_quality = (1.0 + l.tech_tier as f32 * 0.08) * out_mult;
-            let out_ic = (l.assigned_mils as f32) * base_mil_ic * l.efficiency * rf * tier_quality;
+            let out_ic = ((l.assigned_mils as f32) * base_mil_ic * l.efficiency * rf * tier_quality) / eq_cost_mult;
             l.cumulative_ic += out_ic;
             self.stockpiles_ic[eq] = (self.stockpiles_ic[eq] + out_ic).min(900_000.0);
             tot_daily += out_ic;
@@ -1019,17 +1029,34 @@ impl DivisionEquipState {
         self.equip_ratio = if need > 1.0 { (have / need).clamp(0.05, 1.0) } else { 1.0 };
     }
 
-    /// Apply proportional combat loss (damages BOTH manpower and equipment at exact HOI4 `0.70` ratio).
-    pub fn apply_loss(&mut self, tmpl: &DynamicTemplate, loss_frac: f32, mech_extra: f32) {
+    /// Apply proportional combat loss (damages BOTH manpower and equipment at exact HOI4 `0.70` ratio),
+    /// returning the actual equipment IC lost per ground equipment category (`0..NUM_GROUND_EQUIP`).
+    pub fn apply_loss_returning_ic(
+        &mut self,
+        tmpl: &DynamicTemplate,
+        loss_frac: f32,
+        mech_extra: f32,
+    ) -> [f32; NUM_GROUND_EQUIP] {
         let lf = loss_frac.clamp(0.0, 0.25);
         self.manpower_ratio = (self.manpower_ratio - lf * 0.70).clamp(0.05, 1.0);
+        let mut lost_ic = [0.0f32; NUM_GROUND_EQUIP];
         for k in 0..NUM_GROUND_EQUIP {
-            if tmpl.equip_req_ic[k] > 1.0 {
+            let req = tmpl.equip_req_ic[k];
+            if req > 1.0 {
+                let prev = self.equip_fill[k];
                 let extra = if k >= EQ_TRUCK { mech_extra } else { 0.0 };
-                self.equip_fill[k] = (self.equip_fill[k] - lf - extra).clamp(0.05, 1.0);
+                let next = (prev - lf - extra).clamp(0.05, 1.0);
+                self.equip_fill[k] = next;
+                lost_ic[k] = (prev - next).max(0.0) * req;
             }
         }
         self.recompute_ratio(tmpl);
+        lost_ic
+    }
+
+    /// Apply proportional combat loss (damages BOTH manpower and equipment at exact HOI4 `0.70` ratio).
+    pub fn apply_loss(&mut self, tmpl: &DynamicTemplate, loss_frac: f32, mech_extra: f32) {
+        let _ = self.apply_loss_returning_ic(tmpl, loss_frac, mech_extra);
     }
 
     /// Apply authentic HOI4 terrain/weather/OOS equipment attrition (ZERO manpower loss; scales by `0.10 * attr * (1 - reliability)`!).

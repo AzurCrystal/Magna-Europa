@@ -313,7 +313,10 @@ pub fn compute_heuristic_commands_cached(state: &mut SimState, country: CountryI
                         cache.queue.push(p as u16);
                     }
                 }
-            } else if !staging_targets.is_empty() && state.controllers[p] == country && cache.friendly_cnt[p] < 3 {
+            } else if !staging_targets.is_empty()
+                && state.controllers[p] == country
+                && cache.friendly_cnt[p] < prov_supply_div_cap(&state.prov_supply_cap, p, 0.70)
+            {
                 let faces_staging = scenario.neighbors(p as u16).iter().any(|e| {
                     let nc = state.controllers[e.to as usize] as usize;
                     nc < nt_all && staging_lut[nc]
@@ -351,6 +354,20 @@ pub fn compute_heuristic_commands_cached(state: &mut SimState, country: CountryI
         &cache.dist_to_open,
         &cache.friendly_cnt,
     )
+}
+
+/// Exact `EDO_defines.lua` supply-bounded province division cap:
+/// - `AI_FRONT_DIVISIONS_PER_SUPPLY_POINT = 1.0`
+/// - `MAX_SUPPLY_DIVISOR = 2.0`
+/// - `AIFC_CA_DIVISIONS_PER_PROVINCE = 4`
+/// Naturally yields 1 div/tile in low-supply Arctic Karelia/Lapland and 3..4 divs/tile on European rail hubs!
+#[inline]
+fn prov_supply_div_cap(prov_supply_cap: &[f32], prov: usize, div_supply: f32) -> u16 {
+    const MAX_SUPPLY_DIVISOR: f32 = 2.0;
+    const AIFC_CA_DIVISIONS_PER_PROVINCE: f32 = 4.0;
+    let sup_cap = prov_supply_cap.get(prov).copied().unwrap_or(5.0).max(0.5);
+    let per_div = (div_supply * MAX_SUPPLY_DIVISOR).max(0.15);
+    (sup_cap / per_div).floor().clamp(1.0, AIFC_CA_DIVISIONS_PER_PROVINCE) as u16
 }
 
 fn compute_heuristic_commands_with_dists(
@@ -403,13 +420,28 @@ fn compute_heuristic_commands_with_dists(
 
         if cur_df > 1 {
             let cur_open = dist_to_open[cur as usize];
-            // CRITICAL: if already standing on a staging border tile (`cur_open == 0`, e.g. BEL/HOL/DEN/SOV border!),
-            // HOLD POSITION instead of oscillating back toward `dist_to_front` (Maginot) and draining org to 0!
-            if cur_open == 0 && live_cnt[cur as usize] <= 3 {
+            let cur_cap = prov_supply_div_cap(&state.prov_supply_cap, cur as usize, t.supply_use);
+            // If already standing on a staging border tile (`cur_open == 0`) within province supply cap,
+            // hold position instead of oscillating back toward distant fronts and draining org!
+            if cur_open == 0 && live_cnt[cur as usize] <= cur_cap {
                 continue;
             }
             let mut best: Option<(f32, u16)> = None;
             let use_open = cur_open < u16::MAX && cur_open > 0;
+            // Exact `EDO_defines.lua` supply-bounded reserve echelon: if no open frontline/staging tile needs
+            // reinforcement (`!use_open`) and all closer frontline neighbors are already at/above their physical
+            // supply capacity, hold in reserve rather than overloading supply lines!
+            if !use_open && cur_df <= 2 && live_cnt[cur as usize] <= cur_cap {
+                let adj_needs_help = scenario.neighbors(cur).iter().any(|e| {
+                    let nb = e.to as usize;
+                    state.script.are_allied(known_ctrl(e.to), country)
+                        && dist_to_front[nb] < cur_df
+                        && live_cnt[nb] < prov_supply_div_cap(&state.prov_supply_cap, nb, t.supply_use)
+                });
+                if !adj_needs_help {
+                    continue;
+                }
+            }
             for e in scenario.neighbors(cur) {
                 let nb = e.to;
                 if !state.script.are_allied(known_ctrl(nb), country) {
@@ -421,7 +453,12 @@ fn compute_heuristic_commands_with_dists(
                 let improves_front = !use_open && cur_df < u16::MAX && nd < cur_df;
                 if improves_open || improves_front {
                     let nb_cnt = live_cnt[nb as usize];
-                    let crowd_pen = if nb_cnt >= 3 { (nb_cnt - 2) as f32 * 18.0 } else { 0.0 };
+                    let nb_cap = prov_supply_div_cap(&state.prov_supply_cap, nb as usize, t.supply_use);
+                    if improves_front && !improves_open && nb_cnt >= nb_cap {
+                        continue;
+                    }
+                    let over_cap = nb_cnt.saturating_sub(nb_cap.saturating_sub(1));
+                    let crowd_pen = over_cap as f32 * 18.0;
                     let score = if improves_open { 40.0 + (cur_open - no) as f32 * 6.0 } else { 0.0 }
                         + if improves_front { (cur_df - nd) as f32 * 5.0 } else { 0.0 }
                         - nb_cnt as f32 * 2.5
@@ -603,7 +640,12 @@ pub fn compute_peacetime_garrison_commands(state: &SimState, country: CountryId)
     }
     let has_wg = collect_staging_targets(state, country);
     let mut is_border_tile = vec![false; n];
-    // Seed 0: friendly border provinces touching rival / non-allied countries (prioritizing wargoal/focus & major borders!)
+    let mut seed_buckets: [Vec<u16>; 4] = [Vec::new(), Vec::new(), Vec::new(), Vec::new()];
+    // Seed border provinces in strict HOI4 frontline-coverage priority:
+    //   0 = EMPTY priority/fort/staging border tiles (NEVER leave a 0-div gap in Maginot/Westwall/borders!)
+    //   1 = EMPTY regular border tiles
+    //   2 = Under-garrisoned priority/staging border tiles (`1..cap_divs`)
+    //   3 = Under-garrisoned regular border tiles (`1..cap_divs`)
     for pid in 0..n {
         if state.controllers[pid] != country {
             continue;
@@ -633,21 +675,53 @@ pub fn compute_peacetime_garrison_commands(state: &SimState, country: CountryId)
         }
         if is_border {
             is_border_tile[pid] = true;
-            let cap_divs = if is_staging { 4 } else if is_priority { 3 } else { 2 };
+            let cap_divs = prov_supply_div_cap(&state.prov_supply_cap, pid, 0.70);
             if friendly_cnt[pid] < cap_divs {
-                dist[pid] = if is_priority { 0 } else { 1 };
-                queue.push(pid as u16);
+                let tier = if p_fort >= 2 && friendly_cnt[pid] == 0 {
+                    0usize
+                } else if p_fort >= 2 && friendly_cnt[pid] < 2 {
+                    1usize
+                } else if friendly_cnt[pid] == 0 && (is_staging || is_priority) {
+                    2usize
+                } else {
+                    3usize
+                };
+                dist[pid] = tier as u16;
+                seed_buckets[tier].push(pid as u16);
             }
         }
     }
-    if queue.is_empty() {
+    // Multi-level bucketed BFS so lower tiers (empty border gaps) always take precedence over partial tiles!
+    let mut bucket_idx = 0usize;
+    while bucket_idx < 4 && seed_buckets[bucket_idx].is_empty() {
+        bucket_idx += 1;
+    }
+    if bucket_idx == 4 {
         return Vec::new();
     }
+    let mut next_tier = bucket_idx;
     let mut qh = 0usize;
-    while qh < queue.len() {
+    let mut cur_level = next_tier as u16;
+    while next_tier < 4 || qh < queue.len() {
+        while next_tier < 4 && (next_tier as u16) <= cur_level {
+            for &p in &seed_buckets[next_tier] {
+                if dist[p as usize] == next_tier as u16 {
+                    queue.push(p);
+                }
+            }
+            next_tier += 1;
+        }
+        if qh >= queue.len() {
+            if next_tier < 4 {
+                cur_level = next_tier as u16;
+                continue;
+            }
+            break;
+        }
         let u = queue[qh];
         qh += 1;
         let d = dist[u as usize];
+        cur_level = d + 1;
         for e in scenario.neighbors(u) {
             let v = e.to as usize;
             if state.controllers[v] == country && dist[v] > d + 1 {
@@ -662,14 +736,41 @@ pub fn compute_peacetime_garrison_commands(state: &SimState, country: CountryId)
             continue;
         }
         let cur = u.prov as usize;
+        // Lateral gap-plugging: if a border tile has >= 2 divs and an adjacent border tile is EMPTY, slide 1 div over!
+        if is_border_tile[cur] {
+            if friendly_cnt[cur] >= 2 {
+                let mut plug: Option<(u16, u16)> = None;
+                for e in scenario.neighbors(u.prov) {
+                    let nb = e.to as usize;
+                    if state.controllers[nb] == country && is_border_tile[nb] && friendly_cnt[nb] == 0 {
+                        let key = dist[nb];
+                        if plug.map_or(true, |(bk, _)| key < bk) {
+                            plug = Some((key, e.to));
+                        }
+                    }
+                }
+                if let Some((_, dst)) = plug {
+                    cmds.push(PlayerCommand::MoveUnit {
+                        unit_id: uid as u16,
+                        target_prov: dst,
+                    });
+                    friendly_cnt[dst as usize] += 1;
+                    friendly_cnt[cur] = friendly_cnt[cur].saturating_sub(1);
+                }
+            }
+            continue;
+        }
         let cd = dist[cur];
-        if is_border_tile[cur] || cd == u16::MAX {
+        if cd == u16::MAX {
             continue;
         }
         let mut best: Option<(u16, u16)> = None;
         for e in scenario.neighbors(u.prov) {
             let nb = e.to as usize;
-            if state.controllers[nb] == country && dist[nb] < cd && friendly_cnt[nb] < 4 {
+            if state.controllers[nb] == country
+                && dist[nb] < cd
+                && friendly_cnt[nb] < prov_supply_div_cap(&state.prov_supply_cap, nb, 0.70)
+            {
                 let key = dist[nb] * 4 + friendly_cnt[nb];
                 if best.map_or(true, |(bk, _)| key < bk) {
                     best = Some((key, e.to));

@@ -20,9 +20,19 @@ pub const IC_COST_INFRA: f32 = 6_000.0;
 pub const IC_COST_RADAR: f32 = 3_375.0;
 pub const IC_COST_STATIC_AA: f32 = 2_500.0;
 pub const IC_COST_AIRBASE: f32 = 1_250.0;
-pub const IC_COST_FORT: f32 = 500.0; // Base level-1 fort; level L costs 500 * L
-pub const IC_COST_RAILWAY: f32 = 1_700.0;
+pub const IC_COST_FORT: f32 = 500.0; // Base level-1 fort; level L costs 500 * L (`per_level_extra_cost = 500`)
+pub const IC_COST_RAILWAY: f32 = 170.0; // Exact `00_buildings.txt`: `base_cost = 170`
+pub const IC_COST_RAILWAY_PER_LEVEL: f32 = 130.0; // Exact `00_buildings.txt`: `per_level_extra_cost = 130`
 pub const IC_COST_SUPPLY_HUB: f32 = 20_000.0;
+
+/// Exact HOI4 v1.20.1 `00_defines.lua` NProduction construction & repair constants.
+pub const MAX_CIV_FACTORIES_PER_LINE: f32 = 15.0;
+pub const INITIAL_ALLOWED_FACTORY_RATIO_FOR_REPAIRS: f32 = 1.0;
+/// `BASE_FACTORY_REPAIR = 1.0` -> 1%/day (0.01 level/day) free repair even with 0 CIVs.
+pub const BASE_FACTORY_REPAIR_RATE: f32 = 0.01;
+/// `BASE_FACTORY_REPAIR_FACTOR = 2.0` -> CIV factory speed multiplier when repairing.
+pub const BASE_FACTORY_REPAIR_FACTOR: f32 = 2.0;
+pub const MAX_BUILD_QUEUE_LEN: usize = 64;
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct StateBuildings {
@@ -129,6 +139,9 @@ pub struct BuildOrder {
     pub target_id: u16,
     pub progress_ic: f32,
     pub cost_ic: f32,
+    /// Manually promoted above engine auto-repairs (default `false`: auto-repairs sit at top of queue, matching HOI4).
+    #[serde(default)]
+    pub above_repairs: bool,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -139,8 +152,14 @@ pub struct MapBuildingsState {
     pub edge_rail: Vec<u8>,
     /// M2 Logistics Strike / Sabotage railway damage (`0.0..=5.0` per edge), repaired daily!
     pub edge_rail_damage: Vec<f32>,
-    /// Explicit queued map projects per `TagId`.
+    /// Explicit queued map projects per `TagId` (ordered top-to-bottom like HOI4 Construction UI).
     pub build_queues: Vec<Vec<BuildOrder>>,
+    /// Per-country auto-repair top-scheduling toggle (vanilla default `true`: repairs run before non-promoted builds).
+    #[serde(default)]
+    pub repair_priority_top: Vec<bool>,
+    /// Per-country max fraction of free CIVs allowed for auto-repairs (`00_defines.lua`: `INITIAL_ALLOWED_FACTORY_RATIO_FOR_REPAIRS = 1.0`).
+    #[serde(default)]
+    pub repair_civ_ratio: Vec<f32>,
     /// Count of newly constructed hubs/rail upgrades/forts/radars per `TagId` for telemetry.
     pub built_counts: Vec<[u16; 10]>,
     /// Province IDs of newly constructed Supply Hubs (avoids full-map scan in `recompute_supply`).
@@ -195,6 +214,8 @@ impl MapBuildingsState {
             edge_rail,
             edge_rail_damage,
             build_queues: (0..nt).map(|_| Vec::new()).collect(),
+            repair_priority_top: vec![true; nt],
+            repair_civ_ratio: vec![INITIAL_ALLOWED_FACTORY_RATIO_FOR_REPAIRS; nt],
             built_counts: vec![[0; 10]; nt],
             built_hub_provs: Vec::with_capacity(16),
             strat_bomb_damage_dealt: vec![0.0; nt],
@@ -414,41 +435,190 @@ impl MapBuildingsState {
         }
     }
 
-    /// Queue a concrete map-bound construction order for `country`.
-    pub fn queue_order(&mut self, sc: &TheaterScenario, country: CountryId, kind: u8, target_id: u16) {
-        let cid = country as usize;
-        if cid >= self.build_queues.len() || self.build_queues[cid].len() >= 12 {
-            return;
-        }
-        let cost = match kind {
-            0 => IC_COST_CIV,
-            1 => IC_COST_MIL,
-            2 => IC_COST_SYNTH,
-            3 => IC_COST_INFRA,
-            4 => IC_COST_RADAR,
-            5 => IC_COST_STATIC_AA,
-            6 => IC_COST_AIRBASE,
+    /// Exact `00_buildings.txt` IC cost for a queued construction order of `kind` at `target_id`.
+    #[inline]
+    pub fn order_cost_ic(&self, sc: &TheaterScenario, kind: u8, target_id: u16) -> Option<f32> {
+        match kind {
+            0 => Some(IC_COST_CIV),
+            1 => Some(IC_COST_MIL),
+            2 => Some(IC_COST_SYNTH),
+            3 => Some(IC_COST_INFRA),
+            4 => Some(IC_COST_RADAR),
+            5 => Some(IC_COST_STATIC_AA),
+            6 => Some(IC_COST_AIRBASE),
             7 => {
                 let lvl = self.provs.get(target_id as usize).map_or(0, |p| p.fort) as f32;
-                IC_COST_FORT * (lvl + 1.0)
+                Some(IC_COST_FORT * (lvl + 1.0))
             }
-            8 => IC_COST_RAILWAY,
-            9 => IC_COST_SUPPLY_HUB,
-            _ => return,
+            8 => {
+                // Next railway level cost: `base_cost (170) + per_level_extra_cost (130) * current_level`
+                let cur_lvl = sc
+                    .provinces
+                    .get(target_id as usize)
+                    .map(|p| {
+                        let es = p.edge_start as usize;
+                        let el = p.edge_len as usize;
+                        (0..el)
+                            .map(|k| self.edge_rail.get(es + k).copied().unwrap_or(0))
+                            .filter(|&l| l > 0 && l < 5)
+                            .min()
+                            .unwrap_or(0)
+                    })
+                    .unwrap_or(0) as f32;
+                Some(IC_COST_RAILWAY + IC_COST_RAILWAY_PER_LEVEL * cur_lvl)
+            }
+            9 => Some(IC_COST_SUPPLY_HUB),
+            _ => None,
+        }
+    }
+
+    /// Queue a concrete map-bound construction order for `country` (below auto-repairs, matching HOI4 default).
+    pub fn queue_order(&mut self, sc: &TheaterScenario, country: CountryId, kind: u8, target_id: u16) {
+        self.queue_order_with_priority(sc, country, kind, target_id, false);
+    }
+
+    /// Queue a concrete map-bound construction order with explicit priority relative to auto-repairs.
+    pub fn queue_order_with_priority(
+        &mut self,
+        sc: &TheaterScenario,
+        country: CountryId,
+        kind: u8,
+        target_id: u16,
+        above_repairs: bool,
+    ) -> bool {
+        let cid = country as usize;
+        if cid >= self.build_queues.len() || self.build_queues[cid].len() >= MAX_BUILD_QUEUE_LEN {
+            return false;
+        }
+        let Some(cost) = self.order_cost_ic(sc, kind, target_id) else {
+            return false;
         };
         let valid_target = if kind <= 6 {
             (target_id as usize) < self.states.len()
         } else {
             (target_id as usize) < sc.provinces.len()
         };
-        if valid_target {
-            self.build_queues[cid].push(BuildOrder {
-                kind,
-                target_id,
-                progress_ic: 0.0,
-                cost_ic: cost,
-            });
+        if !valid_target {
+            return false;
         }
+        let ord = BuildOrder {
+            kind,
+            target_id,
+            progress_ic: 0.0,
+            cost_ic: cost,
+            above_repairs,
+        };
+        let q = &mut self.build_queues[cid];
+        if above_repairs {
+            let pos = q.iter().take_while(|o| o.above_repairs).count();
+            q.insert(pos, ord);
+        } else {
+            q.push(ord);
+        }
+        true
+    }
+
+    /// Human-identical Construction UI drag/reorder: move queued order `from_idx` to `to_idx`.
+    pub fn reorder_queue(&mut self, country: CountryId, from_idx: usize, to_idx: usize) -> bool {
+        let cid = country as usize;
+        let Some(q) = self.build_queues.get_mut(cid) else {
+            return false;
+        };
+        if from_idx >= q.len() {
+            return false;
+        }
+        let clamped_to = to_idx.min(q.len().saturating_sub(1));
+        if from_idx == clamped_to {
+            return true;
+        }
+        let item = q.remove(from_idx);
+        q.insert(clamped_to, item);
+        true
+    }
+
+    /// Human-identical Construction UI priority toggle: manually promote a queued order ABOVE auto-repairs
+    /// (`above_repairs = true`) or demote it back below auto-repairs (`above_repairs = false`),
+    /// keeping promoted orders grouped cleanly at the top of the queue just like HOI4's unified Construction UI!
+    pub fn set_order_above_repairs(
+        &mut self,
+        country: CountryId,
+        idx: usize,
+        above_repairs: bool,
+    ) -> bool {
+        let cid = country as usize;
+        let Some(q) = self.build_queues.get_mut(cid) else {
+            return false;
+        };
+        if idx >= q.len() {
+            return false;
+        }
+        let mut item = q.remove(idx);
+        item.above_repairs = above_repairs;
+        let boundary = q.iter().take_while(|o| o.above_repairs).count();
+        q.insert(boundary, item);
+        true
+    }
+
+    /// Human-identical Construction UI cancellation: remove queued building at `idx`.
+    pub fn cancel_order(&mut self, country: CountryId, idx: usize) -> bool {
+        let cid = country as usize;
+        let Some(q) = self.build_queues.get_mut(cid) else {
+            return false;
+        };
+        if idx >= q.len() {
+            return false;
+        }
+        q.remove(idx);
+        true
+    }
+
+    /// Human-identical Construction UI repair policy control:
+    /// - `prioritize_repairs`: `true` = engine auto-schedules repairs at top of queue (vanilla HOI4 default);
+    ///   `false` = explicit construction queue runs before auto-repairs.
+    /// - `repair_civ_ratio`: max fraction of free CIVs allowed on auto-repairs (`0.0..=1.0`, vanilla default `1.0`).
+    pub fn set_repair_policy(
+        &mut self,
+        country: CountryId,
+        prioritize_repairs: bool,
+        repair_civ_ratio: f32,
+    ) {
+        let cid = country as usize;
+        if cid >= self.repair_priority_top.len() {
+            self.repair_priority_top.resize(cid + 1, true);
+        }
+        if cid >= self.repair_civ_ratio.len() {
+            self.repair_civ_ratio
+                .resize(cid + 1, INITIAL_ALLOWED_FACTORY_RATIO_FOR_REPAIRS);
+        }
+        self.repair_priority_top[cid] = prioritize_repairs;
+        self.repair_civ_ratio[cid] = repair_civ_ratio.clamp(0.0, 1.0);
+    }
+
+    /// Sparse O(damaged) sum of all currently damaged state buildings, forts, and railways controlled by `country`.
+    pub fn total_damage_for_country(
+        &self,
+        controllers: &[CountryId],
+        state_rep_prov: &[u16],
+        country: CountryId,
+    ) -> f32 {
+        let mut tot = 0.0f32;
+        for &si in &self.damaged_states {
+            let rep = state_rep_prov[si as usize] as usize;
+            if controllers.get(rep).copied().unwrap_or(COUNTRY_NEUTRAL) == country {
+                tot += self.states[si as usize].total_damage();
+            }
+        }
+        for &pid in &self.damaged_fort_provs {
+            if controllers.get(pid as usize).copied().unwrap_or(COUNTRY_NEUTRAL) == country {
+                tot += self.provs[pid as usize].damaged_fort;
+            }
+        }
+        for &(pid, ei) in &self.damaged_rail_edges {
+            if controllers.get(pid as usize).copied().unwrap_or(COUNTRY_NEUTRAL) == country {
+                tot += self.edge_rail_damage[ei];
+            }
+        }
+        tot
     }
 
     /// Aggregate exact map-owned totals for `country` (zero global drift — always summed from physical states!).
@@ -501,8 +671,14 @@ impl MapBuildingsState {
         (ratio, civ_ic, mil_ic)
     }
 
-    /// Repair damaged factories/infra/forts using up to 25% of free CIV IC (+ natural 1%/day base repair).
-    /// Sparse O(damaged) implementation — 100% bit-exact with full scan while running in 0.00ms when undamaged!
+    /// Exact HOI4 v1.20.1 `00_defines.lua` + `00_buildings.txt` daily repair queue:
+    /// - Free repair on EVERY damaged building: `BASE_FACTORY_REPAIR (1%/day) * (1 + industry_free_repair_factor)`
+    /// - CIV-accelerated repair (up to `MAX_CIV_FACTORIES_PER_LINE = 15` CIVs per damaged building):
+    ///   `factory_fix = (spend_ic * BASE_FACTORY_REPAIR_FACTOR (2.0) * (1 + industry_repair_factor)) / building_cost_ic`
+    /// - Exact `00_buildings.txt` costs: `MIL=7200`, `CIV=10800`, `AirBase=1250`, `Infra=6000`, `StaticAA=2500`,
+    ///   `Fort=500*lvl`, `Railway=170+130*(lvl-1)`.
+    /// Sparse O(damaged) implementation — 0.00ms when undamaged!
+    #[allow(clippy::too_many_arguments)]
     pub fn tick_repairs(
         &mut self,
         _sc: &TheaterScenario,
@@ -510,6 +686,9 @@ impl MapBuildingsState {
         state_rep_prov: &[u16],
         country: CountryId,
         avail_repair_ic: f32,
+        civ_ic_unit: f32,
+        free_repair_mod: f32,
+        repair_speed_mod: f32,
     ) -> f32 {
         if self.damaged_states.is_empty()
             && self.damaged_fort_provs.is_empty()
@@ -517,8 +696,38 @@ impl MapBuildingsState {
         {
             return 0.0;
         }
+        let max_line_ic = MAX_CIV_FACTORIES_PER_LINE * civ_ic_unit.max(1.0);
+        let free_fix = (BASE_FACTORY_REPAIR_RATE * (1.0 + free_repair_mod)).max(0.0);
+        let repair_mult = (BASE_FACTORY_REPAIR_FACTOR * (1.0 + repair_speed_mod)).max(0.10);
         let mut budget = avail_repair_ic.max(0.0);
         let mut used_ic = 0.0f32;
+
+        #[inline]
+        fn repair_one(
+            dmg: &mut f32,
+            cost_ic: f32,
+            free_fix: f32,
+            repair_mult: f32,
+            max_line_ic: f32,
+            budget: &mut f32,
+            used_ic: &mut f32,
+        ) {
+            if *dmg <= 1e-5 {
+                *dmg = 0.0;
+                return;
+            }
+            let rem_after_free = (*dmg - free_fix).max(0.0);
+            let mut fac_fix = 0.0f32;
+            if rem_after_free > 1e-5 && *budget > 1e-4 {
+                let ic_needed = (rem_after_free * cost_ic) / repair_mult;
+                let spend = (*budget).min(max_line_ic).min(ic_needed);
+                *budget -= spend;
+                *used_ic += spend;
+                fac_fix = (spend * repair_mult) / cost_ic;
+            }
+            *dmg = (*dmg - free_fix - fac_fix).max(0.0);
+        }
+
         let mut idx = 0usize;
         while idx < self.damaged_states.len() {
             let si = self.damaged_states[idx] as usize;
@@ -530,27 +739,11 @@ impl MapBuildingsState {
             }
             let rep = state_rep_prov[si] as usize;
             if controllers.get(rep).copied().unwrap_or(COUNTRY_NEUTRAL) == country {
-                let base_fix = 0.015f32;
-                let boost = if budget > 5.0 {
-                    let spend = budget.min(45.0);
-                    budget -= spend;
-                    used_ic += spend;
-                    spend / 240.0
-                } else {
-                    0.0
-                };
-                let fix = base_fix + boost;
-                if sb.damaged_mil > 0.0 {
-                    sb.damaged_mil = (sb.damaged_mil - fix).max(0.0);
-                } else if sb.damaged_civ > 0.0 {
-                    sb.damaged_civ = (sb.damaged_civ - fix).max(0.0);
-                } else if sb.damaged_air_base > 0.0 {
-                    sb.damaged_air_base = (sb.damaged_air_base - fix).max(0.0);
-                } else if sb.damaged_infra > 0.0 {
-                    sb.damaged_infra = (sb.damaged_infra - fix).max(0.0);
-                } else if sb.damaged_aa > 0.0 {
-                    sb.damaged_aa = (sb.damaged_aa - fix).max(0.0);
-                }
+                repair_one(&mut sb.damaged_mil, IC_COST_MIL, free_fix, repair_mult, max_line_ic, &mut budget, &mut used_ic);
+                repair_one(&mut sb.damaged_civ, IC_COST_CIV, free_fix, repair_mult, max_line_ic, &mut budget, &mut used_ic);
+                repair_one(&mut sb.damaged_air_base, IC_COST_AIRBASE, free_fix, repair_mult, max_line_ic, &mut budget, &mut used_ic);
+                repair_one(&mut sb.damaged_infra, IC_COST_INFRA, free_fix, repair_mult, max_line_ic, &mut budget, &mut used_ic);
+                repair_one(&mut sb.damaged_aa, IC_COST_STATIC_AA, free_fix, repair_mult, max_line_ic, &mut budget, &mut used_ic);
                 if sb.total_damage() <= 1e-4 {
                     self.damaged_state_flag[si] = 0;
                     self.damaged_states.swap_remove(idx);
@@ -559,18 +752,29 @@ impl MapBuildingsState {
             }
             idx += 1;
         }
-        // Sparse daily repair on friendly damaged forts
+        // Sparse daily repair on friendly damaged forts (`bunker`: `500 * level`)
         let mut fi = 0usize;
         while fi < self.damaged_fort_provs.len() {
             let pid = self.damaged_fort_provs[fi] as usize;
-            if self.provs[pid].damaged_fort <= 0.0 {
+            if self.provs[pid].damaged_fort <= 1e-5 {
+                self.provs[pid].damaged_fort = 0.0;
                 self.damaged_fort_flag[pid] = 0;
                 self.damaged_fort_provs.swap_remove(fi);
                 continue;
             }
             if controllers[pid] == country {
-                self.provs[pid].damaged_fort = (self.provs[pid].damaged_fort - 0.025).max(0.0);
-                if self.provs[pid].damaged_fort <= 0.0 {
+                let fort_cost = IC_COST_FORT * (self.provs[pid].fort.max(1) as f32);
+                repair_one(
+                    &mut self.provs[pid].damaged_fort,
+                    fort_cost,
+                    free_fix,
+                    repair_mult,
+                    max_line_ic,
+                    &mut budget,
+                    &mut used_ic,
+                );
+                if self.provs[pid].damaged_fort <= 1e-5 {
+                    self.provs[pid].damaged_fort = 0.0;
                     self.damaged_fort_flag[pid] = 0;
                     self.damaged_fort_provs.swap_remove(fi);
                     continue;
@@ -578,26 +782,30 @@ impl MapBuildingsState {
             }
             fi += 1;
         }
-        // Sparse daily repair on friendly bombed/sabotaged railways
+        // Sparse daily repair on friendly bombed/sabotaged railways (`rail_way`: `170 + 130 * (lvl - 1)`)
         let mut ri = 0usize;
         while ri < self.damaged_rail_edges.len() {
             let (pid_u16, ei) = self.damaged_rail_edges[ri];
-            if self.edge_rail_damage[ei] <= 0.0 {
+            if self.edge_rail_damage[ei] <= 1e-5 {
+                self.edge_rail_damage[ei] = 0.0;
                 self.damaged_rail_flag[ei] = 0;
                 self.damaged_rail_edges.swap_remove(ri);
                 continue;
             }
             if controllers[pid_u16 as usize] == country {
-                let r_fix = if budget > 2.0 {
-                    let s = budget.min(8.0);
-                    budget -= s;
-                    used_ic += s;
-                    0.15 + s / 40.0
-                } else {
-                    0.15
-                };
-                self.edge_rail_damage[ei] = (self.edge_rail_damage[ei] - r_fix).max(0.0);
-                if self.edge_rail_damage[ei] <= 0.0 {
+                let rail_lvl = self.edge_rail[ei].max(1) as f32;
+                let rail_cost = IC_COST_RAILWAY + IC_COST_RAILWAY_PER_LEVEL * (rail_lvl - 1.0);
+                repair_one(
+                    &mut self.edge_rail_damage[ei],
+                    rail_cost,
+                    free_fix,
+                    repair_mult,
+                    max_line_ic,
+                    &mut budget,
+                    &mut used_ic,
+                );
+                if self.edge_rail_damage[ei] <= 1e-5 {
+                    self.edge_rail_damage[ei] = 0.0;
                     self.damaged_rail_flag[ei] = 0;
                     self.damaged_rail_edges.swap_remove(ri);
                     continue;
@@ -905,7 +1113,12 @@ impl MapBuildingsState {
         supply_dirty
     }
 
-    /// Advance explicit queued map projects with available CIV IC; returns `(remaining_civ_ic, supply_dirty)`.
+    /// Advance explicit queued map projects with available CIV IC (respecting `MAX_CIV_FACTORIES_PER_LINE = 15`);
+    /// `filter_above_repairs`:
+    /// - `Some(true)`: process ONLY orders manually promoted above auto-repairs
+    /// - `Some(false)`: process ONLY normal orders sitting below auto-repairs
+    /// - `None`: process ALL queued orders in strict queue order (when global `repair_priority_top == false`)
+    /// Returns `(remaining_civ_ic, supply_dirty)`.
     #[allow(clippy::too_many_arguments)]
     pub fn tick_explicit_queue(
         &mut self,
@@ -917,16 +1130,25 @@ impl MapBuildingsState {
         dir: &TheaterDirective,
         country: CountryId,
         avail_civ_ic: f32,
+        civ_ic_unit: f32,
+        filter_above_repairs: Option<bool>,
     ) -> (f32, bool) {
         let cid = country as usize;
         if cid >= self.build_queues.len() {
             return (avail_civ_ic, false);
         }
+        let max_line_ic = MAX_CIV_FACTORIES_PER_LINE * civ_ic_unit.max(1.0);
         let mut budget = avail_civ_ic.max(0.0);
         let mut dirty = false;
         let mut i = 0usize;
-        while i < self.build_queues[cid].len() && budget > 1.0 {
+        while i < self.build_queues[cid].len() && budget > 1e-3 {
             let ord = self.build_queues[cid][i];
+            if let Some(want_above) = filter_above_repairs {
+                if ord.above_repairs != want_above {
+                    i += 1;
+                    continue;
+                }
+            }
             let spd_idx = match ord.kind {
                 0 => 0,
                 1 => 1,
@@ -941,11 +1163,14 @@ impl MapBuildingsState {
                 let si = sc.provinces[ord.target_id as usize].state_local_id as usize;
                 1.0 + self.states[si].effective_infra() * 0.20
             };
-            let spend = budget.min(75.0);
+            let speed = (grand_systems::build_speed_mult(&script.countries[cid], spd_idx) * infra_bonus).max(0.05);
+            let rem_cost = (ord.cost_ic - ord.progress_ic).max(0.0);
+            let need_ic = rem_cost / speed;
+            let spend = budget.min(max_line_ic).min(need_ic);
             budget -= spend;
-            let add_ic = spend * grand_systems::build_speed_mult(&script.countries[cid], spd_idx) * infra_bonus;
+            let add_ic = spend * speed;
             self.build_queues[cid][i].progress_ic += add_ic;
-            if self.build_queues[cid][i].progress_ic >= ord.cost_ic {
+            if self.build_queues[cid][i].progress_ic + 1e-3 >= ord.cost_ic {
                 let done = self.build_queues[cid].remove(i);
                 if self.apply_completed_building(
                     sc,
@@ -990,6 +1215,20 @@ impl MapBuildingsState {
             h ^= (r as u64) | (rd << 8);
             h = h.wrapping_mul(PRIME);
         }
+        for (cid, q) in self.build_queues.iter().enumerate() {
+            let pr = self.repair_priority_top.get(cid).copied().unwrap_or(true) as u64;
+            let rr = (self.repair_civ_ratio.get(cid).copied().unwrap_or(1.0) * 1000.0) as u64;
+            h ^= pr | (rr << 1) | ((q.len() as u64) << 16);
+            h = h.wrapping_mul(PRIME);
+            for ord in q {
+                let op = (ord.kind as u64)
+                    | ((ord.target_id as u64) << 8)
+                    | ((ord.above_repairs as u64) << 24)
+                    | (((ord.progress_ic as u64) & 0xFFFF) << 32);
+                h ^= op;
+                h = h.wrapping_mul(PRIME);
+            }
+        }
         h
     }
 }
@@ -1010,4 +1249,175 @@ pub struct CountryBuildingSummary {
     pub used_slots: u32,
     pub total_damage: f32,
     pub core_population: f32,
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use std::collections::HashMap;
+
+    fn minimal_scenario() -> TheaterScenario {
+        let mut tag_to_id = HashMap::new();
+        tag_to_id.insert("GER".to_string(), 0);
+        tag_to_id.insert("FRA".to_string(), 1);
+        TheaterScenario {
+            name: "test".to_string(),
+            start_date: "1936.1.1".to_string(),
+            max_days: 365,
+            defines: SimDefines::default(),
+            terrains: Vec::new(),
+            tags: vec!["GER".to_string(), "FRA".to_string()],
+            tag_to_id,
+            tag_capital_prov: vec![0, 0],
+            provinces: vec![ProvinceData {
+                local_id: 0,
+                mod_prov_id: 1,
+                state_id: 1,
+                state_local_id: 0,
+                region_local_id: 0,
+                initial_owner: 0,
+                terrain: TerrainType::Plains,
+                vp: 50,
+                infra: 5,
+                fort_level: 4,
+                coastal_bunker: 0,
+                naval_base: 0,
+                is_supply_hub: true,
+                is_coastal: false,
+                adjacent_sea_zone: u16::MAX,
+                centroid_x: 0.0,
+                centroid_y: 0.0,
+                pixel_count: 100,
+                edge_start: 0,
+                edge_len: 1,
+            }],
+            edges: vec![ProvinceEdge {
+                to: 0,
+                distance_km: 20.0,
+                river: RiverCrossing::None,
+                railway_level: 3,
+                is_strait: false,
+                border_pixels: 10,
+            }],
+            max_degree: 1,
+            states: vec![StateData {
+                local_id: 0,
+                mod_state_id: 1,
+                name: "Brandenburg".to_string(),
+                initial_owner: 0,
+                manpower: 1_000_000,
+                max_slots: 20,
+                infra: 5,
+                civ_factories: 10,
+                mil_factories: 10,
+                dockyards: 0,
+                air_base_level: 2,
+                radar_level: 0,
+                anti_air_level: 1,
+                resources: [0.0; 7],
+                total_vp: 50,
+                centroid_x: 0.0,
+                centroid_y: 0.0,
+            }],
+            state_cores: vec![vec![0]],
+            state_neighbors: vec![Vec::new()],
+            regions: Vec::new(),
+            sea_zones: Vec::new(),
+            supply_hubs: Vec::new(),
+            railways: Vec::new(),
+            templates: Vec::new(),
+            initial_units: Vec::new(),
+            initial_air_wings: Vec::new(),
+            initial_ships: Vec::new(),
+            raster: MapRaster {
+                width: 1,
+                height: 1,
+                crop_x0: 0,
+                crop_y0: 0,
+                scale_div: 1,
+                prov_grid: vec![0],
+                overlay_flags: vec![0],
+            },
+        }
+    }
+
+    #[test]
+    fn exact_vanilla_00_defines_repair_physics() {
+        let sc = minimal_scenario();
+        let mut b = MapBuildingsState::from_scenario(&sc);
+        let ctrls = vec![0u16];
+        let rep = vec![0u16];
+
+        // Damage 1.0 MIL factory (`IC_COST_MIL = 7200`)
+        b.states[0].damaged_mil = 1.0;
+        b.mark_state_damaged(0);
+
+        // Case 1: 0 CIV budget -> exact `BASE_FACTORY_REPAIR = 1.0` (0.01/day) free repair!
+        let used0 = b.tick_repairs(&sc, &ctrls, &rep, 0, 0.0, 5.0, 0.0, 0.0);
+        assert_eq!(used0, 0.0);
+        assert!((b.states[0].damaged_mil - 0.99).abs() < 1e-6);
+
+        // Case 2: 200 IC available (40 CIVs) -> capped at `MAX_CIV_FACTORIES_PER_LINE = 15` (`75 IC/day`)!
+        // Daily fix = `0.01 + (75.0 * 2.0) / 7200.0 = 0.030833333...`
+        let used1 = b.tick_repairs(&sc, &ctrls, &rep, 0, 200.0, 5.0, 0.0, 0.0);
+        assert!((used1 - 75.0).abs() < 1e-4, "expected 75.0 IC cap, got {}", used1);
+        let expected_dmg = 0.99 - (0.01 + (75.0 * 2.0) / 7200.0);
+        assert!((b.states[0].damaged_mil - expected_dmg).abs() < 1e-5);
+
+        // Case 3: Tiny remaining damage (0.015) -> free repair covers 0.01, CIVs spend only `(0.005 * 7200) / 2.0 = 18.0 IC`!
+        b.states[0].damaged_mil = 0.015;
+        let used2 = b.tick_repairs(&sc, &ctrls, &rep, 0, 200.0, 5.0, 0.0, 0.0);
+        assert!((used2 - 18.0).abs() < 1e-3, "expected exact 18.0 IC, got {}", used2);
+        assert!(b.states[0].damaged_mil <= 1e-5);
+
+        // Case 4: Damaged Level-3 Railway (`170 + 130 * 2 = 430 IC`) + Level-4 Fort (`500 * 4 = 2000 IC`)
+        b.provs[0].damaged_fort = 0.5;
+        b.mark_fort_damaged(0);
+        b.edge_rail_damage[0] = 0.5;
+        b.mark_rail_damaged(0, 0);
+        let used3 = b.tick_repairs(&sc, &ctrls, &rep, 0, 200.0, 5.0, 0.0, 0.0);
+        assert!((used3 - 150.0).abs() < 1e-3, "15 CIVs fort + 15 CIVs rail = 150 IC, got {}", used3);
+        let exp_fort = 0.5 - (0.01 + (75.0 * 2.0) / 2000.0);
+        let exp_rail = 0.5 - (0.01 + (75.0 * 2.0) / 430.0);
+        assert!((b.provs[0].damaged_fort - exp_fort).abs() < 1e-5);
+        assert!((b.edge_rail_damage[0] - exp_rail).abs() < 1e-5);
+    }
+
+    #[test]
+    fn human_identical_queue_reorder_promote_and_cancel() {
+        let sc = minimal_scenario();
+        let mut b = MapBuildingsState::from_scenario(&sc);
+
+        // Queue 3 projects (default: below auto-repairs)
+        assert!(b.queue_order_with_priority(&sc, 0, 0, 0, false)); // CIV
+        assert!(b.queue_order_with_priority(&sc, 0, 1, 0, false)); // MIL
+        assert!(b.queue_order_with_priority(&sc, 0, 6, 0, false)); // Airbase
+        assert_eq!(b.build_queues[0].len(), 3);
+        assert_eq!(b.build_queues[0].iter().map(|o| o.kind).collect::<Vec<_>>(), vec![0, 1, 6]);
+
+        // Reorder: drag Airbase (idx 2) to top (idx 0)
+        assert!(b.reorder_queue(0, 2, 0));
+        assert_eq!(b.build_queues[0].iter().map(|o| o.kind).collect::<Vec<_>>(), vec![6, 0, 1]);
+
+        // Manually promote MIL (idx 2) ABOVE auto-repairs -> moves into top promoted band
+        assert!(b.set_order_above_repairs(0, 2, true));
+        assert_eq!(b.build_queues[0][0].kind, 1);
+        assert!(b.build_queues[0][0].above_repairs);
+        assert!(!b.build_queues[0][1].above_repairs);
+
+        // Demote MIL (idx 0) back below auto-repairs
+        assert!(b.set_order_above_repairs(0, 0, false));
+        assert!(!b.build_queues[0][0].above_repairs);
+
+        // Cancel middle item
+        assert!(b.cancel_order(0, 1));
+        assert_eq!(b.build_queues[0].len(), 2);
+
+        // Repair policy toggle & clamp
+        assert!(b.repair_priority_top[0]);
+        assert_eq!(b.repair_civ_ratio[0], 1.0);
+        b.set_repair_policy(0, false, 0.35);
+        assert!(!b.repair_priority_top[0]);
+        assert!((b.repair_civ_ratio[0] - 0.35).abs() < 1e-6);
+    }
 }

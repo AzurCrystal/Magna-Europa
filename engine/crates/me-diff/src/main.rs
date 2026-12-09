@@ -563,9 +563,21 @@ fn cmd_lockstep_bench(args: &[String]) -> Result<()> {
     let single_days_per_sec = (done_days as f64 * 2.0) / dt;
     let single_hours_per_sec = single_days_per_sec * 24.0;
     println!(
-        "Lockstep Result: desyncs={} | wall={:.2}s (2 instances) | single-sim throughput={:.1} days/s ({:.0} hrs/s)",
-        desyncs, dt, single_days_per_sec, single_hours_per_sec
+        "Lockstep Result: desyncs={} | wall={:.2}s (2 instances) | single-sim throughput={:.1} days/s ({:.0} hrs/s) | total_unimp_hits={}",
+        desyncs, dt, single_days_per_sec, single_hours_per_sec, sim_a.script.runtime_unimplemented_hits.len()
     );
+    if !sim_a.script.runtime_unimplemented_hits.is_empty() {
+        let mut hits: Vec<(String, String, u64)> = sim_a
+            .script
+            .runtime_unimplemented_hits
+            .iter()
+            .map(|((sym, ctx), &cnt)| (db.sym_name(*sym).to_string(), ctx.clone(), cnt))
+            .collect();
+        hits.sort_by(|a, b| b.2.cmp(&a.2));
+        for (kw, ctx, cnt) in hits.iter().take(25) {
+            println!("    [UNIMP-10Y] {} x{} ({})", kw, cnt, ctx);
+        }
+    }
     if desyncs > 0 {
         anyhow::bail!("Lockstep desync detected!");
     }
@@ -1283,16 +1295,30 @@ fn run_gate4_ahistorical_smoke(
                 .map_or(false, |d| sim.script.countries[d as usize].exists);
             let has_nan = sim.units.iter().any(|u| u.org.is_nan() || u.hp.is_nan())
                 || sim.script.countries.iter().any(|cc| cc.pp.is_nan() || cc.base_stability.is_nan());
+            let unimp_n = sim.script.runtime_unimplemented_hits.len();
+            if unimp_n > 0 {
+                let mut uh: Vec<(String, String, u64)> = sim
+                    .script
+                    .runtime_unimplemented_hits
+                    .iter()
+                    .map(|((sym, ctx), &cnt)| (db.sym_name(*sym).to_string(), ctx.clone(), cnt))
+                    .collect();
+                uh.sort_by(|a, b| b.2.cmp(&a.2));
+                for (kw, ctx, cnt) in uh.iter().take(10) {
+                    println!("    [UNIMP-G4 {}] {} x{} ({})", tag_s, kw, cnt, ctx);
+                }
+            }
             let hash = sim.compute_lockstep_checksum().state_hash;
             let note = format!(
-                "completed_or_active={}, wars={}, d01={}, focuses_done={}, nan={}",
+                "completed_or_active={}, wars={}, d01={}, focuses_done={}, nan={}, unimp_hits={}",
                 completed,
                 sim.script.wars.iter().filter(|w| w.active).count(),
                 d01_active,
                 c.completed_focuses.len(),
-                has_nan
+                has_nan,
+                unimp_n
             );
-            (completed && !has_nan, any_war || d01_active || c.completed_focuses.len() >= 3, hash, note)
+            (completed && !has_nan, (any_war || d01_active || c.completed_focuses.len() >= 3) && unimp_n == 0, hash, note)
         };
 
         let (ok1, trig1, h1, note1) = run_one(101);
@@ -1487,14 +1513,14 @@ fn cmd_verify_strategic(args: &[String]) -> Result<()> {
                     println!(
                         "    [ECON-LATE GER] {}C/{}M (base {}C/{}M) free={:.1} tr={} cg={:.2} (mefo_v={:.2} inc={:.3} occ={:.0}/lv{:.0} gold_arr={} seized={}) sa={:.2}/{:.2}/{:.2} mil_spd={:.2} techs={}",
                         ge.civ_factories, ge.mil_factories, ge.base_civ, ge.base_mil,
-                        ge.free_civ, ge.trade_civ, gc.effective_cg_ratio(), g_cg_var, g_cg_inc, g_occ_st, g_occ_lv, g_gold_arr, g_gold_fired,
+                        ge.free_civ, ge.trade_civ, sim.script.effective_cg_ratio_of(ger), g_cg_var, g_cg_inc, g_occ_st, g_occ_lv, g_gold_arr, g_gold_fired,
                         g_cm.soft_attack_mult, f_cm.soft_attack_mult, s_cm.soft_attack_mult,
                         me_sim::grand_systems::build_speed_mult(gc, 1), gc.techs.len()
                     );
                     println!(
                         "    [ECON-LATE FRA] {}C/{}M (base {}C/{}M) free={:.1} tr={} cg={:.2} mil_spd={:.2} techs={}",
                         fe.civ_factories, fe.mil_factories, fe.base_civ, fe.base_mil,
-                        fe.free_civ, fe.trade_civ, fc.effective_cg_ratio(),
+                        fe.free_civ, fe.trade_civ, sim.script.effective_cg_ratio_of(fra),
                         me_sim::grand_systems::build_speed_mult(fc, 1), fc.techs.len()
                     );
                 }

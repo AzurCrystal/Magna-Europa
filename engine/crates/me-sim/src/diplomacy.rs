@@ -101,12 +101,30 @@ pub fn tick_daily_capitulation_and_peace(state: &mut SimState) {
     }
 
     let mut newly_capitulated: Vec<(TagId, TagId)> = Vec::new(); // (loser, primary_occupier)
+    let mut newly_uncapitulated: Vec<(TagId, bool)> = Vec::new(); // (tag, was_exile)
     let active_snapshot = state.script.active_tags.clone();
 
     for &tid in &active_snapshot {
         let idx = tid as usize;
         let c = &state.script.countries[idx];
-        if !c.exists || c.capitulated || !state.script.is_at_war(tid) {
+        if c.exists && c.capitulated {
+            let cap_held = c.capital_state.map_or(false, |csi| {
+                state.state_rep_prov.get(csi as usize).map_or(false, |&rp| {
+                    let ctrl = state.controllers[rp as usize];
+                    ctrl == tid || state.script.are_allied(tid, ctrl)
+                })
+            });
+            // Exact HOI4 `00_defines.lua` (`UNCAPITULATE_LEVEL = 0.1`) uncapitulation rule:
+            // war ended, OR controls capital AND recovered >= 10% of core VPs!
+            // (Exiled tags like Free France hold 0% of core VPs overseas and therefore stay capitulated.)
+            const UNCAPITULATE_LEVEL: f32 = 0.10;
+            let vp_recov = owned_vp[idx] > 0.5 && (held_vp[idx] / owned_vp[idx]) >= UNCAPITULATE_LEVEL;
+            if !state.script.is_at_war(tid) || (cap_held && vp_recov) {
+                newly_uncapitulated.push((tid, c.in_exile));
+            }
+            continue;
+        }
+        if !c.exists || !state.script.is_at_war(tid) {
             if !state.script.is_at_war(tid) {
                 state.script.countries[idx].surrender_progress = 0.0;
             }
@@ -171,6 +189,19 @@ pub fn tick_daily_capitulation_and_peace(state: &mut SimState) {
         }
     }
 
+    // Execute Uncapitulations / Exile Reinstatements when a capitulated tag recovers its capital or >=50% core VPs!
+    for (tag, was_exile) in newly_uncapitulated {
+        let host = state.script.faction_leader_of(tag).unwrap_or(tag);
+        state.script.countries[tag as usize].capitulated = false;
+        state.script.countries[tag as usize].in_exile = false;
+        state.script.countries[tag as usize].surrender_progress = 0.0;
+        vm::fire_on_action(&state.script_db, &mut state.script, "on_uncapitulation", tag, host);
+        if was_exile {
+            vm::fire_on_action(&state.script_db, &mut state.script, "on_exile_government_reinstated", tag, host);
+        }
+        state.drain_script_bridge_ops();
+    }
+
     // Execute Capitulations (setting flag, firing real `on_capitulation` scripts like Vichy France, transferring remaining states!)
     for (loser, victor) in newly_capitulated {
         state.script.countries[loser as usize].capitulated = true;
@@ -231,6 +262,13 @@ pub fn tick_daily_capitulation_and_peace(state: &mut SimState) {
         }
         // 3) Fire real HOI4 `on_capitulation` (ROOT = loser, FROM = victor) AFTER territory transfer so Vichy / exile events fire natively!
         vm::fire_on_action(&state.script_db, &mut state.script, "on_capitulation", loser, victor);
+        // 4) If `loser` still belongs to a faction with a living non-capitulated leader, establish Government-in-Exile & fire `on_government_exiled`!
+        if let Some(host) = state.script.faction_leader_of(loser) {
+            if host != loser && state.script.countries.get(host as usize).map_or(false, |hc| hc.exists && !hc.capitulated) {
+                state.script.countries[loser as usize].in_exile = true;
+                vm::fire_on_action(&state.script_db, &mut state.script, "on_government_exiled", loser, host);
+            }
+        }
         state.drain_script_bridge_ops();
         // Disband units of `loser` still trapped on enemy/lost soil (exiled units on allied soil survive!)
         for u in &mut state.units {
@@ -295,6 +333,16 @@ pub fn tick_daily_capitulation_and_peace(state: &mut SimState) {
             .or_else(|| winners.first().copied())
             .unwrap_or(TAG_NONE);
 
+        let is_cw_war = state.script.wars[wi].is_civil_war;
+        if let Some(&first_l) = losers.first() {
+            if lead_victor != TAG_NONE {
+                vm::fire_on_action(&state.script_db, &mut state.script, "on_peaceconference_started", lead_victor, first_l);
+                if is_cw_war {
+                    vm::fire_on_action(&state.script_db, &mut state.script, "on_civil_war_end_before_annexation", lead_victor, first_l);
+                }
+            }
+        }
+
         if lead_victor != TAG_NONE {
             // Award each loser state to: (1) winner with core/claim, else (2) winner currently controlling it, else (3) lead_victor!
             let mut peace_ctrl_changes: Vec<(usize, TagId, TagId)> = Vec::new();
@@ -348,9 +396,12 @@ pub fn tick_daily_capitulation_and_peace(state: &mut SimState) {
         }
 
         state.script.wars[wi].active = false;
-        // Fire `on_peaceconference_ended`
+        // Fire `on_peaceconference_ended` (and `on_civil_war_end` for civil wars)
         if let Some(&first_l) = losers.first() {
             if lead_victor != TAG_NONE {
+                if is_cw_war {
+                    vm::fire_on_action(&state.script_db, &mut state.script, "on_civil_war_end", lead_victor, first_l);
+                }
                 vm::fire_on_action(&state.script_db, &mut state.script, "on_peaceconference_ended", lead_victor, first_l);
             }
         }
@@ -417,6 +468,39 @@ pub fn try_send_volunteers(state: &mut SimState, sender: TagId, recipient: TagId
             .volunteers_sent
             .entry(recipient)
             .or_insert(0) += sent;
+        vm::fire_on_action(&state.script_db, &mut state.script, "on_send_volunteers", sender, recipient);
     }
     sent
+}
+
+/// Detonate a nuclear bomb on `target_state`, applying authentic war-support/infrastructure damage and firing `on_nuke_drop`!
+pub fn drop_nuclear_bomb(state: &mut SimState, attacker: TagId, target_state: usize) -> bool {
+    let ai = attacker as usize;
+    if ai >= state.script.countries.len() || target_state >= state.script.states.len() {
+        return false;
+    }
+    if state.script.countries[ai].nuclear_bombs == 0 {
+        return false;
+    }
+    let target_ctrl = state.script.states[target_state].controller;
+    if target_ctrl == TAG_NONE || !state.script.are_at_war(attacker, target_ctrl) {
+        return false;
+    }
+    state.script.countries[ai].nuclear_bombs -= 1;
+    state.script.states[target_state].infra = state.script.states[target_state].infra.saturating_sub(2);
+    if (target_ctrl as usize) < state.script.countries.len() {
+        let tc = &mut state.script.countries[target_ctrl as usize];
+        tc.base_war_support = (tc.base_war_support - 0.10).clamp(0.0, 1.0);
+        tc.base_stability = (tc.base_stability - 0.05).clamp(0.0, 1.0);
+    }
+    vm::fire_on_action_state(
+        &state.script_db,
+        &mut state.script,
+        "on_nuke_drop",
+        attacker,
+        target_ctrl,
+        target_state as me_script::ir::StateIdx,
+    );
+    state.drain_script_bridge_ops();
+    true
 }

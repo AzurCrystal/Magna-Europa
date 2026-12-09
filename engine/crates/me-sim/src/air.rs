@@ -370,6 +370,7 @@ pub fn resolve_air_4h_tick(state: &mut SimState, is_night: bool) {
     let mut coal_radar: BTreeMap<u16, f32> = BTreeMap::new();
     let mut coal_aa: BTreeMap<u16, f32> = BTreeMap::new();
     let mut coal_mag: BTreeMap<u16, bool> = BTreeMap::new();
+    let mut coal_night: BTreeMap<u16, f32> = BTreeMap::new();
 
     for si in 0..n_slots {
         let tid = state.slot_to_tag[si];
@@ -387,6 +388,8 @@ pub fn resolve_air_4h_tick(state: &mut SimState, is_night: bool) {
             *e = e.max(am.radar_detection_bonus);
             let e2 = coal_aa.entry(cid).or_insert(0.0);
             *e2 = e2.max(am.state_aa_shootdown);
+            let e3 = coal_night.entry(cid).or_insert(0.0);
+            *e3 = e3.min(am.night_penalty_mod);
             if sp_radar > 0.01 {
                 coal_mag.insert(cid, true);
             }
@@ -483,8 +486,9 @@ pub fn resolve_air_4h_tick(state: &mut SimState, is_night: bool) {
             }
             let crowd = base_crowd.get(w.home_state_local as usize).copied().unwrap_or(1.0);
             let fuel_eff = 0.25 + 0.75 * state.economy[slot].fuel_ratio;
-            let eff_n = w.count * w.efficiency * weather_eff * fuel_eff * cov * crowd;
             let am = am_slot[slot];
+            let adj_weather_eff = (1.0 - (1.0 - weather_eff) * (1.0 + am.weather_penalty_mod).clamp(0.25, 1.75)).clamp(0.35, 1.0);
+            let eff_n = w.count * w.efficiency * adj_weather_eff * fuel_eff * cov * crowd;
             let m3 = sp_air_slot[slot];
 
             let ai = if let Some(p) = accs.iter().position(|a| a.cid == cid) {
@@ -502,7 +506,11 @@ pub fn resolve_air_4h_tick(state: &mut SimState, is_night: bool) {
             let s = &mut accs[ai];
             match w.role {
                 AirRole::Fighter => {
-                    let int_def = if w.mission == AirMission::Interception { 1.25 } else { 1.0 };
+                    let int_def = if w.mission == AirMission::Interception {
+                        (1.25 + am.intercept_eff_bonus).clamp(0.85, 2.0)
+                    } else {
+                        1.0
+                    };
                     s.f_cnt += eff_n;
                     s.f_att += eff_n * w.air_attack * am.fighter_attack_mult * m3;
                     s.f_def += eff_n * w.air_defense * am.fighter_defense_mult * int_def;
@@ -527,7 +535,7 @@ pub fn resolve_air_4h_tick(state: &mut SimState, is_night: bool) {
                 AirRole::TacBomber => {
                     s.cas_cnt += eff_n * 0.5;
                     if w.mission == AirMission::StrategicBombing {
-                        let sd = eff_n * w.ground_attack * 0.85;
+                        let sd = eff_n * w.ground_attack * 0.85 * am.strat_bombing_mult;
                         s.strat_dmg += sd;
                         if sd > s.strat_lead_val {
                             s.strat_lead_val = sd;
@@ -554,7 +562,13 @@ pub fn resolve_air_4h_tick(state: &mut SimState, is_night: bool) {
             .map(|a| {
                 let rad = coal_radar.get(&a.cid).copied().unwrap_or(0.0);
                 let mag = if coal_mag.get(&a.cid).copied().unwrap_or(false) { 0.15 } else { 0.0 };
-                (0.15 + 0.80 * (a.f_cnt / 3000.0).min(1.0) + rad + mag + night_det).clamp(0.05, 0.96)
+                let nmod = coal_night.get(&a.cid).copied().unwrap_or(0.0);
+                let adj_night = if is_night {
+                    (night_det * (1.0 + nmod).clamp(0.25, 1.75)).clamp(-0.35, -0.02)
+                } else {
+                    0.0
+                };
+                (0.15 + 0.80 * (a.f_cnt / 3000.0).min(1.0) + rad + mag + adj_night).clamp(0.05, 0.96)
             })
             .collect();
 

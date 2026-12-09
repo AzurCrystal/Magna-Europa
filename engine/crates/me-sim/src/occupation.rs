@@ -138,7 +138,8 @@ impl OccupationState {
         let law = &OCCUPATION_LAWS[self.law[cid] as usize];
         let comp = self.compliance[si] / 100.0;
         let res_pen = (self.resistance[si] / 100.0) * 0.25;
-        (0.25 + 0.65 * comp + law.local_factories - res_pen).clamp(0.10, 1.0)
+        let c_loc_fac = script.countries.get(cid).map_or(0.0, |c| c.modifiers.local_factories);
+        ((0.25 + 0.65 * comp + law.local_factories - res_pen) * (1.0 + c_loc_fac).clamp(0.50, 1.50)).clamp(0.10, 1.0)
     }
 
     /// Occupied resource access multiplier (`1.0` on core states; `0.35 + 0.60*comp + law_res` on non-core!).
@@ -236,8 +237,8 @@ impl OccupationState {
             let res_target = (35.0
                 + if at_war { 10.0 } else { 0.0 }
                 + vp_add
-                + law.resistance_target * 100.0
-                + c_mods.resistance_growth * 25.0
+                + (law.resistance_target + c_mods.resistance_target) * 100.0
+                + (c_mods.resistance_growth + c_mods.resistance_growth_occupied) * 25.0
                 - self.compliance[si] * 0.50
                 + miss_pen)
                 .clamp(0.0, 100.0);
@@ -257,7 +258,7 @@ impl OccupationState {
             let supp_needed = self.resistance[si]
                 * ME_SUPPRESSION_PER_RES_POINT
                 * (1.0 + law.required_garrison_factor + c_mods.required_garrison_factor).max(0.10);
-            let dmg_mult = (1.0 + law.resistance_damage_to_garrison).max(0.20);
+            let dmg_mult = (1.0 + law.resistance_damage_to_garrison + c_mods.resistance_damage_to_garrison).max(0.20);
             let slot = country_slot.get(cid).copied().unwrap_or(u16::MAX);
             let has_armored_mp = slot != u16::MAX
                 && (slot as usize) < sticky_prod.len()

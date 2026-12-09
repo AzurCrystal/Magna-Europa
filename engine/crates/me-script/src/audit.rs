@@ -108,299 +108,202 @@ pub struct KnownSymbols {
 impl KnownSymbols {
     pub fn with_core_registry() -> Self {
         let mut ks = Self::default();
-        // ---- Core Implemented Triggers (M2/M3 IR Target Registry) ----
+        // ---- Single-Source-of-Truth Core Implemented Triggers (1:1 with `compiler.rs::compile_triggers` real IR!) ----
         for &k in &[
             // Logic & Control
-            "AND", "OR", "NOT", "and", "or", "not", "count_triggers", "amount", "if", "limit",
-            "else_if", "else", "hidden_trigger", "always", "calc_true_if",
+            "and", "or", "not", "count_triggers", "calc_true_if", "if", "else_if", "else",
+            "limit", "hidden_trigger", "always", "amount", "custom_trigger_tooltip", "custom_override_tooltip",
             // Scope transitions & quantifiers
-            "ROOT", "FROM", "PREV", "THIS", "OWNER", "CONTROLLER", "OVERLORD",
-            "root", "from", "prev", "this", "owner", "controller", "overlord",
-            "faction_leader", "capital_scope", "var", "event_target",
-            "any_country", "all_country", "any_other_country", "all_other_country",
-            "any_neighbor_country", "all_neighbor_country", "any_allied_country", "all_allied_country",
-            "any_enemy_country", "all_enemy_country", "any_subject_country", "all_subject_country",
+            "root", "from", "from.from", "prev", "this", "owner", "controller", "overlord",
+            "faction_leader", "capital_scope",
+            "any_country", "all_country", "any_country_of", "all_country_of",
+            "any_other_country", "all_other_country",
+            "any_neighbor_country", "any_home_area_neighbor_country", "all_neighbor_country",
+            "any_allied_country", "all_allied_country", "any_enemy_country", "all_enemy_country",
+            "any_subject_country", "all_subject_country",
+            "any_country_with_original_tag", "any_country_with_original_tag_of",
+            "any_other_country_with_original_tag_of",
             "any_owned_state", "all_owned_state", "any_controlled_state", "all_controlled_state",
-            "any_core_state", "all_core_state", "any_state", "all_state", "any_neighbor_state",
-            "all_neighbor_state", "any_home_area_neighbor_country", "any_country_with_original_tag",
-            "any_of", "all_of", "any_of_scopes", "all_of_scopes", "any_character", "any_unit_leader",
-            "any_army_leader", "any_state_in", "all_state_in", "any_country_of", "all_country_of",
-            // Identity & Existence
-            "tag", "original_tag", "exists", "is_major", "is_ai", "is_historical_focus_on",
-            "has_dlc", "has_game_rule", "has_start_date", "date", "threat", "is_ironman",
-            "country_exists", "is_debug", "difficulty",
-            // Politics & Ideology
-            "has_government", "has_elections", "has_stability", "has_war_support",
-            "has_political_power", "has_command_power", "has_army_experience",
-            "has_navy_experience", "has_air_experience", "communism", "fascism", "democratic",
-            "neutrality", "party_popularity", "has_country_leader", "has_country_leader_with_trait",
-            "has_character", "has_idea", "has_idea_with_trait", "has_dynamic_modifier",
-            "has_completed_focus", "focus_progress", "has_active_mission", "has_decision",
-            "has_country_flag", "has_global_flag", "has_state_flag", "has_character_flag",
-            "has_variable", "check_variable", "is_in_array", "has_civil_war",
-            "has_autonomy_state", "compare_autonomy_state", "compare_autonomy_progress_ratio",
-            // Diplomacy, Wars, Factions, Subjects
+            "any_core_state", "all_core_state", "any_state", "all_state", "any_state_in", "all_state_in",
+            "any_neighbor_state", "all_neighbor_state",
+            "any_of", "all_of", "any_of_scopes", "all_of_scopes",
+            // Identity, Rules, Date, Threat
+            "tag", "original_tag", "exists", "country_exists", "is_major", "is_ai",
+            "is_historical_focus_on", "is_dynamic_country", "is_ironman", "is_debug", "has_dlc", "has_game_rule",
+            "date", "has_start_date", "threat",
+            // Politics, Ideology, Ideas, Focuses, Decisions, Flags, Variables, Arrays
+            "has_government", "has_elections", "has_focus_tree", "has_allowed_idea_with_traits",
+            "not_already_hired_except_as", "democratic", "fascism", "communism", "neutrality",
+            "party_popularity", "has_stability", "has_war_support", "has_political_power",
+            "political_power_daily", "command_power", "has_command_power",
+            "has_army_experience", "has_navy_experience", "has_air_experience",
+            "has_completed_focus", "focus_progress", "has_shine_effect_on_focus",
+            "has_idea", "has_idea_with_trait", "amount_taken_ideas", "has_dynamic_modifier",
+            "has_decision", "has_active_mission", "has_completed_goal",
+            "has_country_flag", "has_global_flag", "has_state_flag", "has_character_flag", "has_unit_leader_flag",
+            "has_variable", "check_variable", "is_in_array", "has_event_target",
+            "set_temp_variable", "add_to_temp_variable", "subtract_from_temp_variable",
+            "multiply_temp_variable", "divide_temp_variable",
+            "has_country_leader", "has_country_leader_with_trait", "has_country_leader_ideology",
+            "can_be_country_leader", "is_country_leader", "is_character", "has_character", "has_unit_leader",
+            "has_trait", "has_cosmetic_tag", "has_rule",
+            // Diplomacy, Wars, Factions, Subjects, Exile, Embargo
             "has_war", "has_war_with", "has_offensive_war", "has_offensive_war_with",
-            "has_defensive_war", "has_defensive_war_with", "has_war_together_with",
-            "has_capitulated", "surrender_progress", "casualties", "casualties_k",
-            "is_in_faction", "is_in_faction_with", "is_faction_leader", "is_subject",
-            "is_subject_of", "is_puppet", "is_puppet_of", "has_subject", "num_subjects",
+            "has_defensive_war", "has_defensive_war_with", "has_war_together_with", "has_war_with_major",
+            "has_civil_war", "has_capitulated", "surrender_progress", "any_war_score", "any_war_participation",
+            "war_length_with", "longest_war_length", "casualties", "casualties_k", "casualties_inflicted_by",
+            "has_bombing_war_support", "has_convoys_war_support", "has_casualties_war_support",
+            "is_government_in_exile", "has_legitimacy", "is_hosting_exile",
+            "is_in_faction", "is_in_faction_with", "is_in_same_faction_as", "is_ally_with", "is_faction_leader",
+            "is_subject", "is_puppet", "is_subject_of", "is_puppet_of", "has_subject", "num_subjects",
+            "has_autonomy_state", "compare_autonomy_state", "compare_autonomy_progress_ratio",
             "has_guaranteed", "is_guaranteed_by", "has_non_aggression_pact_with",
-            "has_military_access_to", "gives_military_access_to", "has_wargoal_against",
-            "is_justifying_wargoal_against", "has_opinion", "has_opinion_modifier",
+            "has_military_access_to", "gives_military_access_to",
+            "has_wargoal_against", "is_justifying_wargoal_against",
+            "has_opinion", "has_opinion_modifier", "has_relation_modifier",
             "is_neighbor_of", "has_border_war", "has_border_war_with", "has_volunteers_amount_from",
-            "has_attache_from", "is_ally_with", "is_in_same_faction_as", "has_added_tension_amount",
-            // Territory, States, Buildings, Resources
-            "state", "owns_state", "controls_state", "is_owned_by", "is_controlled_by",
+            "has_added_tension_amount", "is_embargoed_by", "is_embargoing",
+            // Territory, States, Buildings, Resources, Occupation
+            "state", "owns_state", "owns_any_state_of", "controls_state", "is_owned_by", "is_controlled_by",
             "is_owned_and_controlled_by", "is_fully_controlled_by", "has_full_control_of_state",
-            "is_core_of", "is_claimed_by", "is_demilitarized_zone", "is_coastal", "is_capital",
-            "is_island_state", "is_in_home_area", "is_on_continent", "region", "area",
-            "controls_province", "divisions_in_state", "divisions_in_border_state",
-            "num_of_factories", "num_of_military_factories", "num_of_civilian_factories",
-            "num_of_naval_factories", "num_of_controlled_states", "num_owned_states",
-            "num_occupied_states", "free_building_slots", "infrastructure", "arms_factory",
-            "industrial_complex", "dockyard", "synthetic_refinery", "fuel_silo", "air_base",
-            "radar_station", "anti_air_building", "bunker", "coastal_bunker", "naval_base",
-            "supply_node", "building", "level", "size", "include_locked", "has_resources_amount",
-            "has_resources_in_country", "compliance", "resistance", "has_resistance", "state_population",
-            "state_population_k", "has_state_category",
-            // Military, Manpower, Equipment, Tech, Intel, BoP
-            "num_divisions", "has_army_manpower", "has_manpower", "has_army_size",
-            "has_navy_size", "has_deployed_air_force_size", "strength_ratio", "ic_ratio",
-            "has_equipment", "has_tech", "is_researching_technology", "amount_research_slots",
-            "has_intelligence_agency", "has_done_agency_upgrade", "has_collaboration",
-            "is_power_balance_in_range", "power_balance_value", "has_power_balance",
-            "has_power_balance_modifier", "has_trait", "has_doctrine", "has_cosmetic_tag",
-            "command_power", "num_of_civilian_factories_available_for_projects",
-            "any_province_building_level", "is_field_marshal", "has_unit_leader_flag",
-            "has_id", "ruling_only", "all_provinces", "original_tag_to_check",
-            "has_active_route", "has_fuel", "fuel_ratio", "stockpile_ratio", "has_template",
-            "has_template_containing_unit", "has_army_ledger_for", "has_navy_ledger_for",
-            // Common compound-trigger subfields (parameters of check_variable / has_opinion / etc.)
-            "var", "value", "compare", "target", "flag", "days", "rule", "option", "type",
-            "ratio", "tag", "modifier", "focus", "progress", "id", "array", "tooltip",
-            "resource", "delivered", "extracted", "state", "province", "min", "max",
-            "ideology", "character", "slot", "range", "name", "unit", "archetype", "variant",
-            "size", "ratio", "greater_than", "less_than", "greater_than_or_equals", "less_than_or_equals",
-            "equals", "not_equals", "has_idea", "count", "scope", "days_since_last_strategic_deployment",
-            "check_variable", "is_owned_by", "is_controlled_by", "has_country_flag", "has_global_flag",
-            "has_state_flag", "original_tag",
+            "is_core_of", "is_claimed_by", "is_demilitarized_zone", "impassable", "is_coastal",
+            "is_capital", "is_island_state", "is_in_home_area", "is_on_continent", "region",
+            "controls_province", "distance_to", "divisions_in_state", "divisions_in_border_state",
+            "num_of_factories", "num_of_controlled_factories", "num_of_owned_factories",
+            "num_of_military_factories", "num_of_civilian_factories",
+            "num_of_civilian_factories_available_for_projects", "num_of_naval_factories",
+            "num_of_controlled_states", "num_owned_states", "num_occupied_states",
+            "free_building_slots", "can_construct_building", "any_province_building_level",
+            "infrastructure", "arms_factory", "industrial_complex", "dockyard", "synthetic_refinery",
+            "fuel_silo", "air_base", "radar_station", "anti_air_building", "bunker", "coastal_bunker",
+            "naval_base", "supply_node", "nuclear_reactor", "rocket_site",
+            "air_facility", "land_facility", "naval_facility", "nuclear_facility",
+            "has_resources_amount", "has_resources_in_country", "has_resources_in_collection",
+            "oil", "steel", "aluminium", "aluminum", "tungsten", "chromium", "rubber", "coal",
+            "compliance", "resistance", "has_resistance", "core_resistance", "has_core_occupation_modifier",
+            "state_population", "state_population_k", "has_state_category",
+            // Military, Manpower, Fuel, Tech, Doctrines, MIO, SP, Intel, BoP
+            "num_divisions", "has_army_size", "any_country_division", "has_template_majority_unit",
+            "has_army_manpower", "has_manpower", "manpower_per_military_factory",
+            "has_navy_size", "naval_strength_comparison", "has_deployed_air_force_size",
+            "strength_ratio", "fighting_army_strength_ratio", "enemies_strength_ratio", "ic_ratio",
+            "has_equipment", "stockpile_ratio", "has_fuel", "fuel_ratio", "convoy_threat", "energy_ratio",
+            "estimated_intel_max_armor",
+            "has_tech", "can_research", "is_researching_technology", "has_tech_bonus",
+            "amount_research_slots", "original_research_slots", "is_in_tech_sharing_group",
+            "has_doctrine", "has_grand_doctrine", "has_subdoctrine",
+            "is_special_project_completed", "is_special_project_being_researched",
+            "has_military_industrial_organization", "has_mio_size", "is_mio_size",
+            "has_intelligence_agency", "has_done_agency_upgrade", "agency_upgrade_number",
+            "num_of_operatives", "has_collaboration",
+            "has_power_balance", "has_any_power_balance", "power_balance_value",
+            "is_power_balance_in_range", "is_power_balance_side_active", "has_power_balance_modifier",
+            // Structural subfields inside non-leaf quantifier/condition headers
+            "original_tag_to_check", "array", "value", "index", "target", "type", "size",
         ] {
             ks.implemented_triggers.insert(k);
         }
 
-        // ---- Core Implemented Effects (M2/M3 IR Target Registry) ----
+        // ---- Single-Source-of-Truth Core Implemented Effects (1:1 with `compiler.rs::compile_effects` real IR!) ----
         for &k in &[
-            // Control flow & scopes
-            "if", "else_if", "else", "limit", "hidden_effect", "random", "random_list",
-            "while_loop_effect", "for_each_loop", "for_each_scope_loop", "for_loop_effect",
-            "ROOT", "FROM", "PREV", "THIS", "OWNER", "CONTROLLER", "OVERLORD",
-            "root", "from", "prev", "this", "owner", "controller", "overlord",
+            // Control flow, scopes & iterators
+            "if", "else_if", "else", "limit", "hidden_effect", "custom_override_tooltip",
+            "random", "random_list", "while_loop_effect", "for_each_loop", "for_each_scope_loop",
+            "for_loop_effect",
+            "root", "from", "from.from", "prev", "this", "owner", "controller", "overlord",
             "faction_leader", "capital_scope",
-            "every_country", "random_country", "every_other_country", "random_other_country",
-            "every_neighbor_country", "random_neighbor_country", "every_allied_country",
-            "every_enemy_country", "every_subject_country", "every_owned_state",
-            "random_owned_state", "random_owned_controlled_state", "every_controlled_state",
-            "random_controlled_state", "every_core_state", "every_state", "random_state",
-            "every_neighbor_state", "every_country_with_original_tag", "every_unit_leader",
-            "every_army_leader", "every_character", "random_character", "every_possible_country",
-            "random_core_state", "random_select_amount", "prioritize",
-            "save_event_target_as", "save_global_event_target_as", "clear_global_event_target",
+            "every_country", "every_possible_country", "random_country",
+            "every_other_country", "random_other_country",
+            "every_neighbor_country", "random_neighbor_country",
+            "every_allied_country", "every_enemy_country", "random_enemy_country",
+            "every_subject_country", "random_subject_country", "every_faction_member",
+            "every_country_with_original_tag",
+            "every_owned_state", "random_owned_state", "random_owned_controlled_state",
+            "every_controlled_state", "random_controlled_state",
+            "every_core_state", "random_core_state",
+            "every_state", "random_state", "every_neighbor_state", "random_neighbor_state",
+            "save_event_target_as", "save_global_event_target_as",
+            "clear_event_target", "clear_global_event_target",
             // Territory & State control
-            "transfer_state", "set_state_owner", "set_state_controller", "set_province_controller",
-            "transfer_state_to", "annex_country", "release", "release_puppet", "release_autonomy",
-            "release_on_controlled", "add_core_of", "remove_core_of", "add_state_core",
-            "remove_state_core", "add_claim_by", "remove_claim_by", "add_state_claim",
-            "remove_state_claim", "set_demilitarized_zone", "set_capital", "add_victory_points",
-            "add_compliance", "add_resistance", "add_resistance_target", "start_resistance",
-            "force_enable_resistance", "set_state_category", "add_extra_state_shared_building_slots",
+            "transfer_state", "transfer_state_to", "set_state_owner",
+            "set_state_controller", "set_state_controller_to", "set_province_controller",
+            "annex_country", "release", "release_on_controlled", "release_puppet", "release_autonomy",
+            "add_core_of", "remove_core_of", "add_state_core", "remove_state_core",
+            "add_claim_by", "remove_claim_by", "add_state_claim", "remove_state_claim",
+            "set_demilitarized_zone", "set_capital", "add_victory_points", "set_victory_points",
+            "add_compliance", "add_resistance", "set_compliance", "set_resistance",
+            "add_resistance_target", "start_resistance", "force_enable_resistance",
+            "add_state_modifier", "set_state_category", "add_extra_state_shared_building_slots",
             "add_building_construction", "set_building_level", "remove_building", "damage_building",
-            "add_resource", "build_railway", "add_offsite_building", "add_state_modifier",
-            // Diplomacy, Wars, Factions, Puppets, Civil Wars, Volunteers
-            "declare_war_on", "create_wargoal", "add_to_war", "white_peace", "create_faction",
-            "create_faction_from_template", "add_to_faction", "remove_from_faction",
-            "leave_faction", "dismantle_faction", "set_faction_leader", "give_guarantee", "diplomatic_relation",
-            "give_military_access", "add_opinion_modifier", "remove_opinion_modifier",
-            "reverse_add_opinion_modifier", "add_named_threat", "add_threat", "puppet",
-            "set_autonomy", "end_puppet", "add_autonomy_score", "add_autonomy_ratio",
-            "start_civil_war", "change_tag_from", "set_major", "send_embargo", "break_embargo",
+            "add_resource", "build_railway", "add_offsite_building",
+            "give_resource_rights", "remove_resource_rights",
+            // Diplomacy, Wars, Factions, Puppets, Civil Wars, Volunteers, Embargo
+            "declare_war_on", "create_wargoal", "add_to_war", "white_peace",
+            "create_faction", "create_faction_from_template", "add_to_faction",
+            "remove_from_faction", "leave_faction", "dismantle_faction", "set_faction_leader",
+            "give_guarantee", "give_military_access", "diplomatic_relation",
+            "add_opinion_modifier", "reverse_add_opinion_modifier", "remove_opinion_modifier",
+            "add_named_threat", "add_threat",
+            "puppet", "set_autonomy", "end_puppet", "add_autonomy_score", "add_autonomy_ratio",
+            "start_civil_war", "create_dynamic_country", "add_civil_war_target",
+            "set_major", "send_embargo", "break_embargo", "set_rule", "clear_rule",
             "recall_volunteers_from", "send_equipment", "send_equipment_fraction",
-            "transfer_units_fraction", "transfer_navy", "transfer_ship", "destroy_ships",
-            "add_relation_modifier", "remove_relation_modifier", "set_rule",
-            // Politics, Ideas, Dynamic Modifiers, Characters, Advisors, Laws
+            "transfer_units_fraction", "delete_units", "delete_unit", "delete_unit_template_and_units",
+            "add_legitimacy", "add_nuclear_bombs",
+            // Politics, Ideas, Dynamic Modifiers, Characters, Advisors, Resources
             "add_ideas", "remove_ideas", "swap_ideas", "add_timed_idea", "modify_timed_idea",
-            "add_dynamic_modifier", "remove_dynamic_modifier", "force_update_dynamic_modifier",
-            "activate_advisor", "deactivate_advisor", "recruit_character", "retire_character",
-            "promote_character", "kill_ideology_leader", "retire_ideology_leader", "retire_country_leader",
-            "set_nationality", "add_unit_leader_trait", "set_unit_leader_flag", "clr_unit_leader_flag",
-            "create_country_leader", "add_country_leader_trait", "remove_country_leader_trait",
-            "add_country_leader_role", "add_advisor_role", "add_corps_commander_role",
-            "add_field_marshal_role", "add_naval_commander_role", "add_trait", "remove_trait",
-            "set_politics", "set_popularities", "add_popularity", "hold_election",
-            "add_political_power", "add_stability", "add_war_support", "add_command_power",
-            "army_experience", "navy_experience", "air_experience", "add_manpower", "add_fuel",
-            "add_equipment_to_stockpile", "add_cic",
-            // Focus, Decisions, Missions, Events, Flags, Variables, Arrays, BoP, Tech, OOB, Intel
-            "complete_national_focus", "unlock_national_focus", "uncomplete_national_focus", "load_focus_tree",
+            "add_dynamic_modifier", "remove_dynamic_modifier",
+            "activate_advisor", "deactivate_advisor",
+            "recruit_character", "promote_character", "retire_character",
+            "create_country_leader", "add_country_leader_role",
+            "retire_country_leader", "kill_country_leader", "kill_ideology_leader", "retire",
+            "set_politics", "set_popularities", "set_political_party", "add_popularity", "hold_election",
+            "add_political_power", "add_stability", "set_stability",
+            "add_war_support", "set_war_support", "set_research_slots", "set_convoys",
+            "add_command_power", "army_experience", "navy_experience", "air_experience",
+            "add_manpower", "add_fuel", "set_fuel_ratio", "add_equipment_to_stockpile",
+            "set_cosmetic_tag", "drop_cosmetic_tag",
+            // Focus, Decisions, Missions, Events, Flags, Variables, Arrays, BoP, Tech, Doctrines, MIO, OOB, Intel
+            "complete_national_focus", "unlock_national_focus", "uncomplete_national_focus",
+            "activate_shine_on_focus", "deactivate_shine_on_focus", "load_focus_tree",
             "country_event", "news_event", "state_event", "unit_leader_event",
-            "activate_decision", "activate_mission", "remove_decision", "remove_mission",
-            "activate_targeted_decision", "remove_targeted_decision", "add_days_mission_timeout",
-            "add_days_remove", "set_country_flag", "clr_country_flag", "modify_country_flag",
-            "set_global_flag", "clr_global_flag", "modify_global_flag", "set_state_flag",
-            "clr_state_flag", "modify_state_flag", "set_character_flag", "clr_character_flag",
+            "activate_decision", "activate_targeted_decision", "remove_targeted_decision",
+            "activate_mission", "remove_decision", "remove_mission",
+            "add_days_mission_timeout", "add_days_remove",
+            "set_country_flag", "clr_country_flag", "modify_country_flag",
+            "set_global_flag", "clr_global_flag", "modify_global_flag",
+            "set_state_flag", "clr_state_flag", "modify_state_flag",
+            "set_character_flag", "clr_character_flag", "set_unit_leader_flag", "clr_unit_leader_flag",
             "set_variable", "add_to_variable", "subtract_from_variable", "multiply_variable",
-            "divide_variable", "clamp_variable", "round_variable", "clear_variable",
+            "divide_variable", "clamp_variable", "round_variable", "clear_variable", "randomize_variable",
             "set_temp_variable", "add_to_temp_variable", "subtract_from_temp_variable",
             "multiply_temp_variable", "divide_temp_variable", "clamp_temp_variable",
-            "add_to_array", "remove_from_array", "clear_array", "resize_array",
-            "add_to_temp_array", "add_power_balance_value", "set_power_balance",
-            "remove_power_balance", "add_power_balance_modifier", "remove_power_balance_modifier",
-            "add_research_slot", "add_tech_bonus", "set_technology", "add_doctrine_cost_reduction",
-            "add_breakthrough_progress", "complete_special_project", "add_ai_strategy",
-            "add_mio_size", "add_mio_funds", "add_mio_funds_gain_factor", "add_equipment_production",
-            "create_ship", "create_production_license",
+            "randomize_temp_variable", "set_temp_variable_to_random",
+            "add_to_array", "add_to_temp_array", "remove_from_array", "clear_array", "resize_array",
+            "set_power_balance", "add_power_balance_value", "remove_power_balance",
+            "add_power_balance_modifier", "remove_power_balance_modifier",
+            "add_research_slot", "add_tech_bonus", "set_technology", "inherit_technology",
+            "add_to_tech_sharing_group", "add_doctrine_cost_reduction",
+            "set_grand_doctrine", "set_sub_doctrine",
+            "add_breakthrough_progress", "complete_special_project",
+            "add_mio_size", "add_mio_funds", "add_mio_funds_gain_factor", "add_mio_research_bonus",
             "load_oob", "set_oob", "set_air_oob", "set_naval_oob", "create_unit",
-            "division_template", "delete_unit_template_and_units", "delete_unit",
-            "create_equipment_variant", "create_intelligence_agency", "upgrade_intelligence_agency",
-            "create_operative_leader", "add_collaboration", "add_decryption", "add_intel",
-            "add_to_tech_sharing_group", "modify_tech_sharing_bonus",
-            // Structural subfields inside effect blocks (parameters, NOT separate effects!)
-            "id", "days", "hours", "random_days", "random_hours", "target", "type", "level",
-            "instant_build", "province", "all_provinces", "limit_to_border", "limit_to_coastal",
-            "limit_to_victory_point", "state", "amount", "value", "var", "array", "index",
-            "min", "max", "flag", "remove_idea", "add_idea", "idea", "modifier", "scope",
-            "targeted_enemy", "targeted_ally", "ruling_party", "elections_allowed",
-            "election_frequency", "last_election", "ideology", "popularity", "size",
-            "capital", "states", "states_filter", "keep_unit_leaders_trigger", "keep_political_leader",
-            "keep_political_party_members", "keep_all_characters", "transfer_troops",
-            "autonomy_state", "end_wars", "end_civil_wars", "freedom_level", "relation",
-            "active", "name", "bonus", "uses", "ahead_reduction", "category", "technology",
-            "cost_reduction", "equipment_type", "producer", "variant_name", "division",
-            "owner", "count", "prioritize_location", "allow_spawning_on_enemy_provs",
-            "start_experience_factor", "start_equipment_factor", "start_manpower_factor",
-            "path", "start_province", "target_province", "start_state", "target_state",
-            "build_only_on_allied", "fallback", "factor", "base", "add", "ai_chance",
-            "chance", "option", "trigger", "immediate", "after", "ruling_only", "expire",
-            "generator", "targeted_alliance", "enemy", "hostility_reason", "ratio",
-            "army_ratio", "navy_ratio", "air_ratio", "only_own_territory", "keep_current_politics",
-            "specialization", "tooltip", "character", "slot", "traits", "skill", "attack_skill",
-            "defense_skill", "planning_skill", "logistics_skill", "maneuvering_skill",
-            "coordination_skill", "expire_date", "sender", "receiver", "old_tag",
-            "build_cost_ic", "modules", "parent_version", "obsolete", "upgrades",
-            "democratic", "fascism", "communism", "neutrality", "v", "break", "start", "end",
-            "compare", "step", "force", "disband", "regiments", "support", "priority", "is_locked",
-            "division_names_group", "template", "icon", "picture", "set_temp_variable",
-            "tag", "original_tag", "exists", "has_government", "has_completed_focus", "has_idea",
-            "has_war_with", "is_in_faction_with", "owns_state", "controls_state", "is_core_of",
-            "has_country_flag", "has_global_flag", "has_state_flag", "check_variable",
-            "AND", "OR", "NOT", "and", "or", "not", "is_subject", "is_subject_of", "has_dlc",
-            "is_ai", "is_historical_focus_on", "is_controlled_by", "is_fully_controlled_by",
-            "is_owned_by", "is_major", "has_war", "has_stability", "has_war_support",
-            "num_of_factories", "date", "threat", "is_in_faction", "is_faction_leader",
+            "create_intelligence_agency", "upgrade_intelligence_agency",
+            "add_collaboration", "add_decryption", "add_intel", "add_ai_strategy",
+            // Structural header keys on iterator/loop/dynamic-country container blocks
+            "original_tag_to_check", "random_select_amount", "prioritize",
+            "array", "value", "index", "v", "start", "end", "step", "add", "compare",
+            "original_tag", "copy_tag", "reserve_dynamic_country",
         ] {
             ks.implemented_effects.insert(k);
         }
 
-        // ---- Core Implemented Modifiers (ModifierSet Aggregator Registry) ----
-        for &k in &[
-            // Economy & Industry
-            "consumer_goods_factor", "consumer_goods_expected_value",
-            "industrial_capacity_factory", "industrial_capacity_dockyard",
-            "production_speed_buildings_factor", "production_speed_arms_factory_factor",
-            "production_speed_industrial_complex_factor", "production_speed_dockyard_factor",
-            "production_speed_infrastructure_factor", "production_speed_synthetic_refinery_factor",
-            "production_speed_bunker_factor", "production_speed_coastal_bunker_factor",
-            "production_speed_air_base_factor", "production_speed_anti_air_building_factor",
-            "production_speed_radar_station_factor", "production_speed_naval_base_factor",
-            "production_speed_supply_node_factor", "production_speed_rail_way_factor",
-            "production_factory_max_efficiency_factor", "production_factory_efficiency_gain_factor",
-            "production_factory_start_efficiency_factor", "line_change_production_efficiency_factor",
-            "production_lack_of_resource_penalty_factor", "conversion_cost_civ_to_mil_factor",
-            "conversion_cost_mil_to_civ_factor", "industry_repair_factor",
-            "industry_free_repair_factor", "repair_speed_factor", "state_production_speed_buildings_factor",
-            "global_building_slots_factor", "global_building_slots",
-            "local_building_slots_factor", "local_building_slots", "local_resources_factor",
-            "local_factories", "local_manpower", "min_export", "trade_opinion_factor",
-            "fuel_gain_factor", "fuel_gain_factor_from_states", "max_fuel_factor",
-            "army_fuel_consumption_factor", "air_fuel_consumption_factor", "navy_fuel_consumption_factor",
-            "base_fuel_gain_factor", "civilian_factory_use", "production_oil_factor",
-            // Politics, Stability, War Support, Manpower, Surrender
-            "political_power_gain", "political_power_factor", "political_power_cost",
-            "stability_factor", "stability_weekly", "stability_weekly_factor",
-            "war_support_factor", "war_support_weekly", "war_support_weekly_factor",
-            "war_stability_factor", "defensive_war_stability_factor", "offensive_war_stability_factor",
-            "conscription", "conscription_factor", "non_core_manpower", "monthly_population", "weekly_manpower",
-            "mobilization_speed", "surrender_limit", "command_power_gain", "command_power_gain_mult",
-            "max_command_power", "max_command_power_mult", "political_advisor_cost_factor",
-            "trade_laws_cost_factor", "mobilization_laws_cost_factor", "economy_cost_factor",
-            "high_command_cost_factor", "air_chief_cost_factor", "army_chief_cost_factor",
-            "navy_chief_cost_factor", "theorist_cost_factor", "drift_defence_factor",
-            "communism_drift", "fascism_drift", "democratic_drift", "neutrality_drift",
-            "communism_acceptance", "fascism_acceptance", "democratic_acceptance", "neutrality_acceptance",
-            "justify_war_goal_time", "generate_wargoal_tension", "join_faction_tension",
-            "lend_lease_tension", "send_volunteers_tension", "guarantee_tension",
-            "send_volunteer_size", "send_volunteer_divisions_required", "air_volunteer_cap",
-            "autonomy_gain", "autonomy_gain_global_factor", "cic_to_overlord_factor",
-            "mic_to_overlord_factor", "overlord_trade_cost_factor", "extra_trade_to_overlord_factor",
-            "resistance_growth", "resistance_damage_to_garrison", "compliance_growth",
-            "required_garrison_factor", "resistance_target", "power_balance_weekly", "power_balance_daily",
-            // Research, XP, Doctrines
-            "research_speed_factor", "land_doctrine_cost_factor", "air_doctrine_cost_factor",
-            "naval_doctrine_cost_factor", "experience_gain_army", "experience_gain_army_factor",
-            "experience_gain_air", "experience_gain_air_factor", "experience_gain_navy",
-            "experience_gain_navy_factor", "training_time_factor", "training_time_army_factor",
-            "minimum_training_level", "special_forces_cap", "special_forces_min",
-            // Land Combat & Supply
-            "army_org_factor", "army_org_regain", "army_org", "army_morale_factor",
-            "army_attack_factor", "army_defence_factor", "army_core_attack_factor",
-            "army_core_defence_factor", "army_speed_factor", "army_armor_attack_factor",
-            "army_armor_defence_factor", "army_armor_speed_factor", "army_infantry_attack_factor",
-            "army_infantry_defence_factor", "army_artillery_attack_factor",
-            "army_artillery_defence_factor", "motorized_attack_factor", "motorized_defence_factor",
-            "mechanized_attack_factor", "mechanized_defence_factor", "cavalry_attack_factor",
-            "cavalry_defence_factor", "special_forces_attack_factor", "special_forces_defence_factor",
-            "breakthrough_factor", "max_planning", "max_planning_factor", "planning_speed",
-            "max_dig_in", "max_dig_in_factor", "dig_in_speed_factor", "land_reinforce_rate",
-            "supply_consumption_factor", "out_of_supply_factor", "no_supply_grace",
-            "attrition", "winter_attrition_factor", "heat_attrition_factor", "org_loss_when_moving",
-            "coordination_bonus", "initiative_factor", "recon_factor", "experience_loss_factor",
-            "equipment_capture_factor", "terrain_penalty_reduction", "river_crossing_factor",
-            "cas_damage_reduction", "attack_bonus_against", "defense_bonus_against",
-            "attack_bonus_against_cores", "breakthrough_bonus_against",
-            // Air & Naval & Intel
-            "air_attack_factor", "air_defence_factor", "air_agility_factor", "air_superiority_efficiency",
-            "air_cas_present_factor", "air_close_air_support_attack_factor",
-            "air_close_air_support_defence_factor", "air_intercept_efficiency",
-            "air_mission_efficiency", "air_range_factor", "air_ace_generation_chance_factor",
-            "air_accidents_factor", "air_weather_penalty", "air_night_penalty",
-            "air_strategic_bomber_bombing_factor", "enemy_army_bonus_air_superiority_factor",
-            "naval_hit_chance", "naval_damage_factor", "naval_defense_factor", "naval_speed_factor",
-            "naval_detection", "navy_screen_attack_factor", "navy_screen_defence_factor",
-            "navy_capital_ship_attack_factor", "navy_capital_ship_defence_factor",
-            "navy_submarine_attack_factor", "navy_submarine_defence_factor",
-            "convoy_raiding_efficiency_factor", "convoy_escort_efficiency",
-            "amphibious_invasion", "amphibious_invasion_defence", "invasion_preparation",
-            "naval_invasion_capacity", "positioning", "screening_efficiency", "spotting_chance",
-            "decryption_factor", "encryption_factor", "intel_network_gain_factor",
-            "operative_slot", "agency_upgrade_time", "intel_from_combat_factor",
-            "civilian_intel_factor", "army_intel_factor", "navy_intel_factor", "airforce_intel_factor",
-            // Equipment bonus & structural subfields
-            "build_cost_ic", "instant", "soft_attack", "hard_attack", "defense", "breakthrough",
-            "armor_value", "ap_attack", "reliability", "maximum_speed", "air_attack", "air_defence",
-            "air_agility", "air_ground_attack", "air_range", "air_bombing", "naval_range",
-            "sub_visibility", "surface_visibility", "torpedo_attack", "lg_attack", "hg_attack",
-            "tag", "factor", "add", "value", "infantry_equipment", "artillery_equipment",
-            "anti_tank_equipment", "anti_air_equipment", "support_equipment", "motorized_equipment",
-            "mechanized_equipment", "armor", "light_tank_chassis", "medium_tank_chassis",
-            "heavy_tank_chassis", "small_plane_airframe", "small_plane_cas_airframe",
-            "medium_plane_airframe", "large_plane_airframe", "convoy", "submarine", "destroyer",
-            "screen_ship", "capital_ship", "carrier", "fighter", "cas", "tactical_bomber",
-            "strategic_bomber", "naval_bomber", "train_equipment",
-        ] {
+        // ---- Single-Source-of-Truth Core Implemented Modifiers (imported directly from `modifiers.rs`!) ----
+        for &k in crate::modifiers::IMPLEMENTED_MODIFIER_KEYS {
             ks.implemented_modifiers.insert(k);
         }
 
-        // ---- Core Implemented OnAction Hooks ----
+        // ---- Single-Source-of-Truth Core Implemented OnAction Hooks (1:1 with `vm.rs` + `diplomacy.rs` + `lib.rs`!) ----
         for &k in &[
             "on_startup", "on_daily", "on_weekly", "on_monthly",
             "on_state_control_changed", "on_declare_war", "on_war", "on_war_relation_added",
@@ -419,7 +322,7 @@ impl KnownSymbols {
 
         // ---- Explicit Auditable CosmeticNoOp Whitelist (ZERO gameplay effect in HOI4!) ----
         for &k in &[
-            "custom_trigger_tooltip", "tooltip",
+            "tooltip", "display_individual_scopes",
         ] {
             ks.cosmetic_triggers.insert(k);
         }
@@ -427,20 +330,23 @@ impl KnownSymbols {
             "custom_effect_tooltip", "effect_tooltip", "show_ideas_tooltip", "log",
             "unlock_decision_tooltip", "unlock_decision_category_tooltip", "event_option_tooltip",
             "show_unit_leaders_tooltip", "show_effect_tooltip", "show_mio_tooltip",
-            "sound_effect", "play_song", "set_cosmetic_tag", "drop_cosmetic_tag",
-            "mark_focus_tree_layout_dirty", "set_portraits", "set_character_name",
-            "set_party_name", "set_province_name", "set_state_name", "reset_province_name",
-            "reset_state_name", "set_faction_name", "set_division_template_lock",
-            "goto_state", "goto_province", "set_country_leader_description",
-            "set_country_leader_portrait", "set_country_leader_ideology",
-            "add_named_threat_tooltip", "custom_modifier_tooltip", "desc", "title",
+            "activate_mission_tooltip", "character_list_tooltip",
+            "unlock_military_industrial_organization_tooltip", "display_individual_scopes",
+            "sound_effect", "play_song", "scoped_play_song", "change_tag_from",
+            "force_update_dynamic_modifier", "mark_focus_tree_layout_dirty",
+            "set_portraits", "set_character_name", "set_party_name",
+            "set_province_name", "set_state_name", "reset_province_name", "reset_state_name",
+            "set_faction_name", "set_division_template_lock", "goto_state", "goto_province",
+            "set_country_leader_description", "set_country_leader_portrait", "set_country_leader_ideology",
+            "add_named_threat_tooltip", "custom_modifier_tooltip", "visible_when_empty",
+            "career_profile_step_missiolini", "desc", "title",
             "picture", "major", "is_triggered_only", "fire_only_once", "hidden",
             "mean_time_to_happen", "timeout_days", "minor_flavor",
         ] {
             ks.cosmetic_effects.insert(k);
         }
         for &k in &[
-            "custom_modifier_tooltip", "hidden_modifier",
+            "custom_modifier_tooltip", "hidden_modifier", "tooltip",
         ] {
             ks.cosmetic_modifiers.insert(k);
         }
@@ -454,15 +360,32 @@ impl KnownSymbols {
             || key.chars().all(|c| c.is_ascii_digit())
             || key.starts_with("var:")
             || key.starts_with("event_target:")
+            || key.starts_with("mio:")
+            || key.starts_with("sp:")
             || key.starts_with("global.")
             || key.starts_with("ROOT.")
             || key.starts_with("FROM.")
             || key.starts_with("PREV.")
             || key.starts_with("THIS.")
+            || key.starts_with("OVERLORD.")
             || key.starts_with('@')
             || self.tags.contains(key)
         {
             return PrimitiveTier::Implemented;
+        }
+        if key.contains('.') && !key.chars().next().map_or(true, |c| c.is_ascii_digit()) {
+            let all_scopes = key.split('.').all(|seg| {
+                matches!(
+                    seg.to_ascii_lowercase().as_str(),
+                    "root" | "from" | "prev" | "this" | "owner" | "controller" | "overlord" | "faction_leader" | "capital_scope"
+                ) || seg.starts_with("event_target:")
+                    || seg.chars().all(|c| c.is_ascii_digit())
+                    || self.tags.contains(seg)
+                    || self.tags.contains(&seg.to_ascii_uppercase())
+            });
+            if all_scopes {
+                return PrimitiveTier::Implemented;
+            }
         }
         // Case-insensitive Clausewitz keyword classification (`IF == if`, `TAG == tag`, `original_TAG == original_tag`)!
         let kl = key.to_ascii_lowercase();
@@ -508,8 +431,6 @@ impl KnownSymbols {
             }
             PrimitiveDomain::Modifier => {
                 if self.implemented_modifiers.contains(kstr)
-                    || self.implemented_triggers.contains(kstr)
-                    || self.scripted_triggers.contains(key)
                     || self.dynamic_modifiers.contains(key)
                 {
                     PrimitiveTier::Implemented
@@ -592,32 +513,61 @@ impl<'a> CoverageAuditor<'a> {
                 "has_game_rule"
                     | "has_opinion"
                     | "has_opinion_modifier"
+                    | "has_relation_modifier"
                     | "check_variable"
+                    | "set_temp_variable"
+                    | "add_to_temp_variable"
+                    | "subtract_from_temp_variable"
+                    | "multiply_temp_variable"
+                    | "divide_temp_variable"
                     | "has_country_flag"
                     | "has_global_flag"
                     | "has_state_flag"
                     | "has_character_flag"
+                    | "has_unit_leader_flag"
                     | "has_resources_amount"
                     | "has_resources_in_country"
+                    | "has_resources_in_collection"
                     | "free_building_slots"
+                    | "any_province_building_level"
                     | "divisions_in_state"
                     | "divisions_in_border_state"
                     | "has_army_manpower"
                     | "has_army_size"
                     | "has_navy_size"
+                    | "naval_strength_comparison"
                     | "has_deployed_air_force_size"
                     | "has_equipment"
                     | "strength_ratio"
+                    | "fighting_army_strength_ratio"
                     | "ic_ratio"
                     | "stockpile_ratio"
                     | "focus_progress"
                     | "is_in_array"
                     | "has_collaboration"
                     | "is_power_balance_in_range"
+                    | "is_power_balance_side_active"
                     | "power_balance_value"
+                    | "has_power_balance"
+                    | "has_power_balance_modifier"
+                    | "has_dynamic_modifier"
                     | "has_volunteers_amount_from"
                     | "has_border_war_with"
                     | "compare_autonomy_progress_ratio"
+                    | "party_popularity"
+                    | "war_length_with"
+                    | "casualties_inflicted_by"
+                    | "has_country_leader"
+                    | "has_allowed_idea_with_traits"
+                    | "amount_taken_ideas"
+                    | "has_core_occupation_modifier"
+                    | "estimated_intel_max_armor"
+                    | "has_tech_bonus"
+                    | "core_resistance"
+                    | "distance_to"
+                    | "has_military_industrial_organization"
+                    | "owns_any_state_of"
+                    | "any_war_participation"
             );
             if !is_leaf_param {
                 if let Some(kids) = s.as_block() {
@@ -650,7 +600,7 @@ impl<'a> CoverageAuditor<'a> {
             }
             if k == "modifier" {
                 if let Some(kids) = s.as_block() {
-                    self.walk_modifier_block(kids);
+                    self.walk_weight_modifier(kids);
                 }
                 continue;
             }
@@ -757,6 +707,34 @@ impl<'a> CoverageAuditor<'a> {
                     | "add_relation_modifier"
                     | "remove_relation_modifier"
                     | "set_rule"
+                    | "clear_rule"
+                    | "send_embargo"
+                    | "break_embargo"
+                    | "give_resource_rights"
+                    | "remove_resource_rights"
+                    | "set_victory_points"
+                    | "set_political_party"
+                    | "randomize_variable"
+                    | "randomize_temp_variable"
+                    | "set_temp_variable_to_random"
+                    | "complete_special_project"
+                    | "load_focus_tree"
+                    | "complete_national_focus"
+                    | "unlock_national_focus"
+                    | "create_faction"
+                    | "puppet"
+                    | "add_ace"
+                    | "add_equipment_subsidy"
+                    | "add_mastery_bonus"
+                    | "remove_country_leader_role"
+                    | "swap_ruler_traits"
+                    | "unlock_mio_trait_tooltip"
+                    | "activate_mission_tooltip"
+                    | "add_contested_owner"
+                    | "set_grand_doctrine"
+                    | "set_sub_doctrine"
+                    | "modify_building_resources"
+                    | "add_units_to_division_template"
                     | "set_portraits"
                     | "set_party_name"
                     | "set_province_name"
@@ -854,7 +832,6 @@ impl<'a> CoverageAuditor<'a> {
             if matches!(k, "icon" | "name" | "tag") {
                 continue;
             }
-            self.record(PrimitiveDomain::Modifier, k, s.span);
             if k == "equipment_bonus" || k == "targeted_modifier" {
                 if let Some(kids) = s.as_block() {
                     for sub in kids {
@@ -865,7 +842,9 @@ impl<'a> CoverageAuditor<'a> {
                         }
                     }
                 }
+                continue;
             }
+            self.record(PrimitiveDomain::Modifier, k, s.span);
         }
     }
 

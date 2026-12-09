@@ -129,6 +129,8 @@ pub struct StateRuntime {
     pub flags: HashMap<SymId, FlagEntry>,
     pub vars: HashMap<SymId, f32>,
     pub dyn_mods: Vec<ActiveDynMod>,
+    pub state_mods: Vec<ModEntry>,
+    pub resource_rights_to: Option<TagId>,
 }
 
 /// Side-effect commands emitted by `ScriptWorld` for the physical `me-sim` engine to execute
@@ -140,6 +142,11 @@ pub enum SimBridgeOp {
     SendEquipment { from: TagId, to: TagId, eq_sym: SymId, amount: f32 },
     AddManpower { tag: TagId, amount: f32 },
     TransferTroops { from: TagId, to: TagId },
+    TransferUnitsFraction { from: TagId, to: TagId, ratio: f32 },
+    DeleteUnits { tag: TagId },
+    SetFuelRatio { tag: TagId, ratio: f32 },
+    AddDecryption { tag: TagId, amount: f32 },
+    AddIntel { tag: TagId, amount: f32 },
     BuildRailway { level: u8, path: Vec<u32>, start_state: Option<u32>, target_state: Option<u32> },
     StateControllerChanged { state_idx: StateIdx, old_ctrl: TagId, new_ctrl: TagId },
     StateOwnerChanged { state_idx: StateIdx, old_owner: TagId, new_owner: TagId },
@@ -161,8 +168,10 @@ pub struct CountryRuntime {
     pub has_pride_of_the_fleet: bool,
     pub is_major: bool,
     pub capitulated: bool,
+    pub in_exile: bool,
     pub surrender_progress: f32,
     pub legitimacy: f32,
+    pub nuclear_bombs: u16,
     pub capital_state: Option<StateIdx>,
     pub ruling_party: u8,
     pub elections_allowed: bool,
@@ -190,6 +199,9 @@ pub struct CountryRuntime {
     pub guarantees: Vec<TagId>,
     pub non_aggression_pacts: Vec<TagId>,
     pub military_access: Vec<TagId>,
+    pub embargoes: HashSet<TagId>,
+    pub rules: HashSet<SymId>,
+    pub tech_sharing_groups: HashSet<SymId>,
     pub opinions: HashMap<TagId, i16>,
     pub opinion_mods: HashSet<(TagId, SymId)>,
     pub wargoals: Vec<Wargoal>,
@@ -254,6 +266,8 @@ pub struct CountryRuntime {
     pub synced_fuel: f32,
     pub synced_fuel_ratio: f32,
     pub synced_air_planes: [f32; 4], // [all, fighter, cas, bomber]
+    pub synced_navy_ships: f32,
+    pub synced_casualties: f32,
     pub synced_equip_stockpile: HashMap<SymId, f32>,
     /// Per-country deterministic splitmix64 PRNG stream (eliminates cross-country RNG coupling!).
     pub rng_state: u64,
@@ -269,8 +283,10 @@ impl CountryRuntime {
             has_pride_of_the_fleet: false,
             is_major: false,
             capitulated: false,
+            in_exile: false,
             surrender_progress: 0.0,
             legitimacy: 50.0,
+            nuclear_bombs: 0,
             capital_state: None,
             ruling_party: IDEO_NEUTRALITY,
             elections_allowed: false,
@@ -297,6 +313,9 @@ impl CountryRuntime {
             guarantees: Vec::new(),
             non_aggression_pacts: Vec::new(),
             military_access: Vec::new(),
+            embargoes: HashSet::new(),
+            rules: HashSet::new(),
+            tech_sharing_groups: HashSet::new(),
             opinions: HashMap::new(),
             opinion_mods: HashSet::new(),
             wargoals: Vec::new(),
@@ -352,6 +371,8 @@ impl CountryRuntime {
             synced_fuel: 0.0,
             synced_fuel_ratio: 1.0,
             synced_air_planes: [0.0; 4],
+            synced_navy_ships: 0.0,
+            synced_casualties: 0.0,
             synced_equip_stockpile: HashMap::new(),
             rng_state: (tag as u64 + 1).wrapping_mul(0x9E37_79B9_7F4A_7C15),
         }
@@ -359,9 +380,47 @@ impl CountryRuntime {
 
     #[inline]
     pub fn effective_stability(&self) -> f32 {
-        // Exact HOI4 `00_defines.lua`: BASE_STABILITY_PARTY_POPULARITY_FACTOR = 0.15
-        let pop_bonus = (self.party_popularity[self.ruling_party.min(3) as usize] / 100.0) * 0.15;
+        // Exact HOI4 `00_defines.lua`: BASE_STABILITY_PARTY_POPULARITY_FACTOR = 0.15 scaled by `party_popularity_stability_factor`
+        let pop = self.party_popularity[self.ruling_party.min(3) as usize] / 100.0;
+        let pop_bonus = pop * 0.15 * (1.0 + self.modifiers.party_popularity_stability_factor).max(0.0);
         (self.base_stability + pop_bonus + self.modifiers.stability_factor).clamp(0.0, 1.0)
+    }
+
+    #[inline]
+    pub fn effective_stability_in_war(&self, at_war: bool, is_defensive: bool) -> f32 {
+        let base = self.effective_stability();
+        if !at_war {
+            return base;
+        }
+        // Exact HOI4 `BASE_STABILITY_WAR_FACTOR = -0.20` mitigated by `war_stability_factor` + defensive/offensive war stability!
+        let mit = (self.modifiers.war_stability_factor
+            + if is_defensive {
+                self.modifiers.defensive_war_stability_factor
+            } else {
+                self.modifiers.offensive_war_stability_factor
+            })
+        .clamp(-0.5, 1.0);
+        let pen = 0.20 * (1.0 - mit).max(0.0);
+        (base - pen).clamp(0.0, 1.0)
+    }
+
+    /// Exact HOI4 law/advisor/chief PP cost including slot-specific `*_cost_factor` modifiers!
+    #[inline]
+    pub fn idea_effective_cost_pp(&self, idef: &CompiledIdea) -> f32 {
+        let m = &self.modifiers;
+        let factor = match idef.slot {
+            IdeaSlot::PoliticalAdvisor => m.political_advisor_cost_factor,
+            IdeaSlot::EconomyLaw => m.economy_cost_factor,
+            IdeaSlot::ConscriptionLaw => m.mobilization_laws_cost_factor,
+            IdeaSlot::TradeLaw => m.trade_laws_cost_factor,
+            IdeaSlot::HighCommand => m.high_command_cost_factor,
+            IdeaSlot::ArmyChief => m.army_chief_cost_factor,
+            IdeaSlot::AirChief => m.air_chief_cost_factor,
+            IdeaSlot::NavyChief => m.navy_chief_cost_factor,
+            IdeaSlot::Theorist => m.theorist_cost_factor,
+            _ => 0.0,
+        };
+        (idef.cost_pp * (1.0 + factor).clamp(0.10, 3.0)).max(0.0)
     }
 
     #[inline]
@@ -704,13 +763,19 @@ impl ScriptWorld {
         self.has_any_war(a)
     }
 
-    /// Exact HOI4 effective stability including war penalty (`BASE_STABILITY_WAR_FACTOR = -0.20`).
+    /// Exact HOI4 effective stability including war penalty (`BASE_STABILITY_WAR_FACTOR = -0.20`)
+    /// mitigated by `war_stability_factor` / `defensive_war_stability_factor` / `offensive_war_stability_factor`.
     #[inline]
     pub fn effective_stability_of(&self, tid: TagId) -> f32 {
         let Some(c) = self.countries.get(tid as usize) else { return 0.5 };
-        let war_pen = if self.has_any_war(tid) { -0.20 } else { 0.0 };
-        let pop_bonus = (c.party_popularity[c.ruling_party.min(3) as usize] / 100.0) * 0.15;
-        (c.base_stability + pop_bonus + war_pen + c.modifiers.stability_factor).clamp(0.0, 1.0)
+        c.effective_stability_in_war(self.has_any_war(tid), self.has_defensive_war(tid, None))
+    }
+
+    /// Exact HOI4 v1.20.1 Consumer Goods ratio using wartime effective stability (`effective_stability_of`).
+    #[inline]
+    pub fn effective_cg_ratio_of(&self, tid: TagId) -> f32 {
+        let Some(c) = self.countries.get(tid as usize) else { return 0.35 };
+        c.modifiers.effective_consumer_goods_ratio(self.effective_stability_of(tid))
     }
 
     /// Exact HOI4 effective war support including World Tension (`WAR_SUPPORT_TENSION_IMPACT = 0.40`),
@@ -941,6 +1006,22 @@ impl ScriptWorld {
         }
 
         // 9. Native Completed Technologies (`common/technologies/*.txt`, deterministic `BTreeSet` order!)
+        // Preserve `eq_*` idea/manufacturer bonuses across Steps 9-10 so tech/doctrine combat scalars
+        // (already aggregated into `tech_combat_bonuses[0..8]`) are NEVER double-counted!
+        let saved_eq_cbt = (
+            ms.eq_soft_attack,
+            ms.eq_hard_attack,
+            ms.eq_defense,
+            ms.eq_breakthrough,
+            ms.eq_armor_value,
+            ms.eq_ap_attack,
+            ms.eq_maximum_speed,
+            ms.eq_air_attack,
+            ms.eq_air_defence,
+            ms.eq_air_agility,
+            ms.eq_air_ground_attack,
+            ms.eq_air_bombing,
+        );
         let mut combat_bonuses = [0.0f32; 10];
         let mut synth_oil_bonus = 0.0f32;
         let mut synth_rubber_bonus = 0.0f32;
@@ -974,6 +1055,18 @@ impl ScriptWorld {
                 }
             }
         }
+        ms.eq_soft_attack = saved_eq_cbt.0;
+        ms.eq_hard_attack = saved_eq_cbt.1;
+        ms.eq_defense = saved_eq_cbt.2;
+        ms.eq_breakthrough = saved_eq_cbt.3;
+        ms.eq_armor_value = saved_eq_cbt.4;
+        ms.eq_ap_attack = saved_eq_cbt.5;
+        ms.eq_maximum_speed = saved_eq_cbt.6;
+        ms.eq_air_attack = saved_eq_cbt.7;
+        ms.eq_air_defence = saved_eq_cbt.8;
+        ms.eq_air_agility = saved_eq_cbt.9;
+        ms.eq_air_ground_attack = saved_eq_cbt.10;
+        ms.eq_air_bombing = saved_eq_cbt.11;
 
         // 11. Active Military Industrial Organizations (`common/military_industrial_organization/`):
         // best MIO size adds subtle authentic production cap bonus across lines (`<= +0.05` cap from size upgrades).
@@ -989,6 +1082,55 @@ impl ScriptWorld {
             }
         }
         ms.prod_eff_cap += best_mio_cap.min(0.08);
+
+        // 12. Controlled States' `state_mods` (`add_state_modifier`) & state-scoped `dyn_mods` (averaged across controlled states)
+        let mut st_ctrl_cnt = 0u32;
+        let mut has_any_st_mod = false;
+        for st in &self.states {
+            if st.controller == tag {
+                st_ctrl_cnt += 1;
+                if !st.state_mods.is_empty() || !st.dyn_mods.is_empty() {
+                    has_any_st_mod = true;
+                }
+            }
+        }
+        if has_any_st_mod && st_ctrl_cnt > 0 {
+            let inv_n = 1.0 / st_ctrl_cnt as f32;
+            for st in &self.states {
+                if st.controller != tag {
+                    continue;
+                }
+                if !st.state_mods.is_empty() {
+                    for e in &st.state_mods {
+                        let v = match e.val {
+                            ModVal::Const(x) => x,
+                            ModVal::Var(sym) => st.vars.get(&sym).or_else(|| vars.get(&sym)).copied().unwrap_or(0.0),
+                        };
+                        if v != 0.0 {
+                            ms.add_named(db.sym_name(e.key), v * inv_n);
+                        }
+                    }
+                }
+                for sdm in &st.dyn_mods {
+                    if let Some(st_tag) = sdm.scope_tag {
+                        if st_tag != tag {
+                            continue;
+                        }
+                    }
+                    if let Some(ddef) = db.dyn_mods.get(sdm.mod_id as usize) {
+                        for e in &ddef.modifier {
+                            let v = match e.val {
+                                ModVal::Const(x) => x,
+                                ModVal::Var(sym) => st.vars.get(&sym).or_else(|| vars.get(&sym)).copied().unwrap_or(0.0),
+                            };
+                            if v != 0.0 {
+                                ms.add_named(db.sym_name(e.key), v * inv_n);
+                            }
+                        }
+                    }
+                }
+            }
+        }
 
         self.countries[ti].tech_combat_bonuses = combat_bonuses;
         self.countries[ti].synth_oil_bonus = synth_oil_bonus;

@@ -472,11 +472,20 @@ pub fn resolve_combats_hour(state: &mut SimState) {
                     RiverCrossing::Large => -0.60,
                 })
                 .unwrap_or(0.0);
-            let eff_river = (river_pen + ta.river_attack + a_cmd.river_bonus).min(0.0);
+            // Exact HOI4 `river_crossing_factor` (negative reduces river crossing penalty, e.g. -0.25 => -25% penalty)
+            let eff_river = (river_pen * (1.0 + slot_mods[a_s].river_crossing_bonus).clamp(0.25, 1.50)
+                + ta.river_attack
+                + a_cmd.river_bonus)
+                .min(0.0);
             // Authentic HOI4 multiplicative fort penalty (`-15%` per effective fort level up to `-95%` -> Maginot Line Level 10 holds!)
             let fort_mult = (1.0 - (fort_lvl * 0.15 - ta.fort_attack - a_cmd.fort_bonus).clamp(0.0, 0.95)).max(0.05);
             let tmpl_terr_mod = ta.terrain_attack[terr_idx]
                 + if terrain_type == TerrainType::Mountain { a_cmd.mountain_bonus } else { 0.0 };
+            let eff_terr_atk = if terrain.attack_modifier < 0.0 {
+                terrain.attack_modifier * (1.0 - slot_mods[a_s].terrain_penalty_reduction).clamp(0.25, 1.0)
+            } else {
+                terrain.attack_modifier
+            };
             let enc_pen = if a.encircled { -0.30 } else { 0.0 };
             let sup_pen = -0.33 * (1.0 - a.supply_ratio);
             let exp_mod = (a.experience - 0.25) * 0.5;
@@ -508,7 +517,7 @@ pub fn resolve_combats_hour(state: &mut SimState) {
                 .unwrap_or(0.0);
 
             let att_mult = ((1.0
-                + terrain.attack_modifier
+                + eff_terr_atk
                 + tmpl_terr_mod
                 + eff_river
                 + enc_pen
@@ -660,7 +669,19 @@ pub fn resolve_combats_hour(state: &mut SimState) {
             let plan_decay = if u.used_battleplan { 0.01 / 24.0 } else { 0.03 / 24.0 };
             u.planning = (u.planning - plan_decay).max(0.0);
             if d_hp > 0.0 {
-                u.equip.apply_loss(&tmpl, (d_hp / tmpl.max_hp.max(1.0)) * 0.70, 0.0);
+                let lost_ic = u.equip.apply_loss_returning_ic(&tmpl, (d_hp / tmpl.max_hp.max(1.0)) * 0.70, 0.0);
+                // Exact `EDO_defines.lua` (`BASE_CAPTURE_EQUIPMENT_RATIO = 0.01`) + `equipment_capture_factor`,
+                // applied proportionally across every actual lost equipment category!
+                const BASE_CAPTURE_EQUIPMENT_RATIO: f32 = 0.01;
+                let cap_ratio = (BASE_CAPTURE_EQUIPMENT_RATIO + def_mods.equipment_capture_factor).clamp(0.0, 0.50);
+                if cap_ratio > 0.0 {
+                    let sp = &mut state.sticky_prod[def_slot].stockpiles_ic;
+                    for (k, &lic) in lost_ic.iter().enumerate() {
+                        if lic > 0.0 {
+                            sp[k] = (sp[k] + lic * cap_ratio).min(900_000.0);
+                        }
+                    }
+                }
             }
             let lost_mp = ((d_hp / tmpl.max_hp.max(1.0)) * tmpl.manpower as f32) as u32;
             if u.org <= 0.5 {
@@ -682,7 +703,17 @@ pub fn resolve_combats_hour(state: &mut SimState) {
             u.org = (u.org - org_dmg[uid as usize]).max(0.0);
             u.hp = (u.hp - d_hp).max(0.5);
             if d_hp > 0.0 {
-                u.equip.apply_loss(&tmpl, (d_hp / tmpl.max_hp.max(1.0)) * 0.70, 0.0);
+                let lost_ic = u.equip.apply_loss_returning_ic(&tmpl, (d_hp / tmpl.max_hp.max(1.0)) * 0.70, 0.0);
+                const BASE_CAPTURE_EQUIPMENT_RATIO: f32 = 0.01;
+                let cap_ratio = (BASE_CAPTURE_EQUIPMENT_RATIO + att_mods.equipment_capture_factor).clamp(0.0, 0.50);
+                if cap_ratio > 0.0 {
+                    let sp = &mut state.sticky_prod[att_slot].stockpiles_ic;
+                    for (k, &lic) in lost_ic.iter().enumerate() {
+                        if lic > 0.0 {
+                            sp[k] = (sp[k] + lic * cap_ratio).min(900_000.0);
+                        }
+                    }
+                }
             }
             let lost_mp = ((d_hp / tmpl.max_hp.max(1.0)) * tmpl.manpower as f32) as u32;
             if u.org <= 0.5 {

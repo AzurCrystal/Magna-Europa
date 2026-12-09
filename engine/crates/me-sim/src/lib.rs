@@ -843,6 +843,14 @@ impl SimState {
                 c.synced_manpower_pool = self.economy[s].manpower_pool;
                 c.synced_fuel = self.economy[s].fuel_stockpile;
                 c.synced_fuel_ratio = self.economy[s].fuel_ratio;
+                c.synced_casualties = self.nation_casualties.get(ti).copied().unwrap_or(0) as f32;
+                c.synced_navy_ships = self
+                    .naval
+                    .tag_to_slot
+                    .get(ti)
+                    .copied()
+                    .filter(|&ns| ns != u16::MAX)
+                    .map_or(0.0, |ns| self.naval.nations[ns as usize].total_ships());
                 if let Some(sym) = inf_sym {
                     c.synced_equip_stockpile.insert(sym, (self.economy[s].inf_eq_ic / 0.50).max(0.0));
                 }
@@ -959,6 +967,68 @@ impl SimState {
                                 u.template_id = fallback_tmpl;
                             }
                         }
+                    }
+                }
+                SimBridgeOp::TransferUnitsFraction { from, to, ratio } => {
+                    if to != TAG_NONE && ratio > 0.0 {
+                        self.ensure_country_slot(to);
+                        let fallback_tmpl = self
+                            .scenario
+                            .templates
+                            .iter()
+                            .position(|t| t.country == to)
+                            .unwrap_or(0) as u16;
+                        let to_cap = self.live_capital_prov(to);
+                        let step = ((1.0 / ratio.clamp(0.05, 1.0)).round() as usize).max(1);
+                        let mut k = 0usize;
+                        for u in &mut self.units {
+                            if u.alive && u.country == from {
+                                if k % step == 0 {
+                                    u.country = to;
+                                    u.template_id = fallback_tmpl;
+                                    if to_cap != u16::MAX && self.controllers[u.prov as usize] != to {
+                                        u.prov = to_cap;
+                                        u.target_prov = None;
+                                        u.move_progress = 0.0;
+                                    }
+                                }
+                                k += 1;
+                            }
+                        }
+                    }
+                }
+                SimBridgeOp::DeleteUnits { tag } => {
+                    if tag != TAG_NONE {
+                        for u in &mut self.units {
+                            if u.alive && u.country == tag {
+                                u.alive = false;
+                            }
+                        }
+                    }
+                }
+                SimBridgeOp::SetFuelRatio { tag, ratio } => {
+                    if tag != TAG_NONE {
+                        let s = self.ensure_country_slot(tag);
+                        let r = ratio.clamp(0.0, 1.0);
+                        self.economy[s].fuel_ratio = r;
+                        self.economy[s].fuel_stockpile = self.economy[s].fuel_max * r;
+                    }
+                }
+                SimBridgeOp::AddDecryption { tag, amount } => {
+                    if let Some(f) = self.fog_for_tag_mut(tag) {
+                        f.cipher_progress = (f.cipher_progress + amount * 0.01).clamp(0.0, 1.0);
+                        if f.cipher_progress >= 1.0 {
+                            f.decrypt_days_left = f.decrypt_days_left.max(30);
+                        }
+                    }
+                }
+                SimBridgeOp::AddIntel { tag, amount } => {
+                    if let Some(f) = self.fog_for_tag_mut(tag) {
+                        let d = amount * 0.01;
+                        f.civilian_intel = (f.civilian_intel + d).clamp(0.05, 1.0);
+                        f.army_intel = (f.army_intel + d).clamp(0.05, 1.0);
+                        f.air_intel = (f.air_intel + d).clamp(0.05, 1.0);
+                        f.navy_intel = (f.navy_intel + d).clamp(0.05, 1.0);
                     }
                 }
                 SimBridgeOp::WarDeclared { attacker, defender } => {
@@ -1545,6 +1615,18 @@ impl SimState {
                 PlayerCommand::QueueMapConstruction { country, kind, target_id } => {
                     self.buildings.queue_order(&self.scenario, country, kind, target_id);
                 }
+                PlayerCommand::ReorderConstructionQueue { country, from_idx, to_idx } => {
+                    self.buildings.reorder_queue(country, from_idx as usize, to_idx as usize);
+                }
+                PlayerCommand::PromoteConstructionOrder { country, idx, above_repairs } => {
+                    self.buildings.set_order_above_repairs(country, idx as usize, above_repairs);
+                }
+                PlayerCommand::CancelConstructionOrder { country, idx } => {
+                    self.buildings.cancel_order(country, idx as usize);
+                }
+                PlayerCommand::SetRepairQueuePolicy { country, prioritize_repairs, repair_civ_ratio } => {
+                    self.buildings.set_repair_policy(country, prioritize_repairs, repair_civ_ratio);
+                }
                 PlayerCommand::SetExpansionLine { country, line_idx } => {
                     if let Some(s) = self.tag_slot(country) {
                         self.sticky_prod[s].expansion_line = line_idx.min((designer::MAX_PROD_LINES - 1) as u8);
@@ -1744,7 +1826,8 @@ impl SimState {
                 }
             }
 
-            // 3b. Weekly peacetime border-garrison preparation for major powers & wargoal holders once tension rises!
+            // 3b. Weekly peacetime border-garrison preparation for all countries with field armies once tension rises!
+            // (Ensures minors like FIN/POL/BEL/HOL/YUG/GRE also man their borders/fort lines, not only the 6 majors!)
             if self.script.world_tension >= 0.08 || self.script.date.year >= 1938 {
                 let day_idx = self.script.day;
                 let garrison_tags: Vec<TagId> = self
@@ -1757,7 +1840,10 @@ impl SimState {
                         !self.script.rl_tags.contains(&t)
                             && !c.capitulated
                             && !self.script.is_at_war(t)
-                            && (c.is_major || !c.wargoals.is_empty() || !bot::collect_staging_targets(self, t).is_empty())
+                            && (c.is_major
+                                || c.synced_num_divisions >= 4.0
+                                || !c.wargoals.is_empty()
+                                || !bot::collect_staging_targets(self, t).is_empty())
                             && (day_idx % 7 == (t as u32 % 7))
                     })
                     .collect();
@@ -1797,14 +1883,20 @@ impl SimState {
         }
         self.combat_scratch.mark_active_combats(&self.combats, &self.units, &self.script);
 
-        // Precompute per-active-slot org/speed/tank-rel caches once per hour
+        // Precompute per-active-slot org/speed/grace/tank-rel caches once per hour
         let n_slots_now = self.slot_to_tag.len();
-        let mut cached_org_spd = vec![(1.0f32, 1.0f32, 1.0f32); n_slots_now];
+        let mut cached_org_spd = vec![(1.0f32, 1.0f32, 1.0f32, 1.0f32, 0.0f32); n_slots_now];
         let mut cached_tank_rel = vec![0.80f32; n_slots_now];
         for s in 0..n_slots_now {
             let tid = self.slot_to_tag[s];
             let gm = grand_systems::derived_combat_mods(&self.script.countries[tid as usize]);
-            cached_org_spd[s] = (gm.org_recovery_mult, gm.max_org_mult, gm.speed_mult);
+            cached_org_spd[s] = (
+                gm.org_recovery_mult,
+                gm.max_org_mult,
+                gm.speed_mult,
+                gm.armor_speed_mult,
+                gm.no_supply_grace_add,
+            );
             if is_new_day {
                 cached_tank_rel[s] = self.equip_designer[s].avg_tank_reliability();
             }
@@ -1836,7 +1928,8 @@ impl SimState {
                     u.supply_ratio = u.supply_ratio * 0.96 + target_sup * 0.04;
                 }
             } else {
-                u.supply_grace_hours = (u.supply_grace_hours + 2.0).min(72.0);
+                let max_grace = (72.0 + cached_org_spd[us].4).clamp(24.0, 240.0);
+                u.supply_grace_hours = (u.supply_grace_hours + 2.0).min(max_grace);
                 u.supply_ratio = (u.supply_ratio + 0.08).min(1.0);
             }
 
@@ -1856,7 +1949,7 @@ impl SimState {
                     let plan_dec = if u.used_battleplan { 0.0004167 } else { 0.00125 };
                     u.planning = (u.planning - plan_dec).max(0.0);
                 } else {
-                    let (org_rec_m, max_org_m, _) = cached_org_spd[us];
+                    let (org_rec_m, max_org_m, _, _, _) = cached_org_spd[us];
                     let base_rec = scenario
                         .templates
                         .get(u.template_id as usize)
@@ -1953,7 +2046,7 @@ impl SimState {
                         } else {
                             1.0
                         };
-                        let spd_mod = cached_org_spd[us].2;
+                        let spd_mod = cached_org_spd[us].2 * if t.is_armor { cached_org_spd[us].3 } else { 1.0 };
                         let eff_kmh = if u.strat_redeploy {
                             let live_rail = self.buildings.effective_edge_rail(ei) as f32;
                             let rail_fac = 1.0 + live_rail * 0.14;
