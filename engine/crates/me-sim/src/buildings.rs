@@ -7,7 +7,7 @@
 //! pick exact frontline provinces/states for railways, hubs, forts, radar, and airbases!
 
 use crate::battleplan::TheaterDirective;
-use crate::grand_systems::TechResearchState;
+use crate::grand_systems;
 use me_core::*;
 use me_script::world::ScriptWorld;
 
@@ -614,6 +614,7 @@ impl MapBuildingsState {
     pub fn pick_best_state_target(
         &self,
         _sc: &TheaterScenario,
+        script_states: &[me_script::world::StateRuntime],
         controllers: &[CountryId],
         state_rep_prov: &[u16],
         prov_op_cells: &[u16],
@@ -629,6 +630,8 @@ impl MapBuildingsState {
                 continue;
             }
             let sb = &self.states[si];
+            let is_owned = script_states.get(si).map_or(true, |st| st.owner == country);
+            let is_core = script_states.get(si).map_or(false, |st| st.cores.contains(&country));
             let cell = prov_op_cells.get(rep).copied().unwrap_or(0) as usize;
             let (off_v, def_v) = dir.sample(cell);
             let score = match kind {
@@ -636,8 +639,16 @@ impl MapBuildingsState {
                     if sb.free_slots(slot_mult) == 0 {
                         continue;
                     }
-                    // High infra gives real HOI4 construction speed bonus (+20% per infra level!); build in highest-infra metropolitan heartland states
-                    sb.effective_infra() * 3.0 + sb.free_slots(slot_mult) as f32 * 0.25
+                    // Authentic HOI4 rule: ALWAYS build CIV/MIL/Synth in owned core states first (100% factory access,
+                    // zero partisan sabotage, never lost upon Reichskommissariat/puppet transfer!)
+                    let own_bonus = if is_owned && is_core {
+                        60.0
+                    } else if is_owned {
+                        40.0
+                    } else {
+                        0.0
+                    };
+                    own_bonus + sb.effective_infra() * 3.0 + sb.free_slots(slot_mult) as f32 * 0.25
                 }
                 3 => {
                     if sb.infra >= 5 {
@@ -776,7 +787,6 @@ impl MapBuildingsState {
         prov_op_cells: &[u16],
         dir: &TheaterDirective,
         country: CountryId,
-        tech: &TechResearchState,
         kind: u8,
         explicit_target: Option<u16>,
     ) -> bool {
@@ -784,7 +794,7 @@ impl MapBuildingsState {
         if cid >= self.built_counts.len() {
             return false;
         }
-        let slot_mult = tech.building_slot_mult(&script.countries[cid]);
+        let slot_mult = grand_systems::building_slot_mult(&script.countries[cid]);
         let mut supply_dirty = false;
         if kind <= 6 {
             let target = explicit_target.filter(|&si| {
@@ -793,7 +803,7 @@ impl MapBuildingsState {
                     && controllers.get(state_rep_prov[s] as usize).copied() == Some(country)
                     && (kind > 2 || self.states[s].free_slots(slot_mult) > 0)
             }).or_else(|| {
-                self.pick_best_state_target(sc, controllers, state_rep_prov, prov_op_cells, dir, country, slot_mult, kind)
+                self.pick_best_state_target(sc, &script.states, controllers, state_rep_prov, prov_op_cells, dir, country, slot_mult, kind)
             });
             if let Some(si) = target {
                 let s = si as usize;
@@ -905,7 +915,6 @@ impl MapBuildingsState {
         prov_op_cells: &[u16],
         dir: &TheaterDirective,
         country: CountryId,
-        tech: &TechResearchState,
         avail_civ_ic: f32,
     ) -> (f32, bool) {
         let cid = country as usize;
@@ -933,7 +942,7 @@ impl MapBuildingsState {
             };
             let spend = budget.min(75.0);
             budget -= spend;
-            let add_ic = spend * tech.build_speed_mult(&script.countries[cid], spd_idx) * infra_bonus;
+            let add_ic = spend * grand_systems::build_speed_mult(&script.countries[cid], spd_idx) * infra_bonus;
             self.build_queues[cid][i].progress_ic += add_ic;
             if self.build_queues[cid][i].progress_ic >= ord.cost_ic {
                 let done = self.build_queues[cid].remove(i);
@@ -945,7 +954,6 @@ impl MapBuildingsState {
                     prov_op_cells,
                     dir,
                     country,
-                    tech,
                     done.kind,
                     Some(done.target_id),
                 ) {

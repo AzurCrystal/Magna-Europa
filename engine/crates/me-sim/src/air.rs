@@ -376,16 +376,17 @@ pub fn resolve_air_4h_tick(state: &mut SimState, is_night: bool) {
         if !c.exists || c.capitulated {
             continue;
         }
-        let am = state.tech[si].derived_air_mods(c, &state.economy[si]);
+        let am = crate::grand_systems::derived_air_mods(c, &state.economy[si]);
         am_slot[si] = am;
-        sp_air_slot[si] = state.special_proj[si].derived_bonus_mults().2;
+        let (sp_radar, _, sp_air, _) = c.sp_bonus_mults(&state.script_db);
+        sp_air_slot[si] = sp_air;
         let cid = state.tag_coalition(tid);
         if cid != u16::MAX {
             let e = coal_radar.entry(cid).or_insert(0.0);
             *e = e.max(am.radar_detection_bonus);
             let e2 = coal_aa.entry(cid).or_insert(0.0);
             *e2 = e2.max(am.state_aa_shootdown);
-            if state.special_proj[si].has(0) {
+            if sp_radar > 0.01 {
                 coal_mag.insert(cid, true);
             }
         }

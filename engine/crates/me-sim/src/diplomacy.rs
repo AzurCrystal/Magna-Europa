@@ -195,10 +195,8 @@ pub fn tick_daily_capitulation_and_peace(state: &mut SimState) {
             if cur_c == loser {
                 if st_ow == loser {
                     state.controllers[pid] = victor;
-                    state.script.states[si].controller = victor;
                 } else if state.script.are_at_war(loser, st_ow) {
                     state.controllers[pid] = st_ow;
-                    state.script.states[si].controller = st_ow;
                 }
             } else if st_ow == loser
                 && cur_c != victor
@@ -206,8 +204,30 @@ pub fn tick_daily_capitulation_and_peace(state: &mut SimState) {
                 && state.script.in_same_faction(cur_c, victor)
             {
                 state.controllers[pid] = victor;
-                state.script.states[si].controller = victor;
             }
+        }
+        let mut ctrl_changes: Vec<(usize, TagId, TagId)> = Vec::new();
+        for (si, &rep) in state.state_rep_prov.iter().enumerate() {
+            if si < state.script.states.len() && (rep as usize) < state.controllers.len() {
+                let oc = state.script.states[si].controller;
+                let nc = state.controllers[rep as usize];
+                if oc != nc {
+                    state.script.states[si].controller = nc;
+                    if oc != TAG_NONE && nc != TAG_NONE {
+                        ctrl_changes.push((si, oc, nc));
+                    }
+                }
+            }
+        }
+        for (si, oc, nc) in ctrl_changes {
+            vm::fire_on_action_state(
+                &state.script_db,
+                &mut state.script,
+                "on_state_control_changed",
+                nc,
+                oc,
+                si as me_script::ir::StateIdx,
+            );
         }
         // 3) Fire real HOI4 `on_capitulation` (ROOT = loser, FROM = victor) AFTER territory transfer so Vichy / exile events fire natively!
         vm::fire_on_action(&state.script_db, &mut state.script, "on_capitulation", loser, victor);
@@ -277,6 +297,7 @@ pub fn tick_daily_capitulation_and_peace(state: &mut SimState) {
 
         if lead_victor != TAG_NONE {
             // Award each loser state to: (1) winner with core/claim, else (2) winner currently controlling it, else (3) lead_victor!
+            let mut peace_ctrl_changes: Vec<(usize, TagId, TagId)> = Vec::new();
             for si in 0..state.script.states.len() {
                 let ow = state.script.states[si].owner;
                 if !losers.contains(&ow) {
@@ -290,10 +311,25 @@ pub fn tick_daily_capitulation_and_peace(state: &mut SimState) {
                     .or_else(|| if winners.contains(&ctrl) { Some(ctrl) } else { None })
                     .unwrap_or(lead_victor);
                 state.script.states[si].owner = recipient;
-                state.script.states[si].controller = recipient;
+                if ctrl != recipient {
+                    state.script.states[si].controller = recipient;
+                    if ctrl != ow && ctrl != TAG_NONE && recipient != TAG_NONE {
+                        peace_ctrl_changes.push((si, ctrl, recipient));
+                    }
+                }
                 for &pid in &state.state_provs[si] {
                     state.controllers[pid as usize] = recipient;
                 }
+            }
+            for (si, oc, nc) in peace_ctrl_changes {
+                vm::fire_on_action_state(
+                    &state.script_db,
+                    &mut state.script,
+                    "on_state_control_changed",
+                    nc,
+                    oc,
+                    si as me_script::ir::StateIdx,
+                );
             }
             for &lt in &losers {
                 if (lt as usize) < nt {

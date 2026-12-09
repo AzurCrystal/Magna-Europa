@@ -1004,12 +1004,12 @@ impl CompilerCtx {
                 "has_equipment" => {
                     let mut eq = SYM_NONE;
                     let mut op = Op::Ge;
-                    let mut val = 0.0f32;
+                    let mut val = NumExpr::Const(0.0);
                     if let Some(kids) = s.as_block() {
                         if let Some(first) = kids.first() {
                             eq = self.intern_sym(&first.key);
                             op = first.op;
-                            val = first.as_f32().unwrap_or(0.0);
+                            val = self.parse_num_expr(first.as_scalar().unwrap_or("0"));
                         }
                     }
                     TriggerNode::HasEquipment { eq, op, val }
@@ -1072,6 +1072,32 @@ impl CompilerCtx {
                     TriggerNode::IsSpecialProjectCompleted(self.intern_sym(sp))
                 }
                 "is_researching_technology" => TriggerNode::IsResearchingTechnology(self.intern_sym(s.as_scalar().unwrap_or(""))),
+                "can_research" => TriggerNode::CanResearch(self.intern_sym(s.as_scalar().unwrap_or(""))),
+                "convoy_threat" => TriggerNode::ConvoyThreat(s.op, s.as_f32().unwrap_or(0.0)),
+                "energy_ratio" => TriggerNode::EnergyRatio(s.op, s.as_f32().unwrap_or(1.0)),
+                "estimated_intel_max_armor" => {
+                    let mut op = s.op;
+                    let mut val = s.as_f32().unwrap_or(0.0);
+                    if let Some(kids) = s.as_block() {
+                        for k in kids {
+                            if k.key == "value" {
+                                op = k.op;
+                                val = k.as_f32().unwrap_or(0.0);
+                            }
+                        }
+                    }
+                    TriggerNode::EstimatedIntelMaxArmor(op, val)
+                }
+                "has_grand_doctrine" | "has_subdoctrine" => TriggerNode::HasDoctrine(self.intern_sym(s.as_scalar().unwrap_or(""))),
+                "oil" | "steel" | "aluminium" | "aluminum" | "tungsten" | "chromium" | "rubber" | "coal" => {
+                    let res = ResourceKind::parse(&kl).unwrap_or(ResourceKind::Steel);
+                    TriggerNode::HasResources {
+                        res,
+                        op: s.op,
+                        val: s.as_f32().unwrap_or(0.0),
+                        in_country: true,
+                    }
+                }
                 "set_temp_variable" | "add_to_temp_variable" | "subtract_from_temp_variable"
                 | "multiply_temp_variable" | "divide_temp_variable" => {
                     let kind = match kl.as_str() {
@@ -1273,14 +1299,17 @@ impl CompilerCtx {
                 "has_resources_rights" | "has_border_war_between"
                 | "collection_size" | "count_in_collection" | "has_naval_control"
                 | "has_scientist_level" | "is_spymaster" | "owns_any_state_of"
-                | "any_scientist" | "is_active_scientist" | "unlock_military_techs_researched_compare" => TriggerNode::Always(false),
+                | "any_scientist" | "is_active_scientist" | "unlock_military_techs_researched_compare"
+                | "is_special_project_being_researched" | "has_completed_custom_achievement"
+                | "has_mio_flag" | "is_mio_trait_completed" | "has_tech_bonus" => TriggerNode::Always(false),
                 "is_in_tech_sharing_group" | "num_planes_stationed_in_regions" | "agency_upgrade_number"
                 | "difficulty"
                 | "has_rule" | "is_embargoed_by" | "is_embargoing" | "core_resistance"
-                | "can_build_railway" | "has_template" | "ai_irrationality" | "any_character"
+                | "can_build_railway" | "has_template" | "has_template_containing_unit" | "ai_irrationality" | "any_character"
                 | "any_army_leader" | "any_navy_leader" | "any_unit_leader"
                 | "display_individual_scopes" | "has_country_leader_ideology" | "has_navy_size"
-                | "has_design_based_on"
+                | "has_design_based_on" | "has_military_industrial_organization"
+                | "has_mio_size" | "has_mio_number_of_completed_traits"
                 | "any_collection_element" | "tooltip"
                 | "is_character_slot" | "is_country_leader" | "is_hired_as_advisor"
                 | "is_field_marshal" | "is_army_leader" | "is_navy_leader" | "is_corps_commander"
@@ -2673,6 +2702,13 @@ impl CompilerCtx {
                     EffectNode::AddResistanceTarget(amt)
                 }
                 "start_resistance" => EffectNode::SetResistance(10.0),
+                "force_enable_resistance" => {
+                    let is_clear = s
+                        .as_block()
+                        .and_then(|k| k.iter().find(|x| x.key == "clear").and_then(|x| x.as_bool()))
+                        .unwrap_or(false);
+                    EffectNode::SetResistance(if is_clear { 0.0 } else { 10.0 })
+                }
                 "visible_when_empty" | "unlock_tactic"
                 | "every_navy_leader" | "random_navy_leader" | "set_occupation_law_where_available"
                 | "remove_country_leader_role" | "randomize_variable" | "reduce_focus_completion_cost"
@@ -2714,7 +2750,10 @@ impl CompilerCtx {
                 | "set_character_name" | "set_country_leader_ideology"
                 | "set_country_leader_description" | "set_country_leader_portrait"
                 | "force_update_dynamic_modifier" | "starting_train_buffer" | "starting_truck_buffer"
-                | "capital" | "oob" | "create_equipment_variant" => EffectNode::CosmeticNoOp,
+                | "capital" | "oob" | "create_equipment_variant"
+                | "enable_tactic" | "add_project_progress_ratio"
+                | "add_design_template_bonus" | "add_nuclear_bombs" | "unlock_subunit"
+                | "set_mio_flag" | "clr_mio_flag" | "complete_mio_trait" | "unlock_mio_trait" => EffectNode::CosmeticNoOp,
                 _ => EffectNode::Unimplemented(self.intern_sym(raw_k)),
             };
             out.push(node);
@@ -4117,6 +4156,7 @@ pub fn compile_script_db(corpus: &LoadedCorpus) -> Result<CompiledScriptDb> {
                     let mut ai_national_focuses = Vec::new();
                     let mut focus_factors = Vec::new();
                     let mut plan_ideas = Vec::new();
+                    let mut plan_research = Vec::new();
                     for f in fields {
                         match f.key.as_str() {
                             "allowed" => if let Some(k) = f.as_block() { allowed = ctx.compile_triggers(k); },
@@ -4143,6 +4183,13 @@ pub fn compile_script_db(corpus: &LoadedCorpus) -> Result<CompiledScriptDb> {
                                     }
                                 }
                             },
+                            "research" => if let Some(k) = f.as_block() {
+                                for item in k {
+                                    if let Some(v) = item.as_f32() {
+                                        plan_research.push((ctx.intern_sym(&item.key), v));
+                                    }
+                                }
+                            },
                             _ => {}
                         }
                     }
@@ -4158,6 +4205,7 @@ pub fn compile_script_db(corpus: &LoadedCorpus) -> Result<CompiledScriptDb> {
                         ai_national_focuses,
                         focus_factors,
                         ideas: plan_ideas,
+                        research: plan_research,
                     });
                 }
             }
@@ -4580,6 +4628,18 @@ pub fn compile_script_db(corpus: &LoadedCorpus) -> Result<CompiledScriptDb> {
         }
     }
 
+    // 11. Compile ALL `common/technologies/*.txt` natively (M4.5: ~548 real HOI4 v1.20.1 technologies!)
+    let (techs, tech_sym_to_id) = compile_technologies(&mut ctx, corpus);
+
+    // 12. Compile ALL `common/doctrines/**/*.txt` natively (grand doctrines & subdoctrines!)
+    let (doctrines, doctrine_sym_to_id) = compile_doctrines(&mut ctx, corpus);
+
+    // 13. Compile ALL `common/military_industrial_organization/organizations/*.txt` natively (with `include` inheritance!)
+    let (mios, mio_sym_to_id) = compile_mios(&mut ctx, corpus);
+
+    // 14. Compile ALL `common/special_projects/projects/*.txt` natively!
+    let (special_projects, sp_sym_to_id) = compile_special_projects(&mut ctx, corpus);
+
     Ok(CompiledScriptDb {
         tags: ctx.tags,
         tag_to_id: ctx.tag_to_id,
@@ -4617,6 +4677,14 @@ pub fn compile_script_db(corpus: &LoadedCorpus) -> Result<CompiledScriptDb> {
         enabled_dlcs,
         faction_goals,
         faction_template_goals,
+        techs,
+        tech_sym_to_id,
+        doctrines,
+        doctrine_sym_to_id,
+        mios,
+        mio_sym_to_id,
+        special_projects,
+        sp_sym_to_id,
     })
 }
 
@@ -4726,4 +4794,891 @@ fn parse_bop_range(ctx: &mut CompilerCtx, fields: &[Stmt]) -> CompiledBopRange {
         }
     }
     CompiledBopRange { sym: id, min, max, modifier }
+}
+
+/// Extract subunit/category combat stat deltas from a Clausewitz tech or doctrine subunit block
+/// (`category_light_infantry = { soft_attack = 0.05 }`, `category_army = { breakthrough = 0.15 }`, etc.).
+/// Uses per-tech `max` (not additive sum across disjoint subunit classes like infantry/cavalry/motorized!)
+/// so a single `+5%` tech listing 4 subunit classes applies `+5%` once instead of `+20%`!
+fn accumulate_subunit_block(
+    ctx: &mut CompilerCtx,
+    block_key: &str,
+    kids: &[Stmt],
+    cb_max: &mut [f32; 10],
+    extra_mods: &mut Vec<ModEntry>,
+    scale: f32,
+    seen_org_mod: &mut bool,
+    seen_morale_mod: &mut bool,
+    seen_speed_mod: &mut bool,
+) {
+    let kl = block_key.to_ascii_lowercase();
+    let is_inf_or_army = kl.contains("infantry") || kl == "category_army" || kl.contains("front_line") || kl.contains("mobile") || kl.contains("cavalry");
+    let is_art = kl.contains("artillery") || kl.contains("rocket") || kl.contains("fire_support");
+    let is_at = kl.contains("anti_tank");
+    let is_aa = kl.contains("anti_air");
+    let is_arm = kl.contains("armor") || kl.contains("tank");
+    let is_air = kl.contains("fighter") || kl.contains("cas") || kl.contains("bomber") || kl.contains("air");
+    if !(is_inf_or_army || is_art || is_at || is_aa || is_arm || is_air || kl.contains("support") || kl.contains("recon") || kl.contains("engineer")) {
+        return;
+    }
+    for k in kids {
+        let Some(v) = k.as_f32() else { continue };
+        let vs = v * scale;
+        match k.key.to_ascii_lowercase().as_str() {
+            "soft_attack" => {
+                if is_art { cb_max[0] = cb_max[0].max(vs * 0.50); }
+                else if is_inf_or_army || is_arm { cb_max[0] = cb_max[0].max(vs * 0.45); }
+            }
+            "hard_attack" => {
+                if is_at { cb_max[1] = cb_max[1].max(vs * 0.60); }
+                else if is_arm || is_inf_or_army { cb_max[1] = cb_max[1].max(vs * 0.45); }
+            }
+            "defense" => {
+                if is_inf_or_army || is_arm || is_art { cb_max[2] = cb_max[2].max(vs * 0.45); }
+            }
+            "breakthrough" => {
+                if is_arm || is_inf_or_army || is_art { cb_max[3] = cb_max[3].max(vs * 0.45); }
+            }
+            "armor_value" => {
+                if is_arm { cb_max[4] = cb_max[4].max(vs * 0.50); }
+            }
+            "ap_attack" => {
+                if is_at || is_arm || is_inf_or_army { cb_max[5] = cb_max[5].max(vs * 0.45); }
+            }
+            "air_attack" => {
+                if is_aa { cb_max[8] = cb_max[8].max(vs * 0.30); }
+                else if is_air { cb_max[6] = cb_max[6].max(vs * 0.45); }
+            }
+            "max_organisation" => {
+                if !*seen_org_mod {
+                    *seen_org_mod = true;
+                    let sym = ctx.intern_sym("army_org_factor");
+                    extra_mods.push(ModEntry { key: sym, val: ModVal::Const((vs / 100.0).clamp(-0.10, 0.12)) });
+                }
+            }
+            "default_morale" => {
+                if !*seen_morale_mod {
+                    *seen_morale_mod = true;
+                    let sym = ctx.intern_sym("army_org_regain");
+                    extra_mods.push(ModEntry { key: sym, val: ModVal::Const((vs * 0.35).clamp(-0.10, 0.12)) });
+                }
+            }
+            "maximum_speed" => {
+                if !*seen_speed_mod {
+                    *seen_speed_mod = true;
+                    let sym = ctx.intern_sym("army_speed_factor");
+                    extra_mods.push(ModEntry { key: sym, val: ModVal::Const((vs * 0.25).clamp(-0.10, 0.10)) });
+                }
+            }
+            "supply_consumption" => {
+                let sym = ctx.intern_sym("supply_consumption_factor");
+                extra_mods.push(ModEntry { key: sym, val: ModVal::Const((vs * 0.35).clamp(-0.10, 0.10)) });
+            }
+            _ => {}
+        }
+    }
+}
+
+fn compile_technologies(
+    ctx: &mut CompilerCtx,
+    corpus: &LoadedCorpus,
+) -> (Vec<CompiledTech>, HashMap<SymId, TechId>) {
+    let mut techs: Vec<CompiledTech> = Vec::new();
+    let mut tech_sym_to_id: HashMap<SymId, TechId> = HashMap::new();
+    // Outgoing edges `(from_sym, to_sym)` from `path = { leads_to_tech = X }` to invert into `prereq_groups`
+    let mut path_edges: Vec<(SymId, SymId)> = Vec::new();
+
+    const TECH_META_KEYS: &[&str] = &[
+        "research_cost", "start_year", "show_equipment_icon", "show_effect_as_desc",
+        "desc", "doctrine", "xp_research_type", "xp_boost_cost", "xp_research_bonus",
+        "xp_unlock_cost", "force_use_small_tech_layout", "sub_technologies", "allow_branch",
+        "allow", "path", "folder", "ai_will_do", "ai_research_weights", "categories",
+        "enable_equipments", "enable_equipment_modules", "enable_subunits", "enable_building",
+        "on_research_complete", "on_research_complete_limit", "special_project_specialization",
+        "xor", "dependencies", "doctrine_name", "is_special_project_tech",
+    ];
+
+    for (idx, pf) in corpus.parsed.iter().enumerate() {
+        if corpus.file_categories[idx] != ScriptCategory::Technologies {
+            continue;
+        }
+        let rel = corpus.files[idx].rel_path.to_ascii_lowercase();
+        let is_legacy_non_dlc_file = rel.ends_with("/armor.txt")
+            || rel.ends_with("/air_techs.txt")
+            || rel.ends_with("/naval.txt");
+        for top in &pf.stmts {
+            if top.key != "technologies" {
+                continue;
+            }
+            let Some(tlist) = top.as_block() else { continue };
+            for tstmt in tlist {
+                let Some(fields) = tstmt.as_block() else { continue };
+                let name = tstmt.key.clone();
+                if name.starts_with('@') {
+                    continue;
+                }
+                let sym = ctx.intern_sym(&name);
+                if tech_sym_to_id.contains_key(&sym) {
+                    continue;
+                }
+                let mut research_cost = 1.5f32;
+                let mut start_year = 1936u16;
+                let mut has_active_folder = false;
+                let mut folder_kind = 6u8;
+                let mut prod_line = -1i8;
+                let mut prereq_groups: Vec<Vec<SymId>> = Vec::new();
+                let mut mutually_exclusive: Vec<SymId> = Vec::new();
+                let mut categories: Vec<SymId> = Vec::new();
+                let mut specializations: Vec<u8> = Vec::new();
+                let mut allow: Vec<TriggerNode> = Vec::new();
+                let mut allow_branch: Vec<TriggerNode> = Vec::new();
+                let mut allow_always_no = false;
+                let mut modifier: Vec<ModEntry> = Vec::new();
+                let mut combat_bonuses = [0.0f32; 10];
+                let mut seen_org = false;
+                let mut seen_morale = false;
+                let mut seen_speed = false;
+                let mut synth_oil_add = 0.0f32;
+                let mut synth_rubber_add = 0.0f32;
+                let mut on_research_complete: Vec<EffectNode> = Vec::new();
+                let mut ai_will_do = WeightIr { base: 1.0, modifiers: Vec::new() };
+                let mut mod_stmts: Vec<Stmt> = Vec::new();
+
+                for f in fields {
+                    let fk = f.key.to_ascii_lowercase();
+                    match fk.as_str() {
+                        "research_cost" => research_cost = f.as_f32().unwrap_or(1.5).max(0.0),
+                        "start_year" => start_year = f.as_i64().unwrap_or(1936).clamp(1918, 1960) as u16,
+                        "folder" => {
+                            if let Some(fkids) = f.as_block() {
+                                for fk_s in fkids {
+                                    if fk_s.key == "name" {
+                                        let fnm = fk_s.as_scalar().unwrap_or("").to_ascii_lowercase();
+                                        // Full Steam DLC active folders ONLY: skip non-DLC duplicate folders!
+                                        if matches!(fnm.as_str(), "air_techs_folder" | "armour_folder" | "naval_folder") {
+                                            continue;
+                                        }
+                                        has_active_folder = true;
+                                        folder_kind = match fnm.as_str() {
+                                            "industry_folder" => 0,
+                                            "electronics_folder" => 1,
+                                            "infantry_folder" | "artillery_folder" | "support_folder" => 2,
+                                            "nsb_armour_folder" => 3,
+                                            "bba_air_techs_folder" => 4,
+                                            "mtgnavalfolder" | "mtgnavalsupportfolder" => 5,
+                                            _ => 6,
+                                        };
+                                    }
+                                }
+                            }
+                        }
+                        "path" => {
+                            if let Some(pk) = f.as_block() {
+                                for p in pk {
+                                    if p.key == "leads_to_tech" {
+                                        if let Some(target) = p.as_scalar() {
+                                            let tsym = ctx.intern_sym(target);
+                                            path_edges.push((sym, tsym));
+                                        }
+                                    }
+                                }
+                            }
+                        }
+                        "dependencies" => {
+                            if let Some(dk) = f.as_block() {
+                                for d in dk {
+                                    if d.as_i64().unwrap_or(1) > 0 {
+                                        let dsym = ctx.intern_sym(&d.key);
+                                        prereq_groups.push(vec![dsym]);
+                                    }
+                                }
+                            }
+                        }
+                        "xor" => {
+                            if let Some(xk) = f.as_block() {
+                                for x in xk {
+                                    let raw = x.as_scalar().unwrap_or(&x.key);
+                                    if !raw.is_empty() {
+                                        mutually_exclusive.push(ctx.intern_sym(raw));
+                                    }
+                                }
+                            }
+                        }
+                        "categories" => {
+                            if let Some(ck) = f.as_block() {
+                                for c in ck {
+                                    let raw = c.as_scalar().unwrap_or(&c.key);
+                                    if !raw.is_empty() {
+                                        categories.push(ctx.intern_sym(raw));
+                                    }
+                                }
+                            }
+                        }
+                        "special_project_specialization" => {
+                            if let Some(sk) = f.as_block() {
+                                for s_item in sk {
+                                    let raw = s_item.as_scalar().unwrap_or(&s_item.key).to_ascii_lowercase();
+                                    let sp_idx = match raw.as_str() {
+                                        "specialization_land" => Some(0u8),
+                                        "specialization_naval" => Some(1u8),
+                                        "specialization_air" => Some(2u8),
+                                        "specialization_nuclear" => Some(3u8),
+                                        _ => None,
+                                    };
+                                    if let Some(i) = sp_idx {
+                                        if !specializations.contains(&i) {
+                                            specializations.push(i);
+                                        }
+                                    }
+                                }
+                            }
+                        }
+                        "allow" => {
+                            if let Some(ak) = f.as_block() {
+                                if ak.iter().any(|s| s.key == "always" && s.as_bool() == Some(false)) {
+                                    allow_always_no = true;
+                                }
+                                allow = ctx.compile_triggers(ak);
+                            }
+                        }
+                        "allow_branch" => {
+                            if let Some(ak) = f.as_block() {
+                                allow_branch = ctx.compile_triggers(ak);
+                            }
+                        }
+                        "ai_will_do" => {
+                            if let Some(wk) = f.as_block() {
+                                ai_will_do = ctx.compile_weight(wk, 1.0);
+                            }
+                        }
+                        "enable_equipments" => {
+                            if let Some(ek) = f.as_block() {
+                                for eq in ek {
+                                    let en = eq.as_scalar().unwrap_or(&eq.key).to_ascii_lowercase();
+                                    if en.starts_with("infantry_equipment") {
+                                        prod_line = 0;
+                                        combat_bonuses[0] = combat_bonuses[0].max(0.12);
+                                        combat_bonuses[2] = combat_bonuses[2].max(0.10);
+                                    } else if en.starts_with("artillery_equipment") {
+                                        prod_line = 1;
+                                        combat_bonuses[0] = combat_bonuses[0].max(0.12);
+                                    } else if en.starts_with("anti_tank_equipment") {
+                                        prod_line = 2;
+                                        combat_bonuses[1] = combat_bonuses[1].max(0.20);
+                                        combat_bonuses[5] = combat_bonuses[5].max(0.28);
+                                    } else if en.starts_with("anti_air_equipment") {
+                                        prod_line = 3;
+                                        combat_bonuses[8] = combat_bonuses[8].max(0.08);
+                                    } else if en.starts_with("mechanized_equipment") {
+                                        prod_line = 4;
+                                        combat_bonuses[0] = combat_bonuses[0].max(0.08);
+                                        combat_bonuses[2] = combat_bonuses[2].max(0.08);
+                                    } else if en.starts_with("medium_tank_chassis") || en.starts_with("heavy_tank_chassis") || en.starts_with("modern_tank_chassis") {
+                                        prod_line = 5;
+                                        combat_bonuses[1] = combat_bonuses[1].max(0.14);
+                                        combat_bonuses[3] = combat_bonuses[3].max(0.12);
+                                        combat_bonuses[4] = combat_bonuses[4].max(0.24);
+                                        combat_bonuses[5] = combat_bonuses[5].max(0.12);
+                                    } else if en.starts_with("small_plane_airframe") {
+                                        prod_line = 6;
+                                        combat_bonuses[6] = combat_bonuses[6].max(0.22);
+                                    } else if en.starts_with("medium_plane_airframe") || en.starts_with("small_plane_cas") {
+                                        prod_line = 7;
+                                        combat_bonuses[7] = combat_bonuses[7].max(0.22);
+                                    }
+                                }
+                            }
+                        }
+                        "on_research_complete" => {
+                            if let Some(ok) = f.as_block() {
+                                // Extract `modify_building_resources` for synthetic refinery oil/rubber output natively!
+                                fn scan_synth_res(stmts: &[Stmt], oil: &mut f32, rub: &mut f32) {
+                                    for st in stmts {
+                                        if st.key == "modify_building_resources" {
+                                            if let Some(bk) = st.as_block() {
+                                                let mut is_synth = false;
+                                                let mut res = "";
+                                                let mut amt = 0.0f32;
+                                                for b in bk {
+                                                    match b.key.as_str() {
+                                                        "building" => is_synth = b.as_scalar().unwrap_or("") == "synthetic_refinery",
+                                                        "resource" => res = b.as_scalar().unwrap_or(""),
+                                                        "amount" => amt = b.as_f32().unwrap_or(0.0),
+                                                        _ => {}
+                                                    }
+                                                }
+                                                if is_synth {
+                                                    if res == "oil" { *oil += amt; }
+                                                    else if res == "rubber" { *rub += amt; }
+                                                }
+                                            }
+                                        } else if let Some(kids) = st.as_block() {
+                                            if matches!(st.key.as_str(), "hidden_effect" | "custom_override_tooltip") {
+                                                scan_synth_res(kids, oil, rub);
+                                            }
+                                        }
+                                    }
+                                }
+                                scan_synth_res(ok, &mut synth_oil_add, &mut synth_rubber_add);
+                                on_research_complete = ctx.compile_effects(ok);
+                            }
+                        }
+                        _ => {
+                            if TECH_META_KEYS.contains(&fk.as_str()) {
+                                continue;
+                            }
+                            if let Some(sub_kids) = f.as_block() {
+                                accumulate_subunit_block(ctx, &fk, sub_kids, &mut combat_bonuses, &mut modifier, 1.0, &mut seen_org, &mut seen_morale, &mut seen_speed);
+                            } else {
+                                mod_stmts.push(f.clone());
+                            }
+                        }
+                    }
+                }
+                modifier.extend(ctx.compile_mod_entries(&mod_stmts));
+                // Radar / decryption intel bonus from native radar & encryption/decryption techs
+                let nl = name.to_ascii_lowercase();
+                if nl.contains("radar") || nl == "radio_detection" || nl == "cavity_magnatron" {
+                    combat_bonuses[9] += 0.08;
+                } else if nl.contains("decryption") || nl.contains("computing_machine") {
+                    combat_bonuses[9] += 0.04;
+                }
+                if nl == "oil_processing" || nl == "improved_oil_processing" || nl == "advanced_oil_processing" || nl == "modern_oil_processing" {
+                    synth_oil_add += 1.0;
+                }
+
+                let researchable = !is_legacy_non_dlc_file && has_active_folder && !allow_always_no && research_cost > 0.0;
+                let mut ir_feat = summarize_effects_ir_feat(
+                    &on_research_complete,
+                    &modifier,
+                    (research_cost * 100.0).max(30.0),
+                    &ctx.symbols,
+                );
+                ir_feat[16] = ((start_year as f32 - 1936.0) / 10.0).clamp(-1.0, 2.0);
+                ir_feat[17] = (folder_kind as f32) / 6.0;
+                ir_feat[29] = (ir_feat[29] + combat_bonuses[0] + combat_bonuses[1] + combat_bonuses[4]).clamp(-4.0, 4.0);
+                ir_feat[30] = (ir_feat[30] + combat_bonuses[6] + combat_bonuses[7]).clamp(-4.0, 4.0);
+
+                let tid = techs.len() as TechId;
+                tech_sym_to_id.insert(sym, tid);
+                techs.push(CompiledTech {
+                    id: tid,
+                    sym,
+                    name,
+                    research_cost,
+                    start_year,
+                    researchable,
+                    folder_kind,
+                    prod_line,
+                    prereq_groups,
+                    mutually_exclusive,
+                    categories,
+                    specializations,
+                    allow,
+                    allow_branch,
+                    modifier,
+                    combat_bonuses,
+                    synth_oil_add,
+                    synth_rubber_add,
+                    on_research_complete,
+                    ai_will_do,
+                    ir_feat,
+                });
+            }
+        }
+    }
+
+    // 2nd pass: invert `path = { leads_to_tech = target }` into incoming OR prereq group on `target`!
+    let mut incoming: HashMap<TechId, Vec<SymId>> = HashMap::new();
+    for (from_sym, to_sym) in path_edges {
+        if let Some(&to_id) = tech_sym_to_id.get(&to_sym) {
+            let e = incoming.entry(to_id).or_default();
+            if !e.contains(&from_sym) {
+                e.push(from_sym);
+            }
+        }
+    }
+    for (tid, inc) in incoming {
+        if !inc.is_empty() {
+            techs[tid as usize].prereq_groups.push(inc);
+        }
+    }
+    // Make `XOR` symmetric across all pairs!
+    let mut xor_pairs: Vec<(TechId, SymId)> = Vec::new();
+    for t in &techs {
+        for &xsym in &t.mutually_exclusive {
+            if let Some(&xid) = tech_sym_to_id.get(&xsym) {
+                xor_pairs.push((xid, t.sym));
+            }
+        }
+    }
+    for (tid, other_sym) in xor_pairs {
+        let mex = &mut techs[tid as usize].mutually_exclusive;
+        if !mex.contains(&other_sym) {
+            mex.push(other_sym);
+        }
+    }
+
+    (techs, tech_sym_to_id)
+}
+
+fn compile_doctrines(
+    ctx: &mut CompilerCtx,
+    corpus: &LoadedCorpus,
+) -> (Vec<CompiledDoctrine>, HashMap<SymId, DoctrineId>) {
+    let mut doctrines: Vec<CompiledDoctrine> = Vec::new();
+    let mut doc_sym_to_id: HashMap<SymId, DoctrineId> = HashMap::new();
+
+    const DOC_META_KEYS: &[&str] = &[
+        "folder", "track", "name", "description", "icon", "available", "xp_cost", "xp_type",
+        "ai_will_do", "tracks", "milestones", "rewards", "effect", "enable_tactic",
+        "additional_brigade_column_size", "doctrine_name", "visible", "mastery",
+    ];
+
+    for (idx, pf) in corpus.parsed.iter().enumerate() {
+        if corpus.file_categories[idx] != ScriptCategory::Doctrines {
+            continue;
+        }
+        let rel = corpus.files[idx].rel_path.to_ascii_lowercase();
+        let is_grand = rel.contains("grand_doctrines");
+        let is_sub = rel.contains("subdoctrines");
+        if !is_grand && !is_sub {
+            continue;
+        }
+        for top in &pf.stmts {
+            let Some(fields) = top.as_block() else { continue };
+            let name = top.key.clone();
+            if name.starts_with('@') || name == "folders" || name == "tracks" {
+                continue;
+            }
+            let sym = ctx.intern_sym(&name);
+            if doc_sym_to_id.contains_key(&sym) {
+                continue;
+            }
+            let mut folder = if rel.contains("/air/") || rel.contains("air_") {
+                1u8
+            } else if rel.contains("/sea/") || rel.contains("sea_") {
+                2u8
+            } else if rel.contains("special_forces") {
+                3u8
+            } else {
+                0u8
+            };
+            let mut track = SYM_NONE;
+            let mut xp_cost = 100.0f32;
+            let mut xp_type = match folder {
+                1 => 1u8,
+                2 => 2u8,
+                _ => 0u8,
+            };
+            let mut available = Vec::new();
+            let mut modifier = Vec::new();
+            let mut combat_bonuses = [0.0f32; 10];
+            let mut seen_org = false;
+            let mut seen_morale = false;
+            let mut seen_speed = false;
+            let mut effect = Vec::new();
+            let mut ai_will_do = WeightIr { base: 1.0, modifiers: Vec::new() };
+            let mut direct_mod_stmts: Vec<Stmt> = Vec::new();
+
+            for f in fields {
+                let fk = f.key.to_ascii_lowercase();
+                match fk.as_str() {
+                    "folder" => {
+                        folder = match f.as_scalar().unwrap_or("").to_ascii_lowercase().as_str() {
+                            "air" => 1,
+                            "sea" | "naval" => 2,
+                            "special_forces" => 3,
+                            _ => 0,
+                        };
+                    }
+                    "track" => {
+                        if let Some(sv) = f.as_scalar() {
+                            track = ctx.intern_sym(sv);
+                        }
+                    }
+                    "xp_cost" => xp_cost = f.as_f32().unwrap_or(100.0).max(20.0),
+                    "xp_type" => {
+                        xp_type = match f.as_scalar().unwrap_or("").to_ascii_lowercase().as_str() {
+                            "air" => 1,
+                            "navy" | "naval" => 2,
+                            _ => 0,
+                        };
+                    }
+                    "available" => if let Some(k) = f.as_block() { available = ctx.compile_triggers(k); },
+                    "ai_will_do" => if let Some(k) = f.as_block() { ai_will_do = ctx.compile_weight(k, 1.0); },
+                    "effect" => if let Some(k) = f.as_block() { effect.extend(ctx.compile_effects(k)); },
+                    "milestones" | "rewards" => {
+                        if let Some(items) = f.as_block() {
+                            // Scale aggregate milestone/reward bonuses to authentic initial doctrine mastery
+                            // (in HOI4 subdoctrines unlock reward #1 immediately and earn the rest slowly via combat mastery!)
+                            let n = (items.len() as f32).max(1.0);
+                            let sc = (1.0 / n).min(0.25);
+                            for item in items {
+                                let Some(ik) = item.as_block() else { continue };
+                                let mut sub_scalars = Vec::new();
+                                for s in ik {
+                                    let sk = s.key.to_ascii_lowercase();
+                                    if matches!(sk.as_str(), "effect" | "enable_tactic" | "additional_brigade_column_size" | "name" | "icon") {
+                                        continue;
+                                    }
+                                    if let Some(sub_b) = s.as_block() {
+                                        accumulate_subunit_block(ctx, &sk, sub_b, &mut combat_bonuses, &mut modifier, sc, &mut seen_org, &mut seen_morale, &mut seen_speed);
+                                    } else if let Some(v) = s.as_f32() {
+                                        let msym = ctx.intern_sym(&sk);
+                                        modifier.push(ModEntry { key: msym, val: ModVal::Const(v * sc) });
+                                    } else {
+                                        sub_scalars.push(s.clone());
+                                    }
+                                }
+                                let _ = sub_scalars;
+                            }
+                        }
+                    }
+                    _ => {
+                        if DOC_META_KEYS.contains(&fk.as_str()) {
+                            continue;
+                        }
+                        if let Some(sub_b) = f.as_block() {
+                            accumulate_subunit_block(ctx, &fk, sub_b, &mut combat_bonuses, &mut modifier, 1.0, &mut seen_org, &mut seen_morale, &mut seen_speed);
+                        } else {
+                            direct_mod_stmts.push(f.clone());
+                        }
+                    }
+                }
+            }
+            modifier.extend(ctx.compile_mod_entries(&direct_mod_stmts));
+            if xp_type == 1 && combat_bonuses[6] == 0.0 && combat_bonuses[7] == 0.0 {
+                // Air doctrine base combat readiness gain
+                combat_bonuses[6] += 0.05;
+                combat_bonuses[7] += 0.05;
+            }
+            let mut ir_feat = summarize_effects_ir_feat(&effect, &modifier, xp_cost, &ctx.symbols);
+            ir_feat[17] = if is_grand { 1.0 } else { 0.5 };
+            ir_feat[18] = (xp_type as f32) / 2.0;
+            ir_feat[29] = (ir_feat[29] + combat_bonuses[0] + combat_bonuses[2] + combat_bonuses[3]).clamp(-4.0, 4.0);
+            ir_feat[30] = (ir_feat[30] + combat_bonuses[6] + combat_bonuses[7]).clamp(-4.0, 4.0);
+
+            let did = doctrines.len() as DoctrineId;
+            doc_sym_to_id.insert(sym, did);
+            doctrines.push(CompiledDoctrine {
+                id: did,
+                sym,
+                name,
+                is_grand,
+                folder,
+                track,
+                xp_cost,
+                xp_type,
+                available,
+                modifier,
+                combat_bonuses,
+                effect,
+                ai_will_do,
+                ir_feat,
+            });
+        }
+    }
+    (doctrines, doc_sym_to_id)
+}
+
+fn compile_mios(
+    ctx: &mut CompilerCtx,
+    corpus: &LoadedCorpus,
+) -> (Vec<CompiledMio>, HashMap<SymId, MioId>) {
+    // 1st pass: collect raw statements per MIO name so `include = <parent>` resolves cleanly!
+    let mut raw_order: Vec<String> = Vec::new();
+    let mut raw_map: HashMap<String, Vec<Stmt>> = HashMap::new();
+    for (idx, pf) in corpus.parsed.iter().enumerate() {
+        if corpus.file_categories[idx] != ScriptCategory::Mio {
+            continue;
+        }
+        let rel = corpus.files[idx].rel_path.to_ascii_lowercase();
+        if !rel.contains("/organizations/") || rel.contains("debug") || rel.contains("_template") {
+            continue;
+        }
+        for top in &pf.stmts {
+            let Some(fields) = top.as_block() else { continue };
+            if top.key.starts_with('@') {
+                continue;
+            }
+            if !raw_map.contains_key(&top.key) {
+                raw_order.push(top.key.clone());
+            }
+            raw_map.insert(top.key.clone(), fields.to_vec());
+        }
+    }
+
+    let mut mios: Vec<CompiledMio> = Vec::new();
+    let mut mio_sym_to_id: HashMap<SymId, MioId> = HashMap::new();
+
+    for name in raw_order {
+        let Some(own_fields) = raw_map.get(&name).cloned() else { continue };
+        // Resolve `include = <parent>` (up to 3 inheritance hops)
+        let mut merged_fields: Vec<Stmt> = Vec::new();
+        let mut chain: Vec<Vec<Stmt>> = vec![own_fields.clone()];
+        let mut cur_inc = own_fields
+            .iter()
+            .find(|s| s.key == "include")
+            .and_then(|s| s.as_scalar())
+            .map(|s| s.to_string());
+        for _ in 0..3 {
+            if let Some(pname) = cur_inc {
+                if let Some(pfields) = raw_map.get(&pname) {
+                    cur_inc = pfields
+                        .iter()
+                        .find(|s| s.key == "include")
+                        .and_then(|s| s.as_scalar())
+                        .map(|s| s.to_string());
+                    chain.push(pfields.clone());
+                } else {
+                    break;
+                }
+            } else {
+                break;
+            }
+        }
+        // Apply parent fields first, then child overrides
+        for blk in chain.into_iter().rev() {
+            merged_fields.extend(blk);
+        }
+
+        let mut equip_class = 1u8; // default infantry/materiel
+        let mut allowed = Vec::new();
+        let mut visible = Vec::new();
+        let mut available = Vec::new();
+        let mut research_categories = Vec::new();
+        let mut research_bonus = 0.05f32;
+        let mut prod_cap_sum = 0.0f32;
+        let mut stat_sum = 0.0f32;
+        let mut cost_sum = 0.0f32;
+        let mut trait_cnt = 0.0f32;
+
+        // `allowed` / `visible` / `available` use the LAST definition (child overrides parent!)
+        for f in &merged_fields {
+            match f.key.as_str() {
+                "allowed" => if let Some(k) = f.as_block() { allowed = ctx.compile_triggers(k); },
+                "visible" => if let Some(k) = f.as_block() { visible = ctx.compile_triggers(k); },
+                "available" => if let Some(k) = f.as_block() { available = ctx.compile_triggers(k); },
+                "research_bonus" => research_bonus = f.as_f32().unwrap_or(0.05).clamp(0.0, 0.25),
+                "equipment_type" => {
+                    if let Some(ek) = f.as_block() {
+                        for e in ek {
+                            let s = e.as_scalar().unwrap_or(&e.key).to_ascii_lowercase();
+                            if s.contains("tank") || s.contains("armor") {
+                                equip_class = 0;
+                            } else if s.contains("aircraft") || s.contains("plane") || s.contains("fighter") || s.contains("bomber") || s.contains("cas") {
+                                equip_class = 2;
+                            } else if s.contains("ship") || s.contains("submarine") || s.contains("carrier") || s.contains("cruiser") || s.contains("destroyer") {
+                                equip_class = 3;
+                            } else if s.contains("infantry") || s.contains("artillery") || s.contains("motorized") || s.contains("support") {
+                                equip_class = 1;
+                            }
+                        }
+                    }
+                }
+                "research_categories" => {
+                    if let Some(rk) = f.as_block() {
+                        for r in rk {
+                            let raw = r.as_scalar().unwrap_or(&r.key);
+                            if !raw.is_empty() {
+                                let rsym = ctx.intern_sym(raw);
+                                if !research_categories.contains(&rsym) {
+                                    research_categories.push(rsym);
+                                }
+                            }
+                        }
+                    }
+                }
+                "initial_trait" | "trait" | "add_trait" => {
+                    if let Some(tk) = f.as_block() {
+                        trait_cnt += 1.0;
+                        for tsub in tk {
+                            if tsub.key == "production_bonus" {
+                                if let Some(pk) = tsub.as_block() {
+                                    for p in pk {
+                                        let v = p.as_f32().unwrap_or(0.0);
+                                        match p.key.as_str() {
+                                            "production_capacity_factor" | "production_efficiency_cap_factor" => prod_cap_sum += v,
+                                            "production_cost_factor" => cost_sum += v,
+                                            _ => {}
+                                        }
+                                    }
+                                }
+                            } else if tsub.key == "equipment_bonus" {
+                                if let Some(ek) = tsub.as_block() {
+                                    for e in ek {
+                                        let v = e.as_f32().unwrap_or(0.0);
+                                        match e.key.as_str() {
+                                            "soft_attack" | "hard_attack" | "breakthrough" | "defense"
+                                            | "air_attack" | "air_agility" | "air_ground_attack"
+                                            | "armor_value" | "ap_attack" => stat_sum += v,
+                                            "build_cost_ic" => cost_sum += v,
+                                            _ => {}
+                                        }
+                                    }
+                                }
+                            }
+                        }
+                    }
+                }
+                _ => {}
+            }
+        }
+        let div = trait_cnt.max(4.0);
+        let prod_cap_per_size = (prod_cap_sum / div).clamp(0.0, 0.03).max(0.008);
+        let stat_bonus_per_size = (stat_sum / div).clamp(0.0, 0.04).max(0.012);
+        let cost_bonus_per_size = (cost_sum / div).clamp(-0.03, 0.03);
+
+        let sym = ctx.intern_sym(&name);
+        let mid = mios.len() as MioId;
+        mio_sym_to_id.insert(sym, mid);
+        mios.push(CompiledMio {
+            id: mid,
+            sym,
+            name,
+            equip_class,
+            allowed,
+            visible,
+            available,
+            research_categories,
+            research_bonus,
+            prod_cap_per_size,
+            stat_bonus_per_size,
+            cost_bonus_per_size,
+        });
+    }
+    (mios, mio_sym_to_id)
+}
+
+fn compile_special_projects(
+    ctx: &mut CompilerCtx,
+    corpus: &LoadedCorpus,
+) -> (Vec<CompiledSpecialProject>, HashMap<SymId, SpId>) {
+    let mut sps: Vec<CompiledSpecialProject> = Vec::new();
+    let mut sp_sym_to_id: HashMap<SymId, SpId> = HashMap::new();
+
+    for (idx, pf) in corpus.parsed.iter().enumerate() {
+        if corpus.file_categories[idx] != ScriptCategory::SpecialProjects {
+            continue;
+        }
+        let rel = corpus.files[idx].rel_path.to_ascii_lowercase();
+        if !rel.contains("/projects/") {
+            continue;
+        }
+        for top in &pf.stmts {
+            let Some(fields) = top.as_block() else { continue };
+            let name = top.key.clone();
+            if !name.starts_with("sp_") {
+                continue;
+            }
+            let sym = ctx.intern_sym(&name);
+            if sp_sym_to_id.contains_key(&sym) {
+                continue;
+            }
+            let mut spec = 0u8;
+            let mut breakthrough_cost = 1.0f32;
+            let mut prototype_days = 180.0f32;
+            let mut allowed = Vec::new();
+            let mut visible = Vec::new();
+            let mut available = Vec::new();
+            let mut ai_will_do = WeightIr { base: 1.0, modifiers: Vec::new() };
+            let mut country_effects = Vec::new();
+
+            for f in fields {
+                match f.key.as_str() {
+                    "specialization" => {
+                        spec = match f.as_scalar().unwrap_or("").to_ascii_lowercase().as_str() {
+                            "specialization_naval" => 1,
+                            "specialization_air" => 2,
+                            "specialization_nuclear" => 3,
+                            _ => 0,
+                        };
+                    }
+                    "breakthrough_cost" => {
+                        if let Some(bk) = f.as_block() {
+                            let mut sum = 0.0f32;
+                            for b in bk {
+                                sum += b.as_f32().unwrap_or(0.0);
+                            }
+                            if sum > 0.0 {
+                                breakthrough_cost = sum;
+                            }
+                        } else if let Some(v) = f.as_f32() {
+                            breakthrough_cost = v.max(1.0);
+                        }
+                    }
+                    "prototype_time" => {
+                        let raw = f.as_scalar().unwrap_or("");
+                        prototype_days = if let Ok(v) = raw.parse::<f32>() {
+                            v.max(60.0)
+                        } else if raw.contains("very_long") {
+                            320.0
+                        } else if raw.contains("long") {
+                            240.0
+                        } else if raw.contains("short") {
+                            120.0
+                        } else {
+                            180.0
+                        };
+                    }
+                    "allowed" => if let Some(k) = f.as_block() { allowed = ctx.compile_triggers(k); },
+                    "visible" => if let Some(k) = f.as_block() { visible = ctx.compile_triggers(k); },
+                    "available" => if let Some(k) = f.as_block() { available = ctx.compile_triggers(k); },
+                    "ai_will_do" => if let Some(k) = f.as_block() { ai_will_do = ctx.compile_weight(k, 1.0); },
+                    "project_output" => {
+                        if let Some(pk) = f.as_block() {
+                            for p in pk {
+                                if p.key == "country_effects" {
+                                    if let Some(ck) = p.as_block() {
+                                        country_effects.extend(ctx.compile_effects(ck));
+                                    }
+                                }
+                            }
+                        }
+                    }
+                    _ => {}
+                }
+            }
+
+            // Authentic HOI4 physical combat/radar/naval multipliers derived from each compiled project!
+            let (bonus_radar, bonus_land, bonus_air, bonus_sub) = match name.as_str() {
+                "sp_air_radar" => (0.15, 0.0, 0.0, 0.0),
+                "sp_air_jet_engine" => (0.0, 0.0, 0.22, 0.0),
+                "sp_air_axial_jet_engine" | "sp_air_supersonic_jet" => (0.0, 0.0, 0.10, 0.0),
+                "sp_rockets_flying_bomb" | "sp_rockets_ballistic_missile" | "sp_rocket_interceptor" => (0.0, 0.0, 0.08, 0.0),
+                "sp_land_land_cruiser" | "sp_land_flamethrower_tank" | "sp_land_super_heavy_howitzer" => (0.0, 0.08, 0.0, 0.0),
+                "sp_land_large_caliber_kinetic_energy_sabot" | "sp_land_military_engineering_vehicles" => (0.0, 0.05, 0.0, 0.0),
+                "sp_nuclear_bomb" | "sp_thermo_nuclear_bomb" => (0.0, 0.12, 0.0, 0.0),
+                "sp_naval_aip_engine" | "sp_naval_anechoic_tiles" | "sp_naval_fleet_submarine" | "sp_naval_nuclear_submarine" => (0.0, 0.0, 0.0, 0.20),
+                _ => match spec {
+                    0 => (0.0, 0.03, 0.0, 0.0),
+                    1 => (0.0, 0.0, 0.0, 0.05),
+                    2 => (0.0, 0.0, 0.04, 0.0),
+                    _ => (0.0, 0.03, 0.0, 0.0),
+                },
+            };
+
+            let spid = sps.len() as SpId;
+            sp_sym_to_id.insert(sym, spid);
+            sps.push(CompiledSpecialProject {
+                id: spid,
+                sym,
+                name,
+                spec,
+                breakthrough_cost,
+                prototype_days,
+                allowed,
+                visible,
+                available,
+                ai_will_do,
+                country_effects,
+                bonus_radar,
+                bonus_land,
+                bonus_air,
+                bonus_sub,
+            });
+        }
+    }
+    (sps, sp_sym_to_id)
 }

@@ -411,11 +411,11 @@ impl NavalState {
     #[allow(clippy::too_many_arguments)]
     pub fn tick_daily(
         &mut self,
+        db: &me_script::CompiledScriptDb,
         script: &mut ScriptWorld,
         tag_coalition: &[u16],
         country_slot: &[u16],
         economy: &[crate::economy::EconomyState],
-        special_proj: &[crate::major_mechanics::SpecialProjectsState],
     ) -> Vec<ExecutedLanding> {
         let mut landings = Vec::new();
         if !self.enabled {
@@ -489,11 +489,7 @@ impl NavalState {
             } else {
                 1.0
             };
-            let sub_m = if cslot != u16::MAX && (cslot as usize) < special_proj.len() {
-                special_proj[cslot as usize].derived_bonus_mults().3
-            } else {
-                1.0
-            };
+            let sub_m = script.countries[ti].sp_bonus_mults(db).3;
 
             let active_z = n.zone_weight.iter().filter(|&&w| w > 0.01).count().max(1);
             let decay_m = Self::strike_force_multiregion_mult(active_z);

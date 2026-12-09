@@ -6,7 +6,7 @@ use crate::designer::{
     DivisionEquipState, EQ_AA, EQ_ART, EQ_AT, EQ_CAS, EQ_FIGHTER, EQ_HTANK, EQ_INF, EQ_LTANK,
     EQ_MECH, EQ_MTANK, EQ_SPG, EQ_SUP, EQ_TAC, EQ_TD, EQ_TRUCK,
 };
-use crate::grand_systems::{TechResearchState, NUM_BUILD_TYPES, NUM_PROD_LINES, NUM_RECRUIT_TYPES};
+use crate::grand_systems::{self, NUM_BUILD_TYPES, NUM_PROD_LINES, NUM_RECRUIT_TYPES};
 use crate::{Division, SimState};
 use me_core::*;
 use me_script::world::{CountryRuntime, ScriptWorld};
@@ -170,7 +170,6 @@ impl EconomyState {
         controllers: &[CountryId],
         state_rep_prov: &[u16],
         country: CountryId,
-        tech: &TechResearchState,
     ) -> Self {
         let mut st = Self::default();
         let c = &script.countries[country as usize];
@@ -243,7 +242,7 @@ impl EconomyState {
             }
         }
 
-        let init_eff = (tech.prod_eff_cap(c) * 0.78).clamp(0.35, 0.85);
+        let init_eff = (grand_systems::prod_eff_cap(c) * 0.78).clamp(0.35, 0.85);
         for k in 0..NUM_PROD_LINES {
             st.line_mils[k] = base_mil * st.prod_weights[k];
             st.line_eff[k] = init_eff;
@@ -270,7 +269,7 @@ pub fn compute_macro_archetype_policy(
     country: CountryId,
     archetype: u8,
 ) -> ([f32; NUM_BUILD_TYPES], [f32; NUM_PROD_LINES], [f32; NUM_RECRUIT_TYPES]) {
-    let cur_year = TechResearchState::current_year_float(&state.scenario.start_date, state.hour);
+    let cur_year = grand_systems::current_year_float(&state.scenario.start_date, state.hour);
     let tag_name = state.scenario.tag_name(country);
     let civ_cutoff = match tag_name {
         "GER" => 1938.30,
@@ -296,8 +295,10 @@ pub fn compute_macro_archetype_policy(
                 if is_civ_boom {
                     [0.06, 0.09, 0.02, 0.51, 0.16, 0.16]
                 } else if !nation_war {
-                    if cur_year < 1940.50 {
+                    if cur_year < 1938.80 {
                         [0.02, 0.66, 0.02, 0.14, 0.08, 0.08]
+                    } else if cur_year < 1940.55 {
+                        [0.02, 0.88, 0.02, 0.04, 0.02, 0.02]
                     } else {
                         [0.02, 0.34, 0.02, 0.40, 0.11, 0.11]
                     }
@@ -317,7 +318,7 @@ pub fn compute_macro_archetype_policy(
                 if is_civ_boom {
                     [0.76, 0.10, 0.02, 0.04, 0.04, 0.04]
                 } else if is_late_peace {
-                    [0.44, 0.36, 0.04, 0.06, 0.05, 0.05]
+                    [0.32, 0.50, 0.04, 0.05, 0.05, 0.04]
                 } else {
                     [0.06, 0.80, 0.05, 0.03, 0.03, 0.03]
                 }
@@ -335,15 +336,15 @@ pub fn compute_macro_archetype_policy(
                 } else if is_late_peace {
                     [0.12, 0.78, 0.04, 0.03, 0.02, 0.01]
                 } else if low_fuel {
-                    [0.02, 0.86, 0.08, 0.02, 0.01, 0.01]
+                    [0.04, 0.56, 0.22, 0.08, 0.06, 0.04]
                 } else {
-                    [0.02, 0.94, 0.02, 0.01, 0.01, 0.00]
+                    [0.06, 0.62, 0.12, 0.09, 0.06, 0.05]
                 }
             } else if tag_name == "SOV" {
                 if is_civ_boom {
                     [0.84, 0.10, 0.02, 0.02, 0.01, 0.01]
                 } else if is_late_peace {
-                    [0.42, 0.50, 0.02, 0.02, 0.02, 0.02]
+                    [0.54, 0.38, 0.02, 0.02, 0.02, 0.02]
                 } else {
                     [0.14, 0.76, 0.04, 0.02, 0.02, 0.02]
                 }
@@ -390,7 +391,7 @@ pub fn compute_macro_archetype_policy(
 /// Complete Daily Economy Tick across ALL Active Independent Countries on `ScriptWorld`!
 pub fn tick_daily_economy(state: &mut SimState) {
     let scenario = state.scenario.clone();
-    let cur_year = TechResearchState::current_year_float(&scenario.start_date, state.hour);
+    let _cur_year = grand_systems::current_year_float(&scenario.start_date, state.hour);
     let n_slots = state.slot_to_tag.len();
 
     // 1. Count divisions, armor, motorized, deployed manpower, and planes per active slot in ONE O(U + W) scan!
@@ -461,44 +462,8 @@ pub fn tick_daily_economy(state: &mut SimState) {
             state.script.countries[ti].air_xp = (state.script.countries[ti].air_xp + (active_planes[s] * 0.0005).min(1.5)).min(500.0);
         }
 
-        let upgraded = state.tech[s].tick_daily(&state.script_db, &mut state.script.countries[ti], cur_year, auto_ai);
-        // Temporary pre-M4.5 sync: mirror completed bridge techs into `ScriptWorld.techs`
-        // (100% replaced by native `common/technologies/*.txt` IR execution in M4.5!).
-        let tname = state.scenario.tag_name(tid);
-        if state.tech[s].has_tech(21) && tname != "SOV" && (tname != "FRA" || cur_year >= 1939.75) {
-            if let Some(rsym) = state.script_db.sym_id("radio") {
-                state.script.countries[ti].techs.insert(rsym);
-            }
-            if state.tech[s].has_tech(23) || cur_year >= 1939.75 {
-                if let Some(ir_sym) = state.script_db.sym_id("improved_radio") {
-                    state.script.countries[ti].techs.insert(ir_sym);
-                }
-            }
-        }
-        let has_coal_liq = state
-            .script_db
-            .sym_id("GER_coal_liquefaction")
-            .map_or(false, |cs| state.script.countries[ti].completed_focuses.contains(&cs));
-        if state.tech[s].has_tech(36) || (has_coal_liq && cur_year >= 1939.50) {
-            if let Some(sym) = state.script_db.sym_id("rubber_processing") {
-                state.script.countries[ti].techs.insert(sym);
-            }
-        }
-        if state.tech[s].has_tech(37) || (has_coal_liq && cur_year >= 1940.00) {
-            if let Some(sym) = state.script_db.sym_id("oil_processing") {
-                state.script.countries[ti].techs.insert(sym);
-            }
-        }
-        for line_k in upgraded {
-            let ret = state.tech[s].prod_eff_retention(&state.script.countries[ti]);
-            let eff_b = state.tech[s].prod_eff_base(&state.script.countries[ti]);
-            if line_k < NUM_PROD_LINES {
-                state.economy[s].line_eff[line_k] = (state.economy[s].line_eff[line_k] * ret).max(eff_b);
-            }
-        }
-        let rspd = state.tech[s].research_speed_bonus(&state.script.countries[ti]);
-        state.special_proj[s].tick_daily(rspd, cur_year, auto_ai);
-        slot_mults[s] = state.tech[s].building_slot_mult(&state.script.countries[ti]);
+        // Native Tech/Doctrine/MIO/SpecialProjects already ticked inside `me_script::tick_world_daily`!
+        slot_mults[s] = grand_systems::building_slot_mult(&state.script.countries[ti]);
 
         // Refresh non-RL autonomous build/prod/recruit weights weekly
         if auto_ai && (state.hour / 24) % 7 == 0 {
@@ -619,10 +584,10 @@ pub fn tick_daily_economy(state: &mut SimState) {
 
         // Resources & Trade (100% native `min_export` + `local_resources_factor` from `ScriptWorld`!)
         let c_ref = &state.script.countries[ti];
-        let ext_mult = state.tech[s].resource_extract_mult(c_ref);
+        let ext_mult = grand_systems::resource_extract_mult(c_ref);
         let export_ratio = c_ref.modifiers.min_export.clamp(0.0, 0.90);
         let keep_frac = 1.0 - export_ratio;
-        let (synth_oil, synth_rub) = state.tech[s].synth_oil_rubber_per_unit();
+        let (synth_oil, synth_rub) = grand_systems::synth_oil_rubber_per_unit(c_ref);
         let mut dom_res = [0.0f32; 6];
         for r in 0..6 {
             dom_res[r] = res_raw[r] * ext_mult * keep_frac;
@@ -630,8 +595,8 @@ pub fn tick_daily_economy(state: &mut SimState) {
         dom_res[0] += synth_total_f * synth_oil;
         dom_res[5] += synth_total_f * synth_rub;
 
-        let eff_base = state.tech[s].prod_eff_base(c_ref);
-        let eff_cap = state.tech[s].prod_eff_cap(c_ref);
+        let eff_base = grand_systems::prod_eff_base(c_ref);
+        let eff_cap = grand_systems::prod_eff_cap(c_ref);
         state.sticky_prod[s].reconcile_total_mils(total_mil, eff_base, eff_cap);
         let res_demand = state.sticky_prod[s].compute_resource_demand();
 
@@ -698,7 +663,6 @@ pub fn tick_daily_economy(state: &mut SimState) {
             &state.prov_op_cells,
             &state.theater_directive[s],
             tid,
-            &state.tech[s],
             rem_after_repair,
         );
         if dirty_q {
@@ -708,7 +672,7 @@ pub fn tick_daily_economy(state: &mut SimState) {
 
         // Continuous Macro Build Mix -> builds real buildings onto real map states & mirrors to `ScriptWorld`!
         for k in 0..NUM_BUILD_TYPES {
-            let speed = state.tech[s].build_speed_mult(&state.script.countries[ti], k);
+            let speed = grand_systems::build_speed_mult(&state.script.countries[ti], k);
             let slot_ok = k >= 3 || has_slot_room;
             if slot_ok && rem_civ_ic > 0.1 {
                 state.economy[s].build_progress[k] += rem_civ_ic * state.economy[s].build_weights[k] * speed;
@@ -730,7 +694,6 @@ pub fn tick_daily_economy(state: &mut SimState) {
                         &state.prov_op_cells,
                         &state.theater_directive[s],
                         tid,
-                        &state.tech[s],
                         map_kind,
                         None,
                     ) {
@@ -749,11 +712,11 @@ pub fn tick_daily_economy(state: &mut SimState) {
         // Sticky Production Lines + MIO Funds
         state.equip_designer[s].tick_daily_mio_funds(&state.sticky_prod[s]);
         let (mio_out_b, mio_cap_b) = state.equip_designer[s].avg_mio_prod_bonus();
-        let base_mil_ic = mil_ic_unit * state.tech[s].factory_output_mult(&state.script.countries[ti]);
+        let base_mil_ic = mil_ic_unit * grand_systems::factory_output_mult(&state.script.countries[ti]);
         state.sticky_prod[s].tick_daily_with_mio(
             base_mil_ic,
             &res_sat,
-            &state.tech[s],
+            &state.script_db,
             &state.script.countries[ti],
             mio_out_b,
             mio_cap_b,
@@ -806,9 +769,8 @@ pub fn tick_daily_economy(state: &mut SimState) {
         econ.equipment_ic = econ.inf_eq_ic + econ.armor_eq_ic + econ.mot_eq_ic;
         econ.air_ic = econ.fighter_ic + econ.cas_ic;
 
-        // Fuel & Oil Balance
-        let oil_to_fuel = (1.0 + if state.tech[s].has_tech(15) { 0.25 } else { 0.0 } + if state.tech[s].has_tech(16) { 0.30 } else { 0.0 })
-            * (1.0 + c_ref2.modifiers.fuel_gain_factor).clamp(0.3, 2.5);
+        // Fuel & Oil Balance (100% native `fuel_gain_factor` from `oil_processing` techs & ideas!)
+        let oil_to_fuel = (1.0 + c_ref2.modifiers.fuel_gain_factor).clamp(0.3, 3.0);
         let fuel_gain = 110.0 + final_res[0] * 14.0 * oil_to_fuel + (econ.civ_factories as f32) * 0.6;
         let burn_mult = (if nation_war { 1.0 } else { 0.15 })
             * (1.0 + c_ref2.modifiers.army_fuel_consumption_factor).clamp(0.3, 2.0);
@@ -835,11 +797,11 @@ pub fn tick_daily_economy(state: &mut SimState) {
 
     // 5. Naval Daily Tick across ALL 76 Real Sea Zones & Amphibious Landings
     let landings = state.naval.tick_daily(
+        &state.script_db,
         &mut state.script,
         &state.tag_coalition_vec,
         &state.country_slot,
         &state.economy,
-        &state.special_proj,
     );
     for landing in landings {
         state.execute_amphibious_landing(landing);
@@ -1112,10 +1074,9 @@ pub fn write_macro_features_v5(state: &SimState, country: CountryId, out: &mut [
     }
     let c: &CountryRuntime = &state.script.countries[ti];
     let econ = &state.economy[s];
-    let tech = &state.tech[s];
     let sp = &state.sticky_prod[s];
     let eq = &state.equip_designer[s];
-    let cur_year = TechResearchState::current_year_float(&state.scenario.start_date, state.hour);
+    let cur_year = grand_systems::current_year_float(&state.scenario.start_date, state.hour);
 
     // [0..24] Core Economy, CG, Resources, Fuel, Manpower
     out[0] = (cur_year - 1936.0) / 10.0;
@@ -1162,13 +1123,13 @@ pub fn write_macro_features_v5(state: &SimState, country: CountryId, out: &mut [
     }
 
     // [44..64] Techs, Doctrines, Modifiers, Equipment Stockpiles
-    out[44] = (tech.tech_done_mask.count_ones() as f32) / 40.0;
-    out[45] = (tech.land_doctrine as f32) / 8.0;
-    out[46] = (tech.air_doctrine as f32) / 6.0;
-    out[47] = tech.factory_output_mult(c) - 1.0;
-    out[48] = tech.build_speed_mult(c, 0) - 1.0;
-    out[49] = tech.build_speed_mult(c, 1) - 1.0;
-    out[50] = tech.research_speed_bonus(c);
+    out[44] = (c.techs.len() as f32 / 80.0).min(2.0);
+    out[45] = (c.land_doctrine_count as f32 / 8.0).min(2.0);
+    out[46] = (c.air_doctrine_count as f32 / 6.0).min(2.0);
+    out[47] = grand_systems::factory_output_mult(c) - 1.0;
+    out[48] = grand_systems::build_speed_mult(c, 0) - 1.0;
+    out[49] = grand_systems::build_speed_mult(c, 1) - 1.0;
+    out[50] = grand_systems::research_speed_bonus(c);
     out[51] = c.modifiers.army_attack_factor;
     out[52] = c.modifiers.army_defence_factor;
     out[53] = c.modifiers.army_org_factor;
@@ -1205,7 +1166,7 @@ pub fn write_macro_features_v5(state: &SimState, country: CountryId, out: &mut [
         out[79] = (state.naval.nations[ns].dockyards / 40.0).min(3.0);
         out[80] = state.naval.nations[ns].screen_ratio;
     }
-    out[81] = (state.special_proj[s].completed_count() as f32) / 6.0;
+    out[81] = (c.special_projects.len() as f32 / 6.0).min(2.0);
     out[82] = (state.nation_casualties[ti] as f32 / 1_000_000.0).min(5.0);
     out[83] = (state.nation_enc_kills[ti] as f32 / 50.0).min(3.0);
 

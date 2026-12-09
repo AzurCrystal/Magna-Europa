@@ -8,7 +8,7 @@
 use crate::ir::*;
 use crate::modifiers::ModifierSet;
 use serde::{Deserialize, Serialize};
-use std::collections::{HashMap, HashSet};
+use std::collections::{BTreeSet, HashMap, HashSet};
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
 pub enum HistoricalPolicyMode {
@@ -50,6 +50,15 @@ pub struct ActiveDecision {
     pub is_mission: bool,
     pub days_left: u16,
     pub target_tag: Option<TagId>,
+}
+
+/// Active native Military Industrial Organization (`common/military_industrial_organization/`).
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct ActiveMio {
+    pub mio_id: MioId,
+    pub sym: SymId,
+    pub size: u8,
+    pub funds: f32,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -140,6 +149,7 @@ pub enum SimBridgeOp {
     CivilWarStarted { orig: TagId, rebel: TagId, size: f32 },
     CountryAnnexed { annexer: TagId, victim: TagId, transfer_troops: bool },
     CreateUnit { tag: TagId, state_idx: Option<StateIdx>, count: u8 },
+    TechCompleted { tag: TagId, prod_line: u8 },
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -202,9 +212,23 @@ pub struct CountryRuntime {
     pub activated_targeted_decisions: Vec<(DecisionId, TagId)>,
     pub fired_targeted_decisions: HashSet<(DecisionId, TagId)>,
     pub characters: HashSet<SymId>,
-    pub techs: HashSet<SymId>,
-    pub doctrines: HashSet<SymId>,
-    pub special_projects: HashSet<SymId>,
+    pub techs: BTreeSet<SymId>,
+    pub doctrines: BTreeSet<SymId>,
+    pub special_projects: BTreeSet<SymId>,
+    pub active_research: Vec<(TechId, f32)>,
+    pub mios: Vec<ActiveMio>,
+    pub breakthrough_pts: [f32; 4],
+    pub active_special_project: Option<(SpId, f32)>,
+    /// Recomputed deterministically from completed `techs` & `doctrines` inside `recompute_modifiers`:
+    /// `[0]=soft, [1]=hard, [2]=def, [3]=bt, [4]=armor, [5]=pierce, [6]=fighter, [7]=cas, [8]=aa_mit, [9]=radar_intel`.
+    pub tech_combat_bonuses: [f32; 10],
+    /// Anchored once at end of `init_world_1936` (`1.0 + tech_combat_bonuses[0..8]`) so Day-0 combat matches exact HOI4 defines 1:1!
+    pub base_tech_combat_anchor: [f32; 8],
+    pub synth_oil_bonus: f32,
+    pub synth_rubber_bonus: f32,
+    pub land_doctrine_count: u8,
+    pub air_doctrine_count: u8,
+    pub naval_doctrine_count: u8,
     pub tech_bonuses: Vec<(SymId, f32, u8)>,
     pub doctrine_reductions: Vec<(SymId, f32, u8)>,
     pub has_intel_agency: bool,
@@ -231,6 +255,8 @@ pub struct CountryRuntime {
     pub synced_fuel_ratio: f32,
     pub synced_air_planes: [f32; 4], // [all, fighter, cas, bomber]
     pub synced_equip_stockpile: HashMap<SymId, f32>,
+    /// Per-country deterministic splitmix64 PRNG stream (eliminates cross-country RNG coupling!).
+    pub rng_state: u64,
 }
 
 impl CountryRuntime {
@@ -291,9 +317,20 @@ impl CountryRuntime {
             activated_targeted_decisions: Vec::new(),
             fired_targeted_decisions: HashSet::new(),
             characters: HashSet::new(),
-            techs: HashSet::new(),
-            doctrines: HashSet::new(),
-            special_projects: HashSet::new(),
+            techs: BTreeSet::new(),
+            doctrines: BTreeSet::new(),
+            special_projects: BTreeSet::new(),
+            active_research: Vec::new(),
+            mios: Vec::new(),
+            breakthrough_pts: [0.0; 4],
+            active_special_project: None,
+            tech_combat_bonuses: [0.0; 10],
+            base_tech_combat_anchor: [1.0; 8],
+            synth_oil_bonus: 0.0,
+            synth_rubber_bonus: 0.0,
+            land_doctrine_count: 0,
+            air_doctrine_count: 0,
+            naval_doctrine_count: 0,
             tech_bonuses: Vec::new(),
             doctrine_reductions: Vec::new(),
             has_intel_agency: false,
@@ -316,6 +353,7 @@ impl CountryRuntime {
             synced_fuel_ratio: 1.0,
             synced_air_planes: [0.0; 4],
             synced_equip_stockpile: HashMap::new(),
+            rng_state: (tag as u64 + 1).wrapping_mul(0x9E37_79B9_7F4A_7C15),
         }
     }
 
@@ -354,6 +392,75 @@ impl CountryRuntime {
             (1 + self.agency_upgrades.len() / 3).min(3) as u8
         }
     }
+
+    #[inline]
+    pub fn has_tech_name(&self, db: &CompiledScriptDb, name: &str) -> bool {
+        db.sym_id(name).map_or(false, |s| self.techs.contains(&s))
+    }
+
+    /// Anchor Day-0 baseline after `init_world_1936` completes `set_technology` + `recompute_modifiers`.
+    pub fn anchor_tech_combat_baseline(&mut self) {
+        for i in 0..8 {
+            self.base_tech_combat_anchor[i] = (1.0 + self.tech_combat_bonuses[i]).max(0.5);
+        }
+    }
+
+    /// Native Special Projects derived `(radar_bonus, land_combat_mult, air_combat_mult, naval_sub_mult)`.
+    pub fn sp_bonus_mults(&self, db: &CompiledScriptDb) -> (f32, f32, f32, f32) {
+        let mut radar = 0.0f32;
+        let mut land = 1.0f32;
+        let mut air = 1.0f32;
+        let mut sub = 1.0f32;
+        for &sym in &self.special_projects {
+            if let Some(&spid) = db.sp_sym_to_id.get(&sym) {
+                let sp = &db.special_projects[spid as usize];
+                radar += sp.bonus_radar;
+                land += sp.bonus_land;
+                air += sp.bonus_air;
+                sub += sp.bonus_sub;
+            }
+        }
+        (
+            radar.clamp(0.0, 0.35),
+            land.clamp(1.0, 1.35),
+            air.clamp(1.0, 1.40),
+            sub.clamp(1.0, 1.40),
+        )
+    }
+
+    /// Native MIO production efficiency cap bonus for equipment class (`0=tank, 1=inf/mat, 2=air, 3=naval`).
+    pub fn mio_prod_cap_bonus(&self, db: &CompiledScriptDb, equip_class: u8) -> f32 {
+        let mut best = 0.0f32;
+        for am in &self.mios {
+            if let Some(mdef) = db.mios.get(am.mio_id as usize) {
+                if mdef.equip_class == equip_class {
+                    let b = (am.size as f32) * mdef.prod_cap_per_size;
+                    if b > best {
+                        best = b;
+                    }
+                }
+            }
+        }
+        best.clamp(0.0, 0.15)
+    }
+
+    /// Native MIO `(stat_mult, cost_mult)` for equipment class (`0=tank, 1=inf/mat, 2=air, 3=naval`).
+    pub fn mio_stat_and_cost_bonus(&self, db: &CompiledScriptDb, equip_class: u8) -> (f32, f32) {
+        let mut best_stat = 0.0f32;
+        let mut best_cost = 0.0f32;
+        for am in &self.mios {
+            if let Some(mdef) = db.mios.get(am.mio_id as usize) {
+                if mdef.equip_class == equip_class {
+                    let s = (am.size as f32) * mdef.stat_bonus_per_size;
+                    if s >= best_stat {
+                        best_stat = s;
+                        best_cost = (am.size as f32) * mdef.cost_bonus_per_size;
+                    }
+                }
+            }
+        }
+        ((1.0 + best_stat).clamp(0.85, 1.35), (1.0 + best_cost).clamp(0.80, 1.25))
+    }
 }
 
 /// Interactive event awaiting RL decision (used in Mode 2 `FullyOpen` for RL-controlled tags).
@@ -372,8 +479,9 @@ pub struct ScriptWorld {
     pub day: u32,
     pub date: GameDate,
     pub world_tension: f32,
-    /// Exact HOI4 per-source threat ledger (`EDO_defines.lua`: `TENSION_DECAY_DAILY = 0.01` -> `0.0001/day` per source!).
-    pub threat_sources: Vec<f32>,
+    /// Exact HOI4 per-tag threat ledger `(source_tag, amount)`: warring tags do not decay (`0/day`),
+    /// peaceful tags decay their oldest source by `TENSION_DECAY_DAILY = 0.01` (`0.0001/day`).
+    pub threat_sources: Vec<(TagId, f32)>,
     pub countries: Vec<CountryRuntime>,
     pub active_tags: Vec<TagId>,
     pub rl_tags: HashSet<TagId>,
@@ -428,6 +536,26 @@ impl ScriptWorld {
         ((self.next_rand_u64() >> 40) as f32) / ((1u64 << 24) as f32)
     }
 
+    #[inline]
+    pub fn next_rand_u64_for(&mut self, tag: TagId) -> u64 {
+        let ti = tag as usize;
+        if ti < self.countries.len() {
+            let st = &mut self.countries[ti].rng_state;
+            *st = st.wrapping_add(0x9E37_79B9_7F4A_7C15);
+            let mut z = *st;
+            z = (z ^ (z >> 30)).wrapping_mul(0xBF58_476D_1CE4_E5B9);
+            z = (z ^ (z >> 27)).wrapping_mul(0x94D0_49BB_1331_11EB);
+            z ^ (z >> 31)
+        } else {
+            self.next_rand_u64()
+        }
+    }
+
+    #[inline]
+    pub fn next_rand_f32_for(&mut self, tag: TagId) -> f32 {
+        ((self.next_rand_u64_for(tag) >> 40) as f32) / ((1u64 << 24) as f32)
+    }
+
     pub fn is_historical(&self) -> bool {
         matches!(
             self.mode,
@@ -435,13 +563,15 @@ impl ScriptWorld {
         )
     }
 
-    /// Add a positive or negative World Tension delta using authentic HOI4 per-source threat decay!
-    pub fn add_threat(&mut self, delta: f32) {
-        if delta > 0.0 {
-            self.threat_sources.push(delta);
-        } else if delta < 0.0 {
+    /// Add a scripted World Tension source (`add_threat = X` in focus/event scripts).
+    /// Confirmed against `golden_1938_11_01` -> `golden_1940_07_01`: scripted `add_threat` enters at raw
+    /// face value (e.g. Anschluss `12.0 - 187d*0.01 = 10.13%`), NOT scaled by `TENSION_SIZE_FACTOR`.
+    pub fn add_threat_raw_from(&mut self, tag: TagId, delta: f32) {
+        if delta > 1e-5 {
+            self.threat_sources.push((tag, delta));
+        } else if delta < -1e-5 {
             let mut rem = -delta;
-            for s in self.threat_sources.iter_mut().rev() {
+            for (_, s) in self.threat_sources.iter_mut().rev() {
                 if rem <= 0.0 {
                     break;
                 }
@@ -449,22 +579,51 @@ impl ScriptWorld {
                 *s -= take;
                 rem -= take;
             }
-            self.threat_sources.retain(|&x| x > 1e-5);
+            self.threat_sources.retain(|&(_, x)| x > 1e-5);
         }
-        self.world_tension = self.threat_sources.iter().copied().sum::<f32>().clamp(0.0, 1.0);
+        self.world_tension = self.threat_sources.iter().map(|&(_, x)| x).sum::<f32>().clamp(0.0, 1.0);
     }
 
-    /// Daily World Tension decay matching `EDO_defines.lua` (`TENSION_DECAY_DAILY = 0.01` on 0..100 scale = `0.0001/day`).
+    /// Add a diplomatic action World Tension source (war declarations / joining wars), honoring
+    /// `EDO_defines.lua` (`TENSION_SIZE_FACTOR = 0.9`) and `00_defines.lua` (`TENSION_TIME_SCALE_MONTHLY_FACTOR = -0.005`).
+    pub fn add_threat_from(&mut self, tag: TagId, delta: f32) {
+        if delta > 0.0 {
+            let months = self.day as f32 / 30.4375;
+            let time_scale = (1.0 - months * 0.005).max(0.25);
+            let scaled = delta * 0.90 * time_scale;
+            if scaled > 1e-5 {
+                self.threat_sources.push((tag, scaled));
+            }
+        } else if delta < 0.0 {
+            self.add_threat_raw_from(tag, delta);
+            return;
+        }
+        self.world_tension = self.threat_sources.iter().map(|&(_, x)| x).sum::<f32>().clamp(0.0, 1.0);
+    }
+
+    pub fn add_threat(&mut self, delta: f32) {
+        self.add_threat_from(TAG_NONE, delta);
+    }
+
+    /// Daily World Tension decay matching `EDO_defines.lua:88` (`TENSION_DECAY_DAILY = 0.01` = `0.0001/day` per source).
+    /// Confirmed to 0.01% against golden saves:
+    /// - Peaceful tags decay EVERY entry at `0.0001/day` (`GER` Anschluss `10.13->7.10` & Sudetenland `3.86->0.83`
+    ///   over 304 peacetime days; `LIE` Marco Polo `10.19->6.24->4.12` over 395+212 days).
+    /// - Warring tags decay `0/day` (`GER` froze at `7.10` and `0.83` on 1939.09.01; `ITA` froze upon entering WW2).
     pub fn tick_daily_threat_decay(&mut self) {
         if self.threat_sources.is_empty() {
             self.world_tension = 0.0;
             return;
         }
-        for s in &mut self.threat_sources {
-            *s = (*s - 0.0001).max(0.0);
+        for i in 0..self.threat_sources.len() {
+            let tag = self.threat_sources[i].0;
+            if tag != TAG_NONE && self.is_at_war(tag) {
+                continue;
+            }
+            self.threat_sources[i].1 = (self.threat_sources[i].1 - 0.0001).max(0.0);
         }
-        self.threat_sources.retain(|&x| x > 1e-5);
-        self.world_tension = self.threat_sources.iter().copied().sum::<f32>().clamp(0.0, 1.0);
+        self.threat_sources.retain(|&(_, x)| x > 1e-5);
+        self.world_tension = self.threat_sources.iter().map(|&(_, x)| x).sum::<f32>().clamp(0.0, 1.0);
     }
 
     pub fn recompute_state_caches(&mut self) {
@@ -781,6 +940,62 @@ impl ScriptWorld {
             ms.war_support_factor += 0.05;
         }
 
+        // 9. Native Completed Technologies (`common/technologies/*.txt`, deterministic `BTreeSet` order!)
+        let mut combat_bonuses = [0.0f32; 10];
+        let mut synth_oil_bonus = 0.0f32;
+        let mut synth_rubber_bonus = 0.0f32;
+        for &tsym in &self.countries[ti].techs {
+            if let Some(&tid) = db.tech_sym_to_id.get(&tsym) {
+                let tdef = &db.techs[tid as usize];
+                ms.apply_entries(db, &tdef.modifier, &vars);
+                for k in 0..10 {
+                    combat_bonuses[k] += tdef.combat_bonuses[k];
+                }
+                synth_oil_bonus += tdef.synth_oil_add;
+                synth_rubber_bonus += tdef.synth_rubber_add;
+            }
+        }
+
+        // 10. Native Unlocked Doctrines (`common/doctrines/**/*.txt`, deterministic `BTreeSet` order!)
+        let mut land_doc = 0u8;
+        let mut air_doc = 0u8;
+        let mut nav_doc = 0u8;
+        for &dsym in &self.countries[ti].doctrines {
+            if let Some(&did) = db.doctrine_sym_to_id.get(&dsym) {
+                let ddef = &db.doctrines[did as usize];
+                ms.apply_entries(db, &ddef.modifier, &vars);
+                for k in 0..10 {
+                    combat_bonuses[k] += ddef.combat_bonuses[k];
+                }
+                match ddef.xp_type {
+                    0 => land_doc = land_doc.saturating_add(1),
+                    1 => air_doc = air_doc.saturating_add(1),
+                    _ => nav_doc = nav_doc.saturating_add(1),
+                }
+            }
+        }
+
+        // 11. Active Military Industrial Organizations (`common/military_industrial_organization/`):
+        // best MIO size adds subtle authentic production cap bonus across lines (`<= +0.05` cap from size upgrades).
+        let mut best_mio_cap = 0.0f32;
+        for am in &self.countries[ti].mios {
+            if am.size > 0 {
+                if let Some(mdef) = db.mios.get(am.mio_id as usize) {
+                    let b = (am.size as f32) * mdef.prod_cap_per_size * 0.5;
+                    if b > best_mio_cap {
+                        best_mio_cap = b;
+                    }
+                }
+            }
+        }
+        ms.prod_eff_cap += best_mio_cap.min(0.08);
+
+        self.countries[ti].tech_combat_bonuses = combat_bonuses;
+        self.countries[ti].synth_oil_bonus = synth_oil_bonus;
+        self.countries[ti].synth_rubber_bonus = synth_rubber_bonus;
+        self.countries[ti].land_doctrine_count = land_doc;
+        self.countries[ti].air_doctrine_count = air_doc;
+        self.countries[ti].naval_doctrine_count = nav_doc;
         self.countries[ti].modifiers = ms;
         self.countries[ti].modifiers_dirty = false;
     }
@@ -799,6 +1014,13 @@ impl ScriptWorld {
                 | ((c.ideas.len() as u64) << 32)
                 | (((c.pp * 10.0) as i64 as u64 & 0xFFFF) << 44);
             h ^= v;
+            h = h.wrapping_mul(PRIME);
+            let tv = (c.techs.len() as u64)
+                | ((c.doctrines.len() as u64) << 12)
+                | ((c.special_projects.len() as u64) << 20)
+                | ((c.active_research.len() as u64) << 28)
+                | ((c.active_special_project.map_or(255u64, |(id, _)| id as u64)) << 36);
+            h ^= tv ^ c.rng_state;
             h = h.wrapping_mul(PRIME);
         }
         for w in &self.wars {

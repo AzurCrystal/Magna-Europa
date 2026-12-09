@@ -602,6 +602,7 @@ pub fn compute_peacetime_garrison_commands(state: &SimState, country: CountryId)
         }
     }
     let has_wg = collect_staging_targets(state, country);
+    let mut is_border_tile = vec![false; n];
     // Seed 0: friendly border provinces touching rival / non-allied countries (prioritizing wargoal/focus & major borders!)
     for pid in 0..n {
         if state.controllers[pid] != country {
@@ -630,10 +631,13 @@ pub fn compute_peacetime_garrison_commands(state: &SimState, country: CountryId)
         if is_border && p_fort >= 2 {
             is_priority = true;
         }
-        let cap_divs = if is_staging { 4 } else if is_priority { 3 } else { 2 };
-        if is_border && friendly_cnt[pid] < cap_divs {
-            dist[pid] = if is_priority { 0 } else { 1 };
-            queue.push(pid as u16);
+        if is_border {
+            is_border_tile[pid] = true;
+            let cap_divs = if is_staging { 4 } else if is_priority { 3 } else { 2 };
+            if friendly_cnt[pid] < cap_divs {
+                dist[pid] = if is_priority { 0 } else { 1 };
+                queue.push(pid as u16);
+            }
         }
     }
     if queue.is_empty() {
@@ -659,7 +663,7 @@ pub fn compute_peacetime_garrison_commands(state: &SimState, country: CountryId)
         }
         let cur = u.prov as usize;
         let cd = dist[cur];
-        if cd <= 1 || cd == u16::MAX {
+        if is_border_tile[cur] || cd == u16::MAX {
             continue;
         }
         let mut best: Option<(u16, u16)> = None;

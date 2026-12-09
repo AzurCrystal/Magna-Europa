@@ -295,7 +295,7 @@ fn cmd_verify_formulas(args: &[String]) -> Result<()> {
     let arm0 = sim.equip_designer[ger_s].tanks[2].armor as f64;
     let ok_tk = sim.equip_designer[ger_s].apply_tank_rl_op(
         4,
-        &sim.tech[ger_s],
+        &sim.script_db,
         &mut sim.script.countries[ger as usize],
     );
     let arm1 = sim.equip_designer[ger_s].tanks[2].armor as f64;
@@ -316,7 +316,7 @@ fn cmd_verify_formulas(args: &[String]) -> Result<()> {
     let rng0 = sim.equip_designer[ger_s].planes[0].range_px as f64;
     let ok_pl = sim.equip_designer[ger_s].apply_plane_rl_op(
         1,
-        &sim.tech[ger_s],
+        &sim.script_db,
         &mut sim.script.countries[ger as usize],
     );
     let pv = sim.equip_designer[ger_s].planes[0];
@@ -440,22 +440,23 @@ fn cmd_verify_formulas(args: &[String]) -> Result<()> {
         note: format!("{} active 1936 tags, GER<->POL war={}, GER<->SOV peace={}", n_cnt as usize, war_gp, peace_gs),
     });
 
-    // DT-14: Convoy Lifeline Throttling (50% Convoy Eff) & Jet Engine Special Project (+22% Air)
+    // DT-14: Convoy Lifeline Throttling (50% Convoy Eff) & Native Jet Engine Special Project (+22% Air)
     sim.reset(42, false);
     sim.naval.tag_convoy_eff[eng as usize] = 0.50;
     let conv_r = sim.naval.convoy_eff_of(eng) as f64;
-    let mut sp = me_sim::major_mechanics::SpecialProjectsState::default();
-    sp.completed_mask |= 1 << 1; // Jet Engine (+22% air mult)
-    let jet_air = sp.derived_bonus_mults().2 as f64;
+    if let Some(jet_sym) = sim.script_db.sym_id("sp_air_jet_engine") {
+        sim.script.countries[eng as usize].special_projects.insert(jet_sym);
+    }
+    let jet_air = sim.script.countries[eng as usize].sp_bonus_mults(&sim.script_db).2 as f64;
     let dt14_err = ((conv_r - 0.50).abs() / 0.50) * 100.0;
     checks.push(DiffCheck {
         id: "DT-14".into(),
-        name: "M3 Convoy Lifeline Efficiency & Jet Special Project".into(),
+        name: "M3 Convoy Lifeline Efficiency & Native Jet Special Project".into(),
         expected: 0.50,
         actual: conv_r,
         rel_err_pct: dt14_err,
         passed: dt14_err < 0.5 && (jet_air - 1.22).abs() < 0.01,
-        note: format!("ENG convoy_eff={:.2}, Jet air_mult={:.2}x", conv_r, jet_air),
+        note: format!("ENG convoy_eff={:.2}, Native sp_air_jet_engine air_mult={:.2}x", conv_r, jet_air),
     });
 
     println!("=== ME-DIFF Formula & Invariant Parity Report (Single-Track TagId + Native IR) ===");
@@ -1468,7 +1469,35 @@ fn cmd_verify_strategic(args: &[String]) -> Result<()> {
                         parts.push(format!("{}(o={},c={},d={:.0},sp={:.2},cap={})", tn, own, ctl, c.synced_num_divisions, c.surrender_progress, c.capitulated));
                     }
                 }
-                println!("  [WARSTATE d={:4} {}] {}", day, sim.date_string(), parts.join(" "));
+                println!("  [WARSTATE d={:4} {}] WT={:.1}% {}", day, sim.date_string(), sim.script.world_tension * 100.0, parts.join(" "));
+                if let (Some(ger), Some(fra)) = (db.tag_id("GER"), db.tag_id("FRA")) {
+                    let gc = &sim.script.countries[ger as usize];
+                    let fc = &sim.script.countries[fra as usize];
+                    let ge = &sim.economy[sim.tag_slot(ger).unwrap_or(0)];
+                    let fe = &sim.economy[sim.tag_slot(fra).unwrap_or(0)];
+                    let g_cm = me_sim::grand_systems::derived_combat_mods(gc);
+                    let f_cm = me_sim::grand_systems::derived_combat_mods(fc);
+                    let s_cm = db.tag_id("SOV").map(|st| me_sim::grand_systems::derived_combat_mods(&sim.script.countries[st as usize])).unwrap_or_default();
+                    let g_gold_arr = db.sym_id("GER_seize_gold_targets_array").and_then(|s| gc.arrays.get(&s)).map_or(0, |v| v.len());
+                    let g_gold_fired = gc.fired_targeted_decisions.iter().filter(|&&(did, _)| db.decisions.get(did as usize).map_or(false, |d| d.name.contains("seize_gold"))).count();
+                    let g_cg_var = db.sym_id("GER_industrial_consumer_goods_factor").and_then(|s| gc.vars.get(&s)).copied().unwrap_or(0.0);
+                    let g_cg_inc = db.sym_id("GER_monthly_consumer_goods_increase").and_then(|s| gc.vars.get(&s)).copied().unwrap_or(0.0);
+                    let g_occ_st = db.sym_id("GER_num_of_occupied_states").and_then(|s| gc.vars.get(&s)).copied().unwrap_or(0.0);
+                    let g_occ_lv = db.sym_id("GER_num_of_occupied_states_level").and_then(|s| gc.vars.get(&s)).copied().unwrap_or(0.0);
+                    println!(
+                        "    [ECON-LATE GER] {}C/{}M (base {}C/{}M) free={:.1} tr={} cg={:.2} (mefo_v={:.2} inc={:.3} occ={:.0}/lv{:.0} gold_arr={} seized={}) sa={:.2}/{:.2}/{:.2} mil_spd={:.2} techs={}",
+                        ge.civ_factories, ge.mil_factories, ge.base_civ, ge.base_mil,
+                        ge.free_civ, ge.trade_civ, gc.effective_cg_ratio(), g_cg_var, g_cg_inc, g_occ_st, g_occ_lv, g_gold_arr, g_gold_fired,
+                        g_cm.soft_attack_mult, f_cm.soft_attack_mult, s_cm.soft_attack_mult,
+                        me_sim::grand_systems::build_speed_mult(gc, 1), gc.techs.len()
+                    );
+                    println!(
+                        "    [ECON-LATE FRA] {}C/{}M (base {}C/{}M) free={:.1} tr={} cg={:.2} mil_spd={:.2} techs={}",
+                        fe.civ_factories, fe.mil_factories, fe.base_civ, fe.base_mil,
+                        fe.free_civ, fe.trade_civ, fc.effective_cg_ratio(),
+                        me_sim::grand_systems::build_speed_mult(fc, 1), fc.techs.len()
+                    );
+                }
             } else {
                 let ger = db.tag_id("GER").unwrap_or(0);
                 let aus = db.tag_id("AUS").unwrap_or(0);
@@ -1669,7 +1698,7 @@ fn cmd_verify_strategic(args: &[String]) -> Result<()> {
             if ov_pct < 90.0 {
                 m_pass = false;
                 notes.push(format!("{} focus overlap {:.1}% < 90%", m, ov_pct));
-                if diag && (g.year == 1937 || (g.year == 1938 && g.month == 4) || (g.year == 1939 && g.month == 9) || (g.year == 1940 && g.month == 7) || (g.year == 1941 && g.month == 7)) {
+                if diag {
                     let missing: Vec<&String> = gc
                         .completed_focuses
                         .iter()

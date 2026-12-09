@@ -120,7 +120,7 @@ fn main() -> Result<()> {
         let _ = fs::write(parent.join("script_coverage_report.md"), report.to_markdown());
     }
     println!(
-        "Compiled scripts ({:.2}s): tags={} states={} focuses={} events={} decisions={} ideas={} oobs={}",
+        "Compiled scripts ({:.2}s): tags={} states={} focuses={} events={} decisions={} ideas={} oobs={} techs={} doctrines={} mios={} sps={}",
         t_start.elapsed().as_secs_f32(),
         db.tags.len(),
         db.states.len(),
@@ -129,6 +129,10 @@ fn main() -> Result<()> {
         db.decisions.len(),
         db.ideas.len(),
         db.oobs.len(),
+        db.techs.len(),
+        db.doctrines.len(),
+        db.mios.len(),
+        db.special_projects.len(),
     );
 
     // 2. Defines & Terrain

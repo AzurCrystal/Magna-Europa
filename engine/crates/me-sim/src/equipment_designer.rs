@@ -8,8 +8,8 @@ use crate::designer::{
     StickyProductionState, EQ_AA, EQ_ART, EQ_AT, EQ_CAS, EQ_FIGHTER, EQ_HTANK, EQ_INF, EQ_LTANK,
     EQ_MECH, EQ_MTANK, EQ_SPG, EQ_SUP, EQ_TAC, EQ_TD, EQ_TRUCK,
 };
-use crate::grand_systems::TechResearchState;
 use me_script::world::CountryRuntime;
+use me_script::CompiledScriptDb;
 
 pub const NUM_TANK_SLOTS: usize = 5; // 0=Lt, 1=Med, 2=Hvy, 3=TD, 4=SPG
 pub const NUM_PLANE_SLOTS: usize = 4; // 0=Fighter, 1=CAS, 2=TacBomber, 3=StratBomber
@@ -571,7 +571,7 @@ impl EquipmentDesignerState {
     #[allow(clippy::too_many_arguments)]
     pub fn apply_tank_design(
         &mut self,
-        tech: &TechResearchState,
+        db: &CompiledScriptDb,
         c: &mut CountryRuntime,
         chassis_slot: u8,
         gun_id: u8,
@@ -587,7 +587,13 @@ impl EquipmentDesignerState {
         if slot >= NUM_TANK_SLOTS || c.army_xp < 15.0 {
             return false;
         }
-        let max_tier: u8 = if tech.has_tech(37) { 2 } else if tech.has_tech(35) { 1 } else { 0 };
+        let max_tier: u8 = if c.has_tech_name(db, "advanced_medium_tank_chassis") || c.has_tech_name(db, "improved_heavy_tank_chassis") {
+            2
+        } else if c.has_tech_name(db, "basic_medium_tank_chassis") || c.has_tech_name(db, "improved_medium_tank_chassis") {
+            1
+        } else {
+            0
+        };
         let ms = (mio_slot as usize).min(1); // Armor MIOs 0..=1
         let v = &mut self.tanks[slot];
         v.chassis_tier = max_tier;
@@ -611,7 +617,7 @@ impl EquipmentDesignerState {
     #[allow(clippy::too_many_arguments)]
     pub fn apply_plane_design(
         &mut self,
-        tech: &TechResearchState,
+        db: &CompiledScriptDb,
         c: &mut CountryRuntime,
         frame_slot: u8,
         weapon_id: u8,
@@ -624,7 +630,13 @@ impl EquipmentDesignerState {
         if slot >= NUM_PLANE_SLOTS || c.air_xp < 15.0 {
             return false;
         }
-        let max_tier: u8 = if tech.has_tech(39) { 2 } else if tech.has_tech(38) { 1 } else { 0 };
+        let max_tier: u8 = if c.has_tech_name(db, "advanced_small_airframe") || c.has_tech_name(db, "advanced_medium_airframe") {
+            2
+        } else if c.has_tech_name(db, "improved_small_airframe") || c.has_tech_name(db, "improved_medium_airframe") {
+            1
+        } else {
+            0
+        };
         let ms = (mio_slot as usize).clamp(5, 7); // Air MIOs 5..=7
         let v = &mut self.planes[slot];
         v.airframe_tier = max_tier;
@@ -657,51 +669,51 @@ impl EquipmentDesignerState {
     }
 
     /// Factorized RL macro action decoder for NSB Tank Designer (`op = 1..=12`, `0 = Hold`).
-    pub fn apply_tank_rl_op(&mut self, op: u8, tech: &TechResearchState, c: &mut CountryRuntime) -> bool {
+    pub fn apply_tank_rl_op(&mut self, op: u8, db: &CompiledScriptDb, c: &mut CountryRuntime) -> bool {
         match op {
-            1 => self.apply_tank_design(tech, c, 1, 4, 2, 2, 1, 8, 8, 0b00111, 0),
-            2 => self.apply_tank_design(tech, c, 1, 5, 2, 2, 1, 9, 8, 0b01111, 0),
-            3 => self.apply_tank_design(tech, c, 1, 2, 2, 0, 1, 4, 6, 0b00001, 0),
-            4 => self.apply_tank_design(tech, c, 2, 6, 2, 2, 1, 14, 6, 0b00111, 1),
-            5 => self.apply_tank_design(tech, c, 1, 3, 2, 2, 0, 6, 12, 0b00101, 0),
-            6 => self.apply_tank_design(tech, c, 3, 5, 3, 2, 1, 8, 6, 0b01011, 0),
-            7 => self.apply_tank_design(tech, c, 4, 4, 3, 0, 1, 4, 6, 0b00001, 0),
-            8 => self.apply_tank_design(tech, c, 0, 2, 2, 0, 0, 4, 10, 0b10001, 0),
-            9 => self.apply_tank_design(tech, c, 2, 6, 2, 1, 2, 12, 5, 0b00111, 1),
+            1 => self.apply_tank_design(db, c, 1, 4, 2, 2, 1, 8, 8, 0b00111, 0),
+            2 => self.apply_tank_design(db, c, 1, 5, 2, 2, 1, 9, 8, 0b01111, 0),
+            3 => self.apply_tank_design(db, c, 1, 2, 2, 0, 1, 4, 6, 0b00001, 0),
+            4 => self.apply_tank_design(db, c, 2, 6, 2, 2, 1, 14, 6, 0b00111, 1),
+            5 => self.apply_tank_design(db, c, 1, 3, 2, 2, 0, 6, 12, 0b00101, 0),
+            6 => self.apply_tank_design(db, c, 3, 5, 3, 2, 1, 8, 6, 0b01011, 0),
+            7 => self.apply_tank_design(db, c, 4, 4, 3, 0, 1, 4, 6, 0b00001, 0),
+            8 => self.apply_tank_design(db, c, 0, 2, 2, 0, 0, 4, 10, 0b10001, 0),
+            9 => self.apply_tank_design(db, c, 2, 6, 2, 1, 2, 12, 5, 0b00111, 1),
             10 => {
                 let v = self.tanks[1];
-                self.apply_tank_design(tech, c, 1, v.gun_id, v.turret_id, 2, v.engine_type, (v.armor_clicks + 3).min(18), v.engine_clicks, v.special_mask | 2, 0)
+                self.apply_tank_design(db, c, 1, v.gun_id, v.turret_id, 2, v.engine_type, (v.armor_clicks + 3).min(18), v.engine_clicks, v.special_mask | 2, 0)
             }
             11 => {
                 let v = self.tanks[1];
-                self.apply_tank_design(tech, c, 1, v.gun_id, v.turret_id, v.armor_type, 1, v.armor_clicks, (v.engine_clicks + 3).min(16), v.special_mask | 4, 0)
+                self.apply_tank_design(db, c, 1, v.gun_id, v.turret_id, v.armor_type, 1, v.armor_clicks, (v.engine_clicks + 3).min(16), v.special_mask | 4, 0)
             }
             12 => {
                 let v = self.tanks[1];
-                self.apply_tank_design(tech, c, 1, 4, 2, 2, 1, v.armor_clicks.max(6), v.engine_clicks.max(6), v.special_mask | 17, 0)
+                self.apply_tank_design(db, c, 1, 4, 2, 2, 1, v.armor_clicks.max(6), v.engine_clicks.max(6), v.special_mask | 17, 0)
             }
             _ => false,
         }
     }
 
     /// Factorized RL macro action decoder for BBA Plane Designer (`op = 1..=12`, `0 = Hold`).
-    pub fn apply_plane_rl_op(&mut self, op: u8, tech: &TechResearchState, c: &mut CountryRuntime) -> bool {
+    pub fn apply_plane_rl_op(&mut self, op: u8, db: &CompiledScriptDb, c: &mut CountryRuntime) -> bool {
         match op {
-            1 => self.apply_plane_design(tech, c, 0, 1, 2, 1, 1, 5),
-            2 => self.apply_plane_design(tech, c, 0, 3, 3, 3, 1, 5),
-            3 => self.apply_plane_design(tech, c, 0, 1, 2, 1, 0, 5),
-            4 => self.apply_plane_design(tech, c, 0, 2, 3, 1, 2, 5),
-            5 => self.apply_plane_design(tech, c, 1, 5, 2, 2, 3, 6),
-            6 => self.apply_plane_design(tech, c, 1, 6, 2, 3, 3, 6),
-            7 => self.apply_plane_design(tech, c, 1, 5, 2, 1, 1, 6),
-            8 => self.apply_plane_design(tech, c, 2, 7, 2, 1, 1, 7),
-            9 => self.apply_plane_design(tech, c, 3, 7, 3, 3, 2, 7),
+            1 => self.apply_plane_design(db, c, 0, 1, 2, 1, 1, 5),
+            2 => self.apply_plane_design(db, c, 0, 3, 3, 3, 1, 5),
+            3 => self.apply_plane_design(db, c, 0, 1, 2, 1, 0, 5),
+            4 => self.apply_plane_design(db, c, 0, 2, 3, 1, 2, 5),
+            5 => self.apply_plane_design(db, c, 1, 5, 2, 2, 3, 6),
+            6 => self.apply_plane_design(db, c, 1, 6, 2, 3, 3, 6),
+            7 => self.apply_plane_design(db, c, 1, 5, 2, 1, 1, 6),
+            8 => self.apply_plane_design(db, c, 2, 7, 2, 1, 1, 7),
+            9 => self.apply_plane_design(db, c, 3, 7, 3, 3, 2, 7),
             10 => {
                 let p = self.planes[0];
-                self.apply_plane_design(tech, c, 0, p.weapon_id.max(1), 3, p.defense_mod.max(1), p.range_mod.max(1), 5)
+                self.apply_plane_design(db, c, 0, p.weapon_id.max(1), 3, p.defense_mod.max(1), p.range_mod.max(1), 5)
             }
-            11 => self.apply_plane_design(tech, c, 1, 5, 3, 3, 3, 6),
-            12 => self.apply_plane_design(tech, c, 2, 7, 3, 3, 2, 7),
+            11 => self.apply_plane_design(db, c, 1, 5, 3, 3, 3, 6),
+            12 => self.apply_plane_design(db, c, 2, 7, 3, 3, 2, 7),
             _ => false,
         }
     }

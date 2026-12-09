@@ -105,7 +105,13 @@ pub fn init_world_1936(
     state_neighbors: Vec<Vec<StateIdx>>,
 ) -> ScriptWorld {
     let nt = db.tags.len();
-    let mut countries: Vec<CountryRuntime> = (0..nt).map(|i| CountryRuntime::new(i as TagId)).collect();
+    let mut countries: Vec<CountryRuntime> = (0..nt)
+        .map(|i| {
+            let mut c = CountryRuntime::new(i as TagId);
+            c.rng_state = seed ^ 0xA5A5_1936_0101_BEEF ^ ((i as u64 + 1).wrapping_mul(0x9E37_79B9_7F4A_7C15));
+            c
+        })
+        .collect();
     let mut states: Vec<StateRuntime> = Vec::with_capacity(db.states.len());
     for s in &db.states {
         states.push(StateRuntime {
@@ -310,11 +316,42 @@ pub fn init_world_1936(
     let startup_root = world.active_tags.first().copied().unwrap_or(0);
     fire_on_action(db, &mut world, "on_startup", startup_root, TAG_NONE);
 
-    // 4. Recompute ALL active tags' live `ModifierSet`s & factory caches, and pick Day-0 initial focuses!
+    // 4. Populate allowed MIOs, recompute ALL active tags' live `ModifierSet`s & factory caches,
+    // anchor Day-0 tech combat baselines, and pick Day-0 initial focuses!
     world.recompute_state_caches();
     let act2 = world.active_tags.clone();
-    for tid in &act2 {
-        world.recompute_modifiers(db, *tid);
+    for &tid in &act2 {
+        let mut allowed_mios = Vec::new();
+        let mut mctx = ExecCtx::for_country_from(tid, tid, format!("mio_init:{}", db.tag_name(tid)));
+        for mdef in &db.mios {
+            if mdef.allowed.is_empty() || eval_triggers(db, &mut world, &mut mctx, &mdef.allowed) {
+                allowed_mios.push(ActiveMio {
+                    mio_id: mdef.id,
+                    sym: mdef.sym,
+                    size: 1,
+                    funds: 0.0,
+                });
+            }
+        }
+        world.countries[tid as usize].mios = allowed_mios;
+        world.recompute_modifiers(db, tid);
+    }
+    // Single GLOBAL 1936 tech-combat reference anchor (GER Day-0 baseline) applied identically to ALL tags!
+    // Per-country anchoring gave lagging Day-0 nations (SOV/FRA/POL) smaller denominators so catching up
+    // to identical 1936/1938 techs falsely turned them into +30% super-soldiers over GER!
+    let global_anchor = db
+        .tag_id("GER")
+        .map(|g| {
+            let cb = &world.countries[g as usize].tech_combat_bonuses;
+            let mut an = [1.0f32; 8];
+            for k in 0..8 {
+                an[k] = (1.0 + cb[k]).max(0.5);
+            }
+            an
+        })
+        .unwrap_or([1.0f32; 8]);
+    for c in &mut world.countries {
+        c.base_tech_combat_anchor = global_anchor;
     }
     for tid in act2 {
         if world.countries[tid as usize].active_focus.is_none() {
@@ -570,6 +607,25 @@ fn read_var(db: &CompiledScriptDb, world: &ScriptWorld, ctx: &ExecCtx, vr: VarRe
     }
     // Clausewitz scope-as-value (used by `add_to_array = { array = GER.GER_seize_gold_targets_array value = THIS }`, `value = FROM`, `value = ROOT`, `value = POL`!)
     let sname = db.sym_name(vr.name);
+    // Compound scoped variable getter (`var:country_tag:num_of_military_factories_in_cores@GER`, etc.)!
+    if let Some((lhs, rhs)) = sname.split_once(':') {
+        if rhs.contains('@') {
+            let tgt_tid = if let Some(lsym) = db.sym_id(lhs) {
+                let cur = ctx.this_tag(world);
+                ctx.temp_vars
+                    .get(&lsym)
+                    .or_else(|| world.countries.get(cur as usize).and_then(|c| c.vars.get(&lsym)))
+                    .or_else(|| world.global_vars.get(&lsym))
+                    .map(|&v| v.round() as TagId)
+                    .unwrap_or_else(|| db.tag_id(lhs).unwrap_or(TAG_NONE))
+            } else {
+                db.tag_id(lhs).unwrap_or(TAG_NONE)
+            };
+            if tgt_tid != TAG_NONE {
+                return read_country_builtin_str(db, world, tgt_tid, rhs);
+            }
+        }
+    }
     match sname.to_ascii_uppercase().as_str() {
         "THIS" => return ctx.this_tag(world) as f32,
         "ROOT" => return resolve_tag_ref(db, world, ctx, TagRef::Root) as f32,
@@ -616,6 +672,47 @@ fn read_country_var_or_builtin(db: &CompiledScriptDb, world: &ScriptWorld, tid: 
         return v;
     }
     let sname = db.sym_name(name);
+    read_country_builtin_str(db, world, tid, sname)
+}
+
+fn read_country_builtin_str(db: &CompiledScriptDb, world: &ScriptWorld, tid: TagId, sname: &str) -> f32 {
+    let ti = tid as usize;
+    if ti >= world.countries.len() {
+        return 0.0;
+    }
+    if let Some(sym) = db.sym_id(sname) {
+        if let Some(&v) = world.countries[ti].vars.get(&sym) {
+            return v;
+        }
+    }
+    // Built-in Clausewitz occupied-core factory getters (used by `GER_seize_gold_reserves`!)
+    if let Some(ctrl_s) = sname.strip_prefix("num_of_military_factories_in_cores@") {
+        let ctrl = db.tag_id(ctrl_s).unwrap_or(TAG_NONE);
+        return world
+            .states
+            .iter()
+            .filter(|st| st.controller == ctrl && st.cores.contains(&tid))
+            .map(|st| st.mil as f32)
+            .sum();
+    }
+    if let Some(ctrl_s) = sname.strip_prefix("num_of_civilian_factories_in_cores@") {
+        let ctrl = db.tag_id(ctrl_s).unwrap_or(TAG_NONE);
+        return world
+            .states
+            .iter()
+            .filter(|st| st.controller == ctrl && st.cores.contains(&tid))
+            .map(|st| st.civ as f32)
+            .sum();
+    }
+    if let Some(ctrl_s) = sname.strip_prefix("num_of_naval_factories_in_cores@") {
+        let ctrl = db.tag_id(ctrl_s).unwrap_or(TAG_NONE);
+        return world
+            .states
+            .iter()
+            .filter(|st| st.controller == ctrl && st.cores.contains(&tid))
+            .map(|st| st.dockyard as f32)
+            .sum();
+    }
     // Built-in Clausewitz dynamic variable getters (`party_popularity@*`, `days_mission_timeout@*`, `num_of_factories`, ...)
     if let Some(ideo) = sname.strip_prefix("party_popularity@") {
         let idx = match ideo {
@@ -691,7 +788,10 @@ fn read_country_var_or_builtin(db: &CompiledScriptDb, world: &ScriptWorld, tid: 
         "num_occupied_states" => world.cached_tag_occ[ti] as f32,
         "num_core_states" => world.states.iter().filter(|s| s.cores.contains(&tid)).count() as f32,
         "threat" => world.world_tension,
-        _ => world.global_vars.get(&name).copied().unwrap_or(0.0),
+        _ => db
+            .sym_id(sname)
+            .and_then(|sym| world.global_vars.get(&sym).copied())
+            .unwrap_or(0.0),
     }
 }
 
@@ -1307,7 +1407,8 @@ fn eval_trigger_one(
         TriggerNode::HasEquipment { eq, op, val } => {
             let cur = ctx.this_tag(world);
             let amt = world.countries.get(cur as usize).and_then(|c| c.synced_equip_stockpile.get(eq).copied()).unwrap_or(0.0);
-            cmp_f32(*op, amt, *val)
+            let rhs = eval_num(db, world, ctx, *val);
+            cmp_f32(*op, amt, rhs)
         }
         TriggerNode::FreeBuildingSlots { op, val, .. } => {
             if let Some(si) = ctx.this_state(world) {
@@ -1611,7 +1712,31 @@ fn eval_trigger_one(
             let cur = ctx.this_tag(world);
             world.countries.get(cur as usize).map_or(false, |c| c.special_projects.contains(sp))
         }
-        TriggerNode::IsResearchingTechnology(_) => false,
+        TriggerNode::IsResearchingTechnology(sym) => {
+            let cur = ctx.this_tag(world);
+            world.countries.get(cur as usize).map_or(false, |c| {
+                c.active_research
+                    .iter()
+                    .any(|&(tid, _)| db.techs.get(tid as usize).map_or(false, |t| t.sym == *sym))
+            })
+        }
+        TriggerNode::CanResearch(sym) => {
+            let cur = ctx.this_tag(world);
+            db.tech_sym_to_id
+                .get(sym)
+                .map_or(false, |&tid| is_tech_selectable(db, world, cur, tid))
+        }
+        TriggerNode::ConvoyThreat(op, val) => {
+            let cur = ctx.this_tag(world);
+            let thr = if world.is_at_war(cur) { 0.15 } else { 0.0 };
+            cmp_f32(*op, thr, *val)
+        }
+        TriggerNode::EnergyRatio(op, val) => cmp_f32(*op, 1.0, *val),
+        TriggerNode::EstimatedIntelMaxArmor(op, val) => {
+            let cur = ctx.this_tag(world);
+            let arm = if world.is_at_war(cur) { 30.0 } else { 10.0 };
+            cmp_f32(*op, arm, *val)
+        }
         TriggerNode::PoliticalPowerDaily(op, val) => {
             let cur = ctx.this_tag(world);
             let ppd = world.countries.get(cur as usize).map_or(0.0, |c| {
@@ -2097,11 +2222,13 @@ fn exec_effect_one(
             exec_iterate(db, world, ctx, *kind, limit, body, *random_select);
         }
         EffectNode::Random { chance, body } => {
-            if world.next_rand_f32() * 100.0 < *chance {
+            let cur_t = ctx.this_tag(world);
+            if world.next_rand_f32_for(cur_t) * 100.0 < *chance {
                 exec_effects(db, world, ctx, body);
             }
         }
         EffectNode::RandomList { entries } => {
+            let cur_t = ctx.this_tag(world);
             let mut eligible: Vec<(f32, usize)> = Vec::new();
             let mut tot = 0.0f32;
             for (i, (wir, lim, _)) in entries.iter().enumerate() {
@@ -2114,7 +2241,7 @@ fn exec_effect_one(
                 }
             }
             if tot > 0.0 {
-                let mut r = world.next_rand_f32() * tot;
+                let mut r = world.next_rand_f32_for(cur_t) * tot;
                 for (w, i) in eligible {
                     if r <= w {
                         exec_effects(db, world, ctx, &entries[i].2);
@@ -2464,6 +2591,7 @@ fn exec_effect_one(
             if (cur as usize) < world.countries.len() && (tgt as usize) < world.countries.len() && cur != tgt {
                 world.countries[cur as usize].wargoals.retain(|w| w.target != tgt);
                 world.countries[tgt as usize].wargoals.retain(|w| w.target != cur);
+                let mut wp_changes: Vec<(StateIdx, TagId, TagId)> = Vec::new();
                 for (si, st) in world.states.iter_mut().enumerate() {
                     if (st.owner == cur && st.controller == tgt) || (st.owner == tgt && st.controller == cur) {
                         let old_c = st.controller;
@@ -2474,7 +2602,13 @@ fn exec_effect_one(
                             old_ctrl: old_c,
                             new_ctrl: new_c,
                         });
+                        if old_c != TAG_NONE && new_c != TAG_NONE && old_c != new_c {
+                            wp_changes.push((si as StateIdx, old_c, new_c));
+                        }
                     }
+                }
+                for (si, old_c, new_c) in wp_changes {
+                    fire_on_action_state(db, world, "on_state_control_changed", new_c, old_c, si);
                 }
                 // Exact HOI4 `on_peace` hook after `white_peace`: clears e.g. `FIN_winter_war_ongoing_flag` in `09_aat_on_actions.txt`
                 // so Finland can subsequently take `FIN_cooperation_with_germany` and join the Continuation War!
@@ -2605,10 +2739,10 @@ fn exec_effect_one(
             }
         }
         EffectNode::AddThreat(v) => {
-            world.add_threat(*v / 100.0);
-            let cur = ctx.this_tag(world) as usize;
-            if cur < world.countries.len() && *v > 0.0 {
-                world.countries[cur].added_tension += *v;
+            let cur = ctx.this_tag(world);
+            world.add_threat_raw_from(cur, *v / 100.0);
+            if (cur as usize) < world.countries.len() && *v > 0.0 {
+                world.countries[cur as usize].added_tension += *v;
             }
         }
         EffectNode::Puppet(tr) => {
@@ -2954,7 +3088,7 @@ fn exec_effect_one(
                 let d_val = eval_num(db, world, ctx, *days).max(0.0).round() as u32;
                 let r_val = eval_num(db, world, ctx, *random_days).max(0.0);
                 let extra_rand = if r_val > 0.0 {
-                    (world.next_rand_f32() * r_val) as u32
+                    (world.next_rand_f32_for(target) * r_val) as u32
                 } else {
                     0
                 };
@@ -3202,6 +3336,7 @@ fn exec_effect_one(
                         world.countries[cur].techs.remove(&sym);
                     }
                 }
+                world.countries[cur].modifiers_dirty = true;
             }
         }
         EffectNode::AddDoctrineCostReduction { category, reduction, uses } => {
@@ -3210,8 +3345,59 @@ fn exec_effect_one(
                 world.countries[cur].doctrine_reductions.push((*category, *reduction, *uses));
             }
         }
-        EffectNode::AddBreakthroughProgress { .. } | EffectNode::AddMioFunds { .. } | EffectNode::AddMioSize { .. } => {
-            // Native M4.5 tech/MIO/special_projects will bind directly here!
+        EffectNode::AddBreakthroughProgress { spec, value } => {
+            let cur = ctx.this_tag(world) as usize;
+            if cur < world.countries.len() {
+                let sname = db.sym_name(*spec).to_ascii_lowercase();
+                let idx = match sname.as_str() {
+                    "specialization_naval" => 1,
+                    "specialization_air" => 2,
+                    "specialization_nuclear" => 3,
+                    _ => 0,
+                };
+                world.countries[cur].breakthrough_pts[idx] =
+                    (world.countries[cur].breakthrough_pts[idx] + *value).clamp(0.0, 10.0);
+            }
+        }
+        EffectNode::AddMioFunds { mio, amount } => {
+            let cur = ctx.this_tag(world) as usize;
+            if cur < world.countries.len() {
+                let mut leveled = false;
+                for am in &mut world.countries[cur].mios {
+                    if *mio == SYM_NONE || am.sym == *mio {
+                        am.funds = (am.funds + *amount).max(0.0);
+                        while am.funds >= 1000.0 && am.size < 10 {
+                            am.funds -= 1000.0;
+                            am.size += 1;
+                            leveled = true;
+                        }
+                        if *mio != SYM_NONE {
+                            break;
+                        }
+                    }
+                }
+                if leveled {
+                    world.countries[cur].modifiers_dirty = true;
+                }
+            }
+        }
+        EffectNode::AddMioSize { mio, amount } => {
+            let cur = ctx.this_tag(world) as usize;
+            if cur < world.countries.len() {
+                let mut changed = false;
+                for am in &mut world.countries[cur].mios {
+                    if *mio == SYM_NONE || am.sym == *mio {
+                        am.size = (am.size as i16 + *amount as i16).clamp(1, 10) as u8;
+                        changed = true;
+                        if *mio != SYM_NONE {
+                            break;
+                        }
+                    }
+                }
+                if changed {
+                    world.countries[cur].modifiers_dirty = true;
+                }
+            }
         }
         EffectNode::LoadOob(sym) => {
             let cur = ctx.this_tag(world);
@@ -3288,7 +3474,8 @@ fn exec_effect_one(
             if let Some(hi) = max { if *e > *hi { *e = *hi; } }
         }
         EffectNode::RandomizeTempVar { var, min, max } => {
-            let r = min + world.next_rand_f32() * (max - min);
+            let cur_t = ctx.this_tag(world);
+            let r = min + world.next_rand_f32_for(cur_t) * (max - min);
             ctx.temp_vars.insert(*var, r);
         }
         EffectNode::ClearEventTarget { name, global } => {
@@ -3303,6 +3490,7 @@ fn exec_effect_one(
             let cur = ctx.this_tag(world) as usize;
             if cur < world.countries.len() && *sym != SYM_NONE {
                 world.countries[cur].doctrines.insert(*sym);
+                world.countries[cur].modifiers_dirty = true;
             }
         }
         EffectNode::CreateCountryLeader(sym) => {
@@ -3325,6 +3513,7 @@ fn exec_effect_one(
             let cur = ctx.this_tag(world) as usize;
             if cur < world.countries.len() && *sp != SYM_NONE {
                 world.countries[cur].special_projects.insert(*sp);
+                world.countries[cur].modifiers_dirty = true;
             }
         }
         EffectNode::CreateDynamicCountry { original_tag, copy_tag, reserve, body } => {
@@ -3402,6 +3591,7 @@ fn exec_effect_one(
                 let ds = world.countries[src].doctrines.clone();
                 world.countries[cur].techs.extend(ts);
                 world.countries[cur].doctrines.extend(ds);
+                world.countries[cur].modifiers_dirty = true;
             }
         }
         EffectNode::SetPoliticalParty { ideo, popularity } => {
@@ -3418,10 +3608,11 @@ fn exec_effect_one(
             }
         }
         EffectNode::SetTempVarRandom { var, min, max } => {
+            let cur_t = ctx.this_tag(world);
             let lo = eval_num(db, world, ctx, *min);
             let hi = eval_num(db, world, ctx, *max);
             let (lo, hi) = if lo <= hi { (lo, hi) } else { (hi, lo) };
-            let r = lo + world.next_rand_f32() * (hi - lo);
+            let r = lo + world.next_rand_f32_for(cur_t) * (hi - lo);
             ctx.temp_vars.insert(*var, r);
         }
         EffectNode::AddLegitimacy(delta) => {
@@ -3514,7 +3705,7 @@ fn exec_iterate(
             if rem.is_empty() {
                 break;
             }
-            let pick = (world.next_rand_u64() as usize) % rem.len();
+            let pick = (world.next_rand_u64_for(cur_tag) as usize) % rem.len();
             let sc = rem.swap_remove(pick);
             ctx.stack.push(sc);
             exec_effects(db, world, ctx, body);
@@ -3628,8 +3819,12 @@ pub fn transfer_state_owner_ctrl(
     }
     if old_ctrl != new_ctrl {
         world.bridge_ops.push(SimBridgeOp::StateControllerChanged { state_idx: si, old_ctrl, new_ctrl });
-        // Fire `on_state_control_changed` (ROOT = new_ctrl, FROM = old_ctrl, FROM.FROM = state)
-        fire_on_action_state(db, world, "on_state_control_changed", new_ctrl, old_ctrl, si);
+        // Authentic HOI4 engine rule: `on_state_control_changed` fires on occupation control changes
+        // (`set_state_controller` / combat / capitulation) or when an occupied state leaves occupation (`old_ctrl != old_owner`),
+        // NOT on peaceful owned-state transfers (`transfer_state` / `annex_country` / releasing owned states like `SLO`!).
+        if old_owner == new_owner || old_ctrl != old_owner {
+            fire_on_action_state(db, world, "on_state_control_changed", new_ctrl, old_ctrl, si);
+        }
     }
     world.recompute_state_caches();
 }
@@ -3813,7 +4008,7 @@ pub fn declare_war(
             world.war_log.push((world.day, attacker, defender));
             world.bridge_ops.push(SimBridgeOp::WarDeclared { attacker, defender });
             let def_states = world.cached_tag_owned.get(defender as usize).copied().unwrap_or(1) as f32;
-            world.add_threat((0.015 + def_states * 0.002).clamp(0.015, 0.06));
+            world.add_threat_from(attacker, (0.032 + def_states * 0.0002).clamp(0.032, 0.050));
             fire_on_action(db, world, "on_declare_war", attacker, defender);
             fire_on_action(db, world, "on_war_relation_added", attacker, defender);
             fire_on_action(db, world, "on_war", attacker, defender);
@@ -3897,11 +4092,17 @@ pub fn declare_war(
             .any(|w| w.active && w.is_civil_war && (w.attackers.contains(&attacker) || w.defenders.contains(&defender) || w.attackers.contains(&defender)));
         if already_cw { 0.0 } else { 0.03 }
     } else {
+        // Authentic `EDO_defines.lua:87` `TENSION_CB_WAR = 4` (`~3.6-4.4%` post-scale for DEN/NOR/LUX/HOL/BEL/POL,
+        // matching golden `POL +4.34%, DEN +3.73%, NOR +3.81%, LUX +3.59%, HOL +4.26%, BEL +4.29%`!).
         let def_major = world.countries.get(defender as usize).map_or(false, |c| c.is_major);
         let def_states = world.cached_tag_owned.get(defender as usize).copied().unwrap_or(1) as f32;
-        if def_major { 0.14 } else { (0.035 + def_states * 0.003).clamp(0.035, 0.14) }
+        if def_major {
+            0.12
+        } else {
+            (0.056 + def_states * 0.0003).clamp(0.056, 0.075)
+        }
     };
-    world.add_threat(wt_delta);
+    world.add_threat_from(attacker, wt_delta);
 
     fire_on_action(db, world, "on_declare_war", attacker, defender);
     fire_on_action(db, world, "on_war_relation_added", attacker, defender);
@@ -3942,6 +4143,10 @@ pub fn join_existing_war(
         }
     }
     if let Some((is_att, opp_side)) = joined_side {
+        if is_att {
+            let is_maj = world.countries.get(joiner as usize).map_or(false, |c| c.is_major);
+            world.add_threat_from(joiner, if is_maj { 0.035 } else { 0.012 });
+        }
         // Exact HOI4 `JOINING_NAP_WAR_PENALTY = 0.20`: when two NAP partners enter opposing sides of a war
         // (e.g. GER->YUG pulling YUG into Allies against GER+ITA, breaking `('ITA','YUG')` NAP -> ITA stab 0.68 -> 0.48!),
         // break the NAP on both sides and subtract -0.20 stability from the offensive side!
@@ -4105,9 +4310,9 @@ pub fn fire_on_action(
                             .iter()
                             .filter_map(|(_, e)| e.filter(|&eid| db.events[eid as usize].trigger.len() == max_spec))
                             .collect();
-                        Some(spec_cands[(world.next_rand_u64() as usize) % spec_cands.len()])
+                        Some(spec_cands[(world.next_rand_u64_for(tid) as usize) % spec_cands.len()])
                     } else {
-                        let mut r = (world.next_rand_u64() as u32) % tot;
+                        let mut r = (world.next_rand_u64_for(tid) as u32) % tot;
                         let mut res = None;
                         for (w, opt_eid) in valid {
                             if r < w { res = opt_eid; break; }
@@ -4116,7 +4321,7 @@ pub fn fire_on_action(
                         res
                     }
                 } else {
-                    let mut r = (world.next_rand_u64() as u32) % tot;
+                    let mut r = (world.next_rand_u64_for(tid) as u32) % tot;
                     let mut res = None;
                     for (w, opt_eid) in valid {
                         if r < w { res = opt_eid; break; }
@@ -4132,7 +4337,7 @@ pub fn fire_on_action(
     }
 }
 
-fn fire_on_action_state(
+pub fn fire_on_action_state(
     db: &CompiledScriptDb,
     world: &mut ScriptWorld,
     hook: &str,
@@ -4218,14 +4423,14 @@ pub fn fire_event_now(
         if tied.len() <= 1 {
             tied.first().copied().unwrap_or(0)
         } else {
-            tied[(world.next_rand_u64() as usize) % tied.len()]
+            tied[(world.next_rand_u64_for(target) as usize) % tied.len()]
         }
     } else {
         let tot: f32 = legal.iter().map(|(_, w)| *w).sum();
         if tot <= 0.0 {
             legal[0].0
         } else {
-            let mut r = world.next_rand_f32() * tot;
+            let mut r = world.next_rand_f32_for(target) * tot;
             let mut pick = legal[0].0;
             for &(oi, w) in &legal {
                 if r <= w {
@@ -4302,7 +4507,8 @@ pub fn is_focus_selectable(
     if !f.allow_branch.is_empty() && !eval_triggers(db, world, &mut ctx, &f.allow_branch) {
         return false;
     }
-    if !f.available.is_empty() && !eval_triggers(db, world, &mut ctx, &f.available) {
+    let is_bypassable = !f.bypass.is_empty() && eval_triggers(db, world, &mut ctx, &f.bypass);
+    if !is_bypassable && !f.available.is_empty() && !eval_triggers(db, world, &mut ctx, &f.available) {
         return false;
     }
     true
@@ -4755,8 +4961,13 @@ pub fn tick_world_daily(db: &CompiledScriptDb, world: &mut ScriptWorld) {
             world.countries[ti].modifiers_dirty = true;
         }
 
-        // 3e. Native AI Focus / Law / Decision / Wargoal Selection for non-RL countries!
+        // 3e. Native Technologies, Doctrines, MIOs, & Special Projects Daily Progression!
         let is_rl = world.rl_tags.contains(&tid) && world.mode != HistoricalPolicyMode::StrictHistorical;
+        if !world.countries[ti].capitulated {
+            tick_tech_doctrines_sp_daily(db, world, tid, !is_rl);
+        }
+
+        // 3f. Native AI Focus / Law / Decision / Wargoal Selection for non-RL countries!
         if !is_rl {
             if world.countries[ti].active_focus.is_none() {
                 ai_pick_focus(db, world, tid);
@@ -4794,9 +5005,10 @@ pub fn tick_world_daily(db: &CompiledScriptDb, world: &mut ScriptWorld) {
     };
     let any_collapsing = act_snap.iter().any(|&tid| {
         let c = &world.countries[tid as usize];
-        c.exists && !c.capitulated && c.faction_id.is_none() && c.surrender_progress >= 0.55 && in_non_cw_war(world, tid)
+        c.exists && !c.capitulated && c.faction_id.is_none() && c.surrender_progress >= 0.70 && in_non_cw_war(world, tid)
     });
-    if world.day % 3 == 0 || any_collapsing {
+    let any_active_war = world.wars.iter().any(|w| w.active && !w.is_civil_war);
+    if (world.day % 3 == 0 && any_active_war) || any_collapsing {
         let mtths = world.mtth_event_ids.clone();
         for &eid in &mtths {
             let ev = &db.events[eid as usize];
@@ -4805,13 +5017,13 @@ pub fn tick_world_daily(db: &CompiledScriptDb, world: &mut ScriptWorld) {
             }
             for &tid in &act_snap {
                 let c_ref = &world.countries[tid as usize];
-                if !c_ref.exists || !world.is_at_war(tid) { continue; }
+                if !c_ref.exists { continue; }
                 let collapsing = world.mode == HistoricalPolicyMode::StrictHistorical
                     && ev.mtth_days <= 25.0
                     && c_ref.faction_id.is_none()
-                    && c_ref.surrender_progress >= 0.55
+                    && c_ref.surrender_progress >= 0.70
                     && in_non_cw_war(world, tid);
-                if world.day % 3 != 0 && !collapsing {
+                if (world.day % 3 != 0 || !any_active_war) && !collapsing {
                     continue;
                 }
                 let mut ctx = ExecCtx::for_country(tid, format!("mtth2:{}", ev.name));
@@ -4828,7 +5040,7 @@ pub fn tick_world_daily(db: &CompiledScriptDb, world: &mut ScriptWorld) {
                         let p1 = (1.0 / m_days.max(1.0)).clamp(0.0, 1.0);
                         1.0 - (1.0 - p1).powi(3)
                     };
-                    if prob >= 1.0 || world.next_rand_f32() < prob {
+                    if prob >= 1.0 || world.next_rand_f32_for(tid) < prob {
                         fire_event_now(db, world, eid, tid, tid);
                         if ev.fire_only_once {
                             break;
@@ -4889,7 +5101,7 @@ pub fn tick_world_daily(db: &CompiledScriptDb, world: &mut ScriptWorld) {
             }
             for &tid in &act_snap {
                 if !world.countries[tid as usize].exists { continue; }
-                if ev.mtth_days <= 30.0 && world.is_at_war(tid) { continue; }
+                if ev.mtth_days <= 30.0 && any_active_war { continue; }
                 let mut ctx = ExecCtx::for_country(tid, format!("mtth:{}", ev.name));
                 if eval_triggers(db, world, &mut ctx, &ev.trigger) {
                     let mut m_days = ev.mtth_days.max(1.0);
@@ -4907,7 +5119,7 @@ pub fn tick_world_daily(db: &CompiledScriptDb, world: &mut ScriptWorld) {
                         m_days = (m_days * 0.25).max(1.0);
                     }
                     let prob = (7.0 / m_days.max(1.0)).clamp(0.0, 1.0);
-                    if world.next_rand_f32() < prob {
+                    if world.next_rand_f32_for(tid) < prob {
                         fire_event_now(db, world, eid, tid, tid);
                         if ev.fire_only_once {
                             break;
@@ -5522,7 +5734,7 @@ fn ai_check_volunteers(db: &CompiledScriptDb, world: &mut ScriptWorld, tag: TagI
     for tgt in targets {
         world.countries[ti].volunteers_sent.insert(tgt, send_cnt);
         let wt_add = 0.0014 * send_cnt as f32;
-        world.add_threat(wt_add);
+        world.add_threat_from(tag, wt_add);
         world.countries[ti].added_tension += wt_add * 100.0;
     }
 }
@@ -5590,7 +5802,7 @@ fn ai_check_wargoals(db: &CompiledScriptDb, world: &mut ScriptWorld, tag: TagId)
             let stage_days = if world.is_at_war(tag) {
                 26
             } else if world.countries[ti].ruling_party == IDEO_COMMUNISM {
-                27
+                16
             } else {
                 0
             };
@@ -5793,4 +6005,606 @@ pub fn extract_legal_idea_candidates(
         }
     }
     (ids, feats)
+}
+
+// =================================================================================================
+// M4.5: Native HOI4 v1.20.1 Technologies, Doctrines, MIOs, & Special Projects Execution Engine!
+// =================================================================================================
+
+#[inline]
+pub fn current_year_float(date: GameDate) -> f32 {
+    date.year as f32 + (date.month.saturating_sub(1) as f32) / 12.0 + (date.day.saturating_sub(1) as f32) / 365.0
+}
+
+#[inline]
+pub fn effective_research_speed_bonus(c: &CountryRuntime) -> f32 {
+    let stab_b = (c.effective_stability() - 0.50).max(0.0) * 0.10;
+    (c.modifiers.research_speed_factor + stab_b).clamp(-0.30, 1.00)
+}
+
+pub fn is_tech_selectable(
+    db: &CompiledScriptDb,
+    world: &mut ScriptWorld,
+    tag: TagId,
+    tid: TechId,
+) -> bool {
+    let ti = tag as usize;
+    if ti >= world.countries.len() || (tid as usize) >= db.techs.len() {
+        return false;
+    }
+    let t = &db.techs[tid as usize];
+    if !t.researchable {
+        return false;
+    }
+    let c = &world.countries[ti];
+    if c.techs.contains(&t.sym) || c.active_research.iter().any(|&(id, _)| id == tid) {
+        return false;
+    }
+    // Symmetric XOR check against BOTH completed techs and currently active research!
+    for &xsym in &t.mutually_exclusive {
+        if c.techs.contains(&xsym) {
+            return false;
+        }
+        if c.active_research
+            .iter()
+            .any(|&(aid, _)| db.techs.get(aid as usize).map_or(false, |at| at.sym == xsym))
+        {
+            return false;
+        }
+    }
+    // Prerequisite AND-of-ORs check
+    for grp in &t.prereq_groups {
+        if !grp.is_empty() && !grp.iter().any(|ps| c.techs.contains(ps)) {
+            return false;
+        }
+    }
+    if !t.allow_branch.is_empty() || !t.allow.is_empty() {
+        let mut ctx = ExecCtx::for_country(tag, format!("tech_avail:{}", t.name));
+        if !t.allow_branch.is_empty() && !eval_triggers(db, world, &mut ctx, &t.allow_branch) {
+            return false;
+        }
+        if !t.allow.is_empty() && !eval_triggers(db, world, &mut ctx, &t.allow) {
+            return false;
+        }
+    }
+    true
+}
+
+pub fn try_select_tech(
+    db: &CompiledScriptDb,
+    world: &mut ScriptWorld,
+    tag: TagId,
+    tid: TechId,
+) -> bool {
+    let ti = tag as usize;
+    if ti >= world.countries.len() {
+        return false;
+    }
+    let cap = (world.countries[ti].research_slots as usize).clamp(1, 6);
+    if world.countries[ti].active_research.len() >= cap {
+        return false;
+    }
+    if !is_tech_selectable(db, world, tag, tid) {
+        return false;
+    }
+    world.countries[ti].active_research.push((tid, 0.0));
+    true
+}
+
+fn best_tech_bonus_for(c: &CountryRuntime, t: &CompiledTech) -> (Option<usize>, f32) {
+    let mut best_idx = None;
+    let mut best_b = 0.0f32;
+    for (idx, &(cat, bonus, uses)) in c.tech_bonuses.iter().enumerate() {
+        if uses == 0 {
+            continue;
+        }
+        if cat == t.sym || t.categories.contains(&cat) {
+            if bonus > best_b {
+                best_b = bonus;
+                best_idx = Some(idx);
+            }
+        }
+    }
+    (best_idx, best_b)
+}
+
+fn best_mio_research_bonus(db: &CompiledScriptDb, c: &CountryRuntime, t: &CompiledTech) -> f32 {
+    let mut best = 0.0f32;
+    for am in &c.mios {
+        if let Some(mdef) = db.mios.get(am.mio_id as usize) {
+            if mdef.research_categories.iter().any(|rc| t.categories.contains(rc)) {
+                if mdef.research_bonus > best {
+                    best = mdef.research_bonus;
+                }
+            }
+        }
+    }
+    best
+}
+
+pub fn is_doctrine_selectable(
+    db: &CompiledScriptDb,
+    world: &mut ScriptWorld,
+    tag: TagId,
+    did: DoctrineId,
+) -> bool {
+    let ti = tag as usize;
+    if ti >= world.countries.len() || (did as usize) >= db.doctrines.len() {
+        return false;
+    }
+    let d = &db.doctrines[did as usize];
+    let c = &world.countries[ti];
+    if c.doctrines.contains(&d.sym) {
+        return false;
+    }
+    // Check grand-doctrine exclusivity per folder & subdoctrine exclusivity per track!
+    for &dsym in &c.doctrines {
+        if let Some(&odid) = db.doctrine_sym_to_id.get(&dsym) {
+            let od = &db.doctrines[odid as usize];
+            if d.is_grand && od.is_grand && od.folder == d.folder {
+                return false;
+            }
+            if !d.is_grand && !od.is_grand && d.track != SYM_NONE && od.track == d.track {
+                return false;
+            }
+        }
+    }
+    // Subdoctrines require a Grand Doctrine in the same folder first (or land/air/sea base)
+    if !d.is_grand && d.folder <= 2 {
+        let has_grand = c.doctrines.iter().any(|dsym| {
+            db.doctrine_sym_to_id
+                .get(dsym)
+                .map_or(false, |&odid| db.doctrines[odid as usize].is_grand && db.doctrines[odid as usize].folder == d.folder)
+        });
+        if !has_grand {
+            return false;
+        }
+    }
+    let cost = effective_doctrine_xp_cost(c, d);
+    let xp = match d.xp_type {
+        0 => c.army_xp,
+        1 => c.air_xp,
+        _ => c.navy_xp,
+    };
+    if xp < cost {
+        return false;
+    }
+    if !d.available.is_empty() {
+        let mut ctx = ExecCtx::for_country(tag, format!("doc_avail:{}", d.name));
+        if !eval_triggers(db, world, &mut ctx, &d.available) {
+            return false;
+        }
+    }
+    true
+}
+
+#[inline]
+pub fn effective_doctrine_xp_cost(c: &CountryRuntime, d: &CompiledDoctrine) -> f32 {
+    let mod_fac = match d.xp_type {
+        0 => c.modifiers.land_doctrine_cost_factor,
+        1 => c.modifiers.air_doctrine_cost_factor,
+        _ => c.modifiers.naval_doctrine_cost_factor,
+    };
+    let mut red = 0.0f32;
+    for &(_, r, uses) in &c.doctrine_reductions {
+        if uses > 0 && r > red {
+            red = r;
+        }
+    }
+    (d.xp_cost * (1.0 + mod_fac - red).clamp(0.25, 2.5)).clamp(25.0, 250.0)
+}
+
+pub fn try_select_doctrine(
+    db: &CompiledScriptDb,
+    world: &mut ScriptWorld,
+    tag: TagId,
+    did: DoctrineId,
+) -> bool {
+    if !is_doctrine_selectable(db, world, tag, did) {
+        return false;
+    }
+    let ti = tag as usize;
+    let d = &db.doctrines[did as usize];
+    let cost = effective_doctrine_xp_cost(&world.countries[ti], d);
+    match d.xp_type {
+        0 => world.countries[ti].army_xp = (world.countries[ti].army_xp - cost).max(0.0),
+        1 => world.countries[ti].air_xp = (world.countries[ti].air_xp - cost).max(0.0),
+        _ => world.countries[ti].navy_xp = (world.countries[ti].navy_xp - cost).max(0.0),
+    }
+    if let Some(pos) = world.countries[ti].doctrine_reductions.iter().position(|&(_, _, u)| u > 0) {
+        world.countries[ti].doctrine_reductions[pos].2 -= 1;
+        world.countries[ti].doctrine_reductions.retain(|&(_, _, u)| u > 0);
+    }
+    world.countries[ti].doctrines.insert(d.sym);
+    if !d.effect.is_empty() {
+        let mut ctx = ExecCtx::for_country(tag, format!("doc_eff:{}", d.name));
+        exec_effects(db, world, &mut ctx, &d.effect);
+    }
+    world.countries[ti].modifiers_dirty = true;
+    true
+}
+
+pub fn is_special_project_selectable(
+    db: &CompiledScriptDb,
+    world: &mut ScriptWorld,
+    tag: TagId,
+    spid: SpId,
+) -> bool {
+    let ti = tag as usize;
+    if ti >= world.countries.len() || (spid as usize) >= db.special_projects.len() {
+        return false;
+    }
+    let sp = &db.special_projects[spid as usize];
+    let c = &world.countries[ti];
+    if c.active_special_project.is_some() || c.special_projects.contains(&sp.sym) {
+        return false;
+    }
+    if c.breakthrough_pts[sp.spec.min(3) as usize] < sp.breakthrough_cost {
+        return false;
+    }
+    // Authentic HOI4 Gotterdammerung facility gating: nuclear projects require nuclear_facility (1942+)
+    // and non-majors do not start late-war wonder-weapon projects unless explicitly granted breakthrough!
+    if sp.spec == 3 && world.date.year < 1942 && c.breakthrough_pts[3] < 2.5 {
+        return false;
+    }
+    let mut ctx = ExecCtx::for_country_from(tag, tag, format!("sp_avail:{}", sp.name));
+    if !sp.allowed.is_empty() && !eval_triggers(db, world, &mut ctx, &sp.allowed) {
+        return false;
+    }
+    if !sp.visible.is_empty() && !eval_triggers(db, world, &mut ctx, &sp.visible) {
+        return false;
+    }
+    if !sp.available.is_empty() && !eval_triggers(db, world, &mut ctx, &sp.available) {
+        return false;
+    }
+    true
+}
+
+pub fn try_start_special_project(
+    db: &CompiledScriptDb,
+    world: &mut ScriptWorld,
+    tag: TagId,
+    spid: SpId,
+) -> bool {
+    if !is_special_project_selectable(db, world, tag, spid) {
+        return false;
+    }
+    let ti = tag as usize;
+    let sp = &db.special_projects[spid as usize];
+    world.countries[ti].breakthrough_pts[sp.spec.min(3) as usize] -= sp.breakthrough_cost;
+    world.countries[ti].active_special_project = Some((spid, 0.0));
+    true
+}
+
+fn tick_tech_doctrines_sp_daily(
+    db: &CompiledScriptDb,
+    world: &mut ScriptWorld,
+    tag: TagId,
+    auto_ai: bool,
+) {
+    let ti = tag as usize;
+    let cur_year = current_year_float(world.date);
+    let rspd = effective_research_speed_bonus(&world.countries[ti]);
+    let at_war = world.is_at_war(tag);
+
+    // 1. Advance active research slots + accumulate breakthrough points from active research specializations!
+    let mut completed_techs: Vec<TechId> = Vec::new();
+    let mut spec_hits = [false; 4];
+    let mut active_snap = std::mem::take(&mut world.countries[ti].active_research);
+    for (tid, prog) in &mut active_snap {
+        let Some(t) = db.techs.get(*tid as usize) else { continue };
+        let ahead = (t.start_year as f32 - cur_year).max(0.0);
+        let aot_div = 1.0 + ahead * 2.0;
+        let (_, bonus) = best_tech_bonus_for(&world.countries[ti], t);
+        let mio_b = best_mio_research_bonus(db, &world.countries[ti], t);
+        let eff_speed = (1.0 + rspd + bonus + mio_b).max(0.25);
+        // Exact HOI4 `00_defines.lua`: `BASE_TECH_COST = 110`!
+        let cost_days = (t.research_cost * 110.0).max(35.0);
+        *prog += (eff_speed / aot_div) / cost_days;
+        for &sp_i in &t.specializations {
+            if (sp_i as usize) < 4 {
+                spec_hits[sp_i as usize] = true;
+            }
+        }
+        if *prog >= 1.0 {
+            completed_techs.push(*tid);
+        }
+    }
+    active_snap.retain(|(tid, _)| !completed_techs.contains(tid));
+    world.countries[ti].active_research = active_snap;
+
+    // Authentic Gotterdammerung Breakthrough accumulation: only majors with active matching-spec research
+    // after facilities come online (1939+ for land/naval/air, 1942+ for nuclear) accumulate passive breakthrough!
+    let is_major = world.countries[ti].is_major;
+    if is_major && world.date.year >= 1939 {
+        let bt_rate = 0.0028 * (1.0 + rspd.max(-0.5));
+        for s in 0..4 {
+            if spec_hits[s] && (s != 3 || world.date.year >= 1942) {
+                world.countries[ti].breakthrough_pts[s] =
+                    (world.countries[ti].breakthrough_pts[s] + bt_rate).min(5.0);
+            }
+        }
+    }
+
+    // Passive MIO funds from active industrial production (`+1.5/day` at war, `+0.5/day` at peace -> organic size growth!)
+    let mio_gain = if at_war { 1.5 } else { 0.5 };
+    let mut mio_leveled = false;
+    for am in &mut world.countries[ti].mios {
+        am.funds += mio_gain;
+        if am.funds >= 1000.0 && am.size < 10 {
+            am.funds -= 1000.0;
+            am.size += 1;
+            mio_leveled = true;
+        }
+    }
+    if mio_leveled {
+        world.countries[ti].modifiers_dirty = true;
+    }
+
+    // Apply completed techs: insert symbol, consume tech bonus use, run `on_research_complete`, emit retention drop!
+    for tid in completed_techs {
+        let t = &db.techs[tid as usize];
+        world.countries[ti].techs.insert(t.sym);
+        if let (Some(bidx), _) = best_tech_bonus_for(&world.countries[ti], t) {
+            world.countries[ti].tech_bonuses[bidx].2 = world.countries[ti].tech_bonuses[bidx].2.saturating_sub(1);
+            world.countries[ti].tech_bonuses.retain(|&(_, _, u)| u > 0);
+        }
+        if t.prod_line >= 0 {
+            world.bridge_ops.push(SimBridgeOp::TechCompleted {
+                tag,
+                prod_line: t.prod_line as u8,
+            });
+        }
+        if !t.on_research_complete.is_empty() {
+            let mut ctx = ExecCtx::for_country(tag, format!("tech_done:{}", t.name));
+            exec_effects(db, world, &mut ctx, &t.on_research_complete);
+        }
+        world.countries[ti].modifiers_dirty = true;
+    }
+
+    // 2. Advance active Special Project!
+    if let Some((spid, mut prog_days)) = world.countries[ti].active_special_project {
+        let sp = &db.special_projects[spid as usize];
+        prog_days += 1.0 + rspd.max(0.0) * 0.5;
+        if prog_days >= sp.prototype_days {
+            world.countries[ti].active_special_project = None;
+            world.countries[ti].special_projects.insert(sp.sym);
+            if !sp.country_effects.is_empty() {
+                let mut ctx = ExecCtx::for_country_from(tag, tag, format!("sp_done:{}", sp.name));
+                exec_effects(db, world, &mut ctx, &sp.country_effects);
+            }
+            world.countries[ti].modifiers_dirty = true;
+        } else {
+            world.countries[ti].active_special_project = Some((spid, prog_days));
+        }
+    }
+
+    if !auto_ai {
+        return;
+    }
+
+    // 3. Autonomous AI Tech Selection (runs ONLY when a slot is free — deterministic argmax on compiled `ai_will_do`,
+    //    exact HOI4 `00_defines.lua` weights + upcoming `ai_national_focuses` `has_tech` prereq boost!)
+    let cap = (world.countries[ti].research_slots as usize).clamp(1, 6);
+    if world.countries[ti].active_research.len() < cap {
+        // Collect upcoming `has_tech` needs from this country's active `ai_national_focuses` plan (next 12 uncompleted!)
+        let mut focus_needed_techs: Vec<SymId> = Vec::new();
+        let mut plan_res_weights: Vec<(SymId, f32)> = Vec::new();
+        if let Some(pid) = world.countries[ti].ai_plan_id {
+            let plan = &db.ai_plans[pid as usize];
+            plan_res_weights = plan.research.clone();
+            let mut scanned = 0usize;
+            for &fsym in &plan.ai_national_focuses {
+                if world.countries[ti].completed_focuses.contains(&fsym) {
+                    continue;
+                }
+                if let Some(&fid) = db.focus_sym_to_id.get(&fsym) {
+                    fn collect_has_tech(nodes: &[TriggerNode], out: &mut Vec<SymId>) {
+                        for n in nodes {
+                            match n {
+                                TriggerNode::HasTech(sym) => {
+                                    if !out.contains(sym) {
+                                        out.push(*sym);
+                                    }
+                                }
+                                TriggerNode::And(v) | TriggerNode::Or(v) => collect_has_tech(v, out),
+                                TriggerNode::If { then_body, else_body, .. } => {
+                                    collect_has_tech(then_body, out);
+                                    collect_has_tech(else_body, out);
+                                }
+                                _ => {}
+                            }
+                        }
+                    }
+                    collect_has_tech(&db.focuses[fid as usize].available, &mut focus_needed_techs);
+                }
+                scanned += 1;
+                if scanned >= 12 {
+                    break;
+                }
+            }
+            // Also include immediate prerequisite techs of any focus-needed tech (e.g. `electronic_mechanical_engineering` -> `radio`!)
+            let base_needs = focus_needed_techs.clone();
+            for nsym in base_needs {
+                if let Some(&ntid) = db.tech_sym_to_id.get(&nsym) {
+                    for grp in &db.techs[ntid as usize].prereq_groups {
+                        for &psym in grp {
+                            if !focus_needed_techs.contains(&psym) {
+                                focus_needed_techs.push(psym);
+                            }
+                        }
+                    }
+                }
+            }
+        }
+        while world.countries[ti].active_research.len() < cap {
+            let dock_cnt = world.cached_tag_dock.get(ti).copied().unwrap_or(0);
+            let mut best: Option<(f32, TechId)> = None;
+            for tid in 0..db.techs.len() as TechId {
+                if !is_tech_selectable(db, world, tag, tid) {
+                    continue;
+                }
+                let t = &db.techs[tid as usize];
+                let mut ctx = ExecCtx::for_country(tag, format!("ai_tech:{}", t.name));
+                let base_w = eval_weight(db, world, &mut ctx, &t.ai_will_do);
+                if base_w <= 0.001 {
+                    continue;
+                }
+                let ahead = (t.start_year as f32 - cur_year).max(0.0);
+                let behind = (cur_year - t.start_year as f32).max(0.0);
+                let aot_mult = if ahead <= 0.0 {
+                    1.0 + behind * 0.20
+                } else if ahead <= 0.5 {
+                    0.4
+                } else {
+                    0.01 / (1.0 + ahead * ahead * 4.0)
+                };
+                let (_, tbonus) = best_tech_bonus_for(&world.countries[ti], t);
+                let mut plan_mult = 1.0f32;
+                for &(rcat, rw) in &plan_res_weights {
+                    if t.categories.contains(&rcat) {
+                        plan_mult += (rw * 0.01).clamp(-0.5, 1.5);
+                    }
+                }
+                let focus_need_mult = if focus_needed_techs.contains(&t.sym) { 15.0 } else { 1.0 };
+                let dock_mult = if t.folder_kind == 5 && dock_cnt <= 0 { 0.05 } else { 1.0 };
+                let score = base_w * aot_mult * (1.0 + tbonus * 5.0) * plan_mult * focus_need_mult * dock_mult;
+                if best.map_or(true, |(bs, _)| score > bs) {
+                    best = Some((score, tid));
+                }
+            }
+            if let Some((_, tid)) = best {
+                world.countries[ti].active_research.push((tid, 0.0));
+            } else {
+                break;
+            }
+        }
+    }
+
+    // 4. Autonomous AI Doctrine Selection (weekly check when country has >= 50 XP!)
+    if world.day % 7 == (ti as u32 % 7) {
+        let has_xp = world.countries[ti].army_xp >= 50.0
+            || world.countries[ti].air_xp >= 50.0
+            || world.countries[ti].navy_xp >= 50.0;
+        if has_xp {
+            let mut best_doc: Option<(f32, DoctrineId)> = None;
+            for did in 0..db.doctrines.len() as DoctrineId {
+                if !is_doctrine_selectable(db, world, tag, did) {
+                    continue;
+                }
+                let d = &db.doctrines[did as usize];
+                let mut ctx = ExecCtx::for_country(tag, format!("ai_doc:{}", d.name));
+                let w = eval_weight(db, world, &mut ctx, &d.ai_will_do);
+                if w > 0.001 && best_doc.map_or(true, |(bs, _)| w > bs) {
+                    best_doc = Some((w, did));
+                }
+            }
+            if let Some((_, did)) = best_doc {
+                let _ = try_select_doctrine(db, world, tag, did);
+            }
+        }
+
+        // 5. Autonomous AI Special Project Selection (when idle & >= 1 breakthrough pt!)
+        if world.countries[ti].active_special_project.is_none()
+            && world.countries[ti].breakthrough_pts.iter().any(|&p| p >= 1.0)
+        {
+            let mut best_sp: Option<(f32, SpId)> = None;
+            for spid in 0..db.special_projects.len() as SpId {
+                if !is_special_project_selectable(db, world, tag, spid) {
+                    continue;
+                }
+                let sp = &db.special_projects[spid as usize];
+                let mut ctx = ExecCtx::for_country_from(tag, tag, format!("ai_sp:{}", sp.name));
+                let w = eval_weight(db, world, &mut ctx, &sp.ai_will_do);
+                if w > 0.001 && best_sp.map_or(true, |(bs, _)| w > bs) {
+                    best_sp = Some((w, spid));
+                }
+            }
+            if let Some((_, spid)) = best_sp {
+                let _ = try_start_special_project(db, world, tag, spid);
+            }
+        }
+    }
+}
+
+/// Extract dynamic legal Technology candidates + `[K, 32]` IR features + compiled `ai_will_do` teacher hint for M5 Pointer RL!
+pub fn extract_legal_tech_candidates(
+    db: &CompiledScriptDb,
+    world: &mut ScriptWorld,
+    tag: TagId,
+    max_k: usize,
+) -> (Vec<TechId>, Vec<[f32; 32]>, Option<usize>) {
+    let ti = tag as usize;
+    if ti >= world.countries.len() {
+        return (Vec::new(), Vec::new(), None);
+    }
+    let cap = (world.countries[ti].research_slots as usize).clamp(1, 6);
+    if world.countries[ti].active_research.len() >= cap {
+        return (Vec::new(), Vec::new(), None);
+    }
+    let cur_year = current_year_float(world.date);
+    let dock_cnt = world.cached_tag_dock.get(ti).copied().unwrap_or(0);
+    let mut scored: Vec<(f32, TechId)> = Vec::new();
+    for tid in 0..db.techs.len() as TechId {
+        if !is_tech_selectable(db, world, tag, tid) {
+            continue;
+        }
+        let t = &db.techs[tid as usize];
+        let mut ctx = ExecCtx::for_country(tag, format!("tech_cand:{}", t.name));
+        let base_w = eval_weight(db, world, &mut ctx, &t.ai_will_do).max(0.01);
+        let ahead = (t.start_year as f32 - cur_year).max(0.0);
+        let aot_mult = if ahead <= 0.0 {
+            1.0
+        } else if ahead <= 0.5 {
+            0.5
+        } else {
+            0.02 / (1.0 + ahead * ahead * 4.0)
+        };
+        let (_, tbonus) = best_tech_bonus_for(&world.countries[ti], t);
+        let dock_mult = if t.folder_kind == 5 && dock_cnt <= 0 { 0.05 } else { 1.0 };
+        scored.push((base_w * aot_mult * (1.0 + tbonus * 2.0) * dock_mult, tid));
+    }
+    scored.sort_by(|a, b| b.0.total_cmp(&a.0).then_with(|| a.1.cmp(&b.1)));
+    scored.truncate(max_k);
+    let teacher = if scored.is_empty() { None } else { Some(0) };
+    let mut ids = Vec::with_capacity(scored.len());
+    let mut feats = Vec::with_capacity(scored.len());
+    for (_, tid) in scored {
+        ids.push(tid);
+        feats.push(db.techs[tid as usize].ir_feat);
+    }
+    (ids, feats, teacher)
+}
+
+/// Extract dynamic legal Doctrine candidates + `[K, 32]` IR features + compiled `ai_will_do` teacher hint for M5 Pointer RL!
+pub fn extract_legal_doctrine_candidates(
+    db: &CompiledScriptDb,
+    world: &mut ScriptWorld,
+    tag: TagId,
+    max_k: usize,
+) -> (Vec<DoctrineId>, Vec<[f32; 32]>, Option<usize>) {
+    let ti = tag as usize;
+    if ti >= world.countries.len() {
+        return (Vec::new(), Vec::new(), None);
+    }
+    let mut scored: Vec<(f32, DoctrineId)> = Vec::new();
+    for did in 0..db.doctrines.len() as DoctrineId {
+        if !is_doctrine_selectable(db, world, tag, did) {
+            continue;
+        }
+        let d = &db.doctrines[did as usize];
+        let mut ctx = ExecCtx::for_country(tag, format!("doc_cand:{}", d.name));
+        let w = eval_weight(db, world, &mut ctx, &d.ai_will_do).max(0.01);
+        scored.push((w, did));
+    }
+    scored.sort_by(|a, b| b.0.total_cmp(&a.0).then_with(|| a.1.cmp(&b.1)));
+    scored.truncate(max_k);
+    let teacher = if scored.is_empty() { None } else { Some(0) };
+    let mut ids = Vec::with_capacity(scored.len());
+    let mut feats = Vec::with_capacity(scored.len());
+    for (_, did) in scored {
+        ids.push(did);
+        feats.push(db.doctrines[did as usize].ir_feat);
+    }
+    (ids, feats, teacher)
 }

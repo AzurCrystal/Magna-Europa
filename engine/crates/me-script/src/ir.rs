@@ -23,6 +23,10 @@ pub type SEffId = u16;
 pub type BopId = u16;
 pub type AutonomyId = u16;
 pub type AiPlanId = u16;
+pub type TechId = u16;
+pub type DoctrineId = u16;
+pub type MioId = u16;
+pub type SpId = u16;
 
 pub const TAG_NONE: TagId = u16::MAX;
 pub const SYM_NONE: SymId = u32::MAX;
@@ -424,7 +428,7 @@ pub enum TriggerNode {
     IsPowerBalanceInRange { id: SymId, range: SymId },
     StrengthRatio { tag: TagRef, op: Op, val: NumExpr },
     IcRatio { tag: TagRef, op: Op, val: f32 },
-    HasEquipment { eq: SymId, op: Op, val: f32 },
+    HasEquipment { eq: SymId, op: Op, val: NumExpr },
     FreeBuildingSlots { building: BuildingKind, op: Op, val: f32 },
     StateBuildingLevel { building: BuildingKind, op: Op, val: f32 },
     StateCompliance(Op, f32),
@@ -485,6 +489,10 @@ pub enum TriggerNode {
     HasCompletedGoal(SymId),
     HasResourcesInCollection { resource: u8, op: Op, amount: f32 },
     GivesMilitaryAccessTo(TagRef),
+    CanResearch(SymId),
+    ConvoyThreat(Op, f32),
+    EnergyRatio(Op, f32),
+    EstimatedIntelMaxArmor(Op, f32),
     CosmeticTrue,
     Unimplemented(SymId),
 }
@@ -915,6 +923,7 @@ pub struct CompiledAiPlan {
     pub ai_national_focuses: Vec<SymId>,
     pub focus_factors: Vec<(SymId, f32)>,
     pub ideas: Vec<(SymId, f32)>,
+    pub research: Vec<(SymId, f32)>,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -1083,6 +1092,99 @@ pub struct CompiledFactionGoal {
     pub complete_effect: Vec<EffectNode>,
 }
 
+/// Native compiled HOI4 v1.20.1 Technology (`common/technologies/*.txt`).
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct CompiledTech {
+    pub id: TechId,
+    pub sym: SymId,
+    pub name: String,
+    pub research_cost: f32,
+    pub start_year: u16,
+    pub researchable: bool,
+    /// `0=industry, 1=electronics, 2=infantry/art/support, 3=armor, 4=air, 5=naval, 6=other`
+    pub folder_kind: u8,
+    /// Production line index `0..7` upgraded on completion (for retention drop), or `-1`.
+    pub prod_line: i8,
+    /// AND across outer groups, OR within each inner group (inverted from `path = { leads_to_tech }` + `dependencies`).
+    pub prereq_groups: Vec<Vec<SymId>>,
+    /// Symmetric `XOR = { ... }` exclusions (e.g. `concentrated_industry` <-> `dispersed_industry`).
+    pub mutually_exclusive: Vec<SymId>,
+    pub categories: Vec<SymId>,
+    /// `0=land, 1=naval, 2=air, 3=nuclear` breakthrough specializations.
+    pub specializations: Vec<u8>,
+    pub allow: Vec<TriggerNode>,
+    pub allow_branch: Vec<TriggerNode>,
+    pub modifier: Vec<ModEntry>,
+    /// Derived combat/air/intel bonuses from subunit blocks & unlocked equipment tiers:
+    /// `[0]=soft, [1]=hard, [2]=def, [3]=bt, [4]=armor, [5]=pierce, [6]=fighter, [7]=cas, [8]=aa_mit, [9]=radar_intel`.
+    pub combat_bonuses: [f32; 10],
+    pub synth_oil_add: f32,
+    pub synth_rubber_add: f32,
+    pub on_research_complete: Vec<EffectNode>,
+    pub ai_will_do: WeightIr,
+    pub ir_feat: [f32; 32],
+}
+
+/// Native compiled HOI4 v1.20.1 Grand Doctrine or Subdoctrine (`common/doctrines/**/*.txt`).
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct CompiledDoctrine {
+    pub id: DoctrineId,
+    pub sym: SymId,
+    pub name: String,
+    pub is_grand: bool,
+    /// `0=land, 1=air, 2=sea, 3=special_forces`
+    pub folder: u8,
+    pub track: SymId,
+    pub xp_cost: f32,
+    /// `0=army, 1=air, 2=navy`
+    pub xp_type: u8,
+    pub available: Vec<TriggerNode>,
+    pub modifier: Vec<ModEntry>,
+    pub combat_bonuses: [f32; 10],
+    pub effect: Vec<EffectNode>,
+    pub ai_will_do: WeightIr,
+    pub ir_feat: [f32; 32],
+}
+
+/// Native compiled HOI4 v1.20.1 Military Industrial Organization (`common/military_industrial_organization/organizations/*.txt`).
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct CompiledMio {
+    pub id: MioId,
+    pub sym: SymId,
+    pub name: String,
+    /// `0=tank, 1=infantry/materiel, 2=air, 3=naval`
+    pub equip_class: u8,
+    pub allowed: Vec<TriggerNode>,
+    pub visible: Vec<TriggerNode>,
+    pub available: Vec<TriggerNode>,
+    pub research_categories: Vec<SymId>,
+    pub research_bonus: f32,
+    pub prod_cap_per_size: f32,
+    pub stat_bonus_per_size: f32,
+    pub cost_bonus_per_size: f32,
+}
+
+/// Native compiled HOI4 v1.20.1 Special Project (`common/special_projects/projects/*.txt`).
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct CompiledSpecialProject {
+    pub id: SpId,
+    pub sym: SymId,
+    pub name: String,
+    /// `0=land, 1=naval, 2=air, 3=nuclear`
+    pub spec: u8,
+    pub breakthrough_cost: f32,
+    pub prototype_days: f32,
+    pub allowed: Vec<TriggerNode>,
+    pub visible: Vec<TriggerNode>,
+    pub available: Vec<TriggerNode>,
+    pub ai_will_do: WeightIr,
+    pub country_effects: Vec<EffectNode>,
+    pub bonus_radar: f32,
+    pub bonus_land: f32,
+    pub bonus_air: f32,
+    pub bonus_sub: f32,
+}
+
 /// Complete compiled database of ALL HOI4 v1.20.1 + `mods/Magna-Europa/` scripts!
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct CompiledScriptDb {
@@ -1122,6 +1224,14 @@ pub struct CompiledScriptDb {
     pub enabled_dlcs: Vec<SymId>,
     pub faction_goals: Vec<CompiledFactionGoal>,
     pub faction_template_goals: HashMap<SymId, Vec<SymId>>,
+    pub techs: Vec<CompiledTech>,
+    pub tech_sym_to_id: HashMap<SymId, TechId>,
+    pub doctrines: Vec<CompiledDoctrine>,
+    pub doctrine_sym_to_id: HashMap<SymId, DoctrineId>,
+    pub mios: Vec<CompiledMio>,
+    pub mio_sym_to_id: HashMap<SymId, MioId>,
+    pub special_projects: Vec<CompiledSpecialProject>,
+    pub sp_sym_to_id: HashMap<SymId, SpId>,
 }
 
 impl CompiledScriptDb {

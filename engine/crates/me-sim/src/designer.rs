@@ -2,7 +2,8 @@
 //! Dynamic 5x5+5 Division Designer (14 Battalions + 8 Support Companies + Exact Terrain/River/Fort Modifiers
 //! + Exact `0.4*max + 0.6*avg` Armor/Piercing), and Per-Division Real Equipment & Manpower Inventory.
 
-use crate::grand_systems::TechResearchState;
+use crate::grand_systems;
+use me_script::CompiledScriptDb;
 use me_core::*;
 use me_script::world::CountryRuntime;
 
@@ -249,11 +250,10 @@ impl StickyProductionState {
         line_idx: u8,
         equip_type: u8,
         latest_tier: u8,
-        tech: &TechResearchState,
         c: &CountryRuntime,
     ) -> bool {
         let eq = (equip_type as usize).min(NUM_STICKY_EQUIP - 1);
-        let eff_base = tech.prod_eff_base(c);
+        let eff_base = grand_systems::prod_eff_base(c);
         if line_idx == 255 {
             if let Some(slot) = self.lines.iter().position(|l| !l.active) {
                 self.lines[slot] = StickyLine {
@@ -281,12 +281,12 @@ impl StickyProductionState {
             }
             // Exact HOI4 parent->child chassis upgrade retention (`0.30` base + Dispersed retention bonus!)
             let base_ret = if latest_tier == l.tech_tier + 1 { 0.70 } else { 0.30 };
-            let ret = (base_ret + tech.prod_eff_retention(c)).clamp(0.20, 0.95);
+            let ret = (base_ret + grand_systems::prod_eff_retention(c)).clamp(0.20, 0.95);
             l.efficiency = (l.efficiency * ret).max(eff_base);
             l.tech_tier = latest_tier;
         } else {
             // Switching line to a different equipment class: exact HOI4 `0.20` base retention (+ Dispersed)!
-            let ret = (0.20 + tech.prod_eff_retention(c) * 0.5).clamp(0.10, 0.65);
+            let ret = (0.20 + grand_systems::prod_eff_retention(c) * 0.5).clamp(0.10, 0.65);
             l.equip_type = eq as u8;
             l.tech_tier = latest_tier;
             l.efficiency = (l.efficiency * ret).max(eff_base);
@@ -315,10 +315,10 @@ impl StickyProductionState {
         &mut self,
         base_mil_ic: f32,
         res_sat: &[f32; 5],
-        tech: &TechResearchState,
+        db: &CompiledScriptDb,
         c: &CountryRuntime,
     ) {
-        self.tick_daily_with_mio(base_mil_ic, res_sat, tech, c, 0.0, 0.0);
+        self.tick_daily_with_mio(base_mil_ic, res_sat, db, c, 0.0, 0.0);
     }
 
     /// M2 Sticky daily tick with live MIO factory output & efficiency cap bonuses!
@@ -326,13 +326,14 @@ impl StickyProductionState {
         &mut self,
         base_mil_ic: f32,
         res_sat: &[f32; 5],
-        tech: &TechResearchState,
+        db: &CompiledScriptDb,
         c: &CountryRuntime,
         mio_out_bonus: f32,
         mio_cap_bonus: f32,
     ) {
-        let eff_cap = (tech.prod_eff_cap(c) + mio_cap_bonus).min(1.25);
-        let growth_mult = (if tech.has_tech(3) { 1.10 } else { 1.0 }) * (1.0 + c.modifiers.prod_eff_gain).max(0.25);
+        let eff_cap = (grand_systems::prod_eff_cap(c) + mio_cap_bonus).min(1.25);
+        let has_asm = c.has_tech_name(db, "assembly_line_production");
+        let growth_mult = (if has_asm { 1.10 } else { 1.0 }) * (1.0 + c.modifiers.prod_eff_gain).max(0.25);
         let out_mult = (1.0 + mio_out_bonus).max(0.5);
         let mut tot_daily = 0.0f32;
         for l in &mut self.lines {
@@ -872,7 +873,7 @@ impl DivisionDesignerState {
     /// Apply an explicit Army-XP-gated mutation to a template (`5 XP` per battalion, `10 XP` per support).
     pub fn try_mutate(
         &mut self,
-        tech: &TechResearchState,
+        db: &CompiledScriptDb,
         c: &mut CountryRuntime,
         slot: u8,
         op_kind: u8,
@@ -896,11 +897,11 @@ impl DivisionDesignerState {
             0 => {
                 let bi = param_id as usize;
                 if bi < NUM_BATTALION_TYPES && t.total_battalions() < 25 && t.combat_width + BATTALIONS[bi].width <= 45.0 {
-                    // Check tech gate for Mech (27), Medium Tank (35), Heavy Tank (37)
+                    // Check native Clausewitz tech gates for Mech / Medium Tank / Heavy Tank!
                     let tech_ok = match bi {
-                        4 => tech.has_tech(27),
-                        9 | 11 | 12 => tech.has_tech(35),
-                        10 => tech.has_tech(37),
+                        4 => c.has_tech_name(db, "mechanised_infantry"),
+                        9 | 11 | 12 => c.has_tech_name(db, "basic_medium_tank_chassis") || c.has_tech_name(db, "gwtank_chassis"),
+                        10 => c.has_tech_name(db, "basic_heavy_tank_chassis") || c.has_tech_name(db, "improved_heavy_tank_chassis"),
                         _ => true,
                     };
                     if tech_ok {

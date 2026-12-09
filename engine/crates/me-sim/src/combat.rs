@@ -132,8 +132,9 @@ pub fn resolve_combats_hour(state: &mut SimState) {
     let mut slot_fuel_mod = vec![1.0f32; n_slots];
     for s in 0..n_slots {
         let tid = state.slot_to_tag[s];
-        slot_mods[s] = state.tech[s].derived_combat_mods(&state.script.countries[tid as usize]);
-        slot_sp_cbt[s] = state.special_proj[s].derived_bonus_mults().1;
+        let c = &state.script.countries[tid as usize];
+        slot_mods[s] = crate::grand_systems::derived_combat_mods(c);
+        slot_sp_cbt[s] = c.sp_bonus_mults(&state.script_db).1;
         slot_fuel_mod[s] = 0.35 + 0.65 * state.economy[s].fuel_ratio;
     }
 

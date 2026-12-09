@@ -18,7 +18,6 @@ pub mod economy;
 pub mod equipment_designer;
 pub mod fog;
 pub mod grand_systems;
-pub mod major_mechanics;
 pub mod naval;
 pub mod occupation;
 pub mod supply;
@@ -35,8 +34,6 @@ use designer::{DivisionDesignerState, DivisionEquipState, StickyProductionState}
 use economy::{tick_daily_economy, EconomyState};
 use equipment_designer::EquipmentDesignerState;
 use fog::FogTracker;
-use grand_systems::TechResearchState;
-use major_mechanics::SpecialProjectsState;
 use me_core::protocol::*;
 use me_core::*;
 use me_script::ir::CompiledScriptDb;
@@ -139,8 +136,6 @@ pub struct SimState {
     pub country_slot: Vec<u16>,
     pub slot_to_tag: Vec<TagId>,
     pub economy: Vec<EconomyState>,
-    pub tech: Vec<TechResearchState>,
-    pub special_proj: Vec<SpecialProjectsState>,
     pub sticky_prod: Vec<StickyProductionState>,
     pub designer: Vec<DivisionDesignerState>,
     pub command: Vec<CommandChainState>,
@@ -325,8 +320,6 @@ impl SimState {
             country_slot: vec![u16::MAX; nt],
             slot_to_tag: Vec::with_capacity(80),
             economy: Vec::with_capacity(80),
-            tech: Vec::with_capacity(80),
-            special_proj: Vec::with_capacity(80),
             sticky_prod: Vec::with_capacity(80),
             designer: Vec::with_capacity(80),
             command: Vec::with_capacity(80),
@@ -409,14 +402,12 @@ impl SimState {
         self.slot_to_tag.push(tag);
 
         let tag_name = self.scenario.tag_name(tag).to_string();
-        let tech = TechResearchState::from_script_country(&self.script.countries[ti], &self.script_db);
         let econ = EconomyState::init_for_tag(
             &self.scenario,
             &self.script,
             &self.controllers,
             &self.state_rep_prov,
             tag,
-            &tech,
         );
         let sticky = StickyProductionState::new_standard(econ.mil_factories.max(2), 0.50);
         let designer = DivisionDesignerState::from_scenario(&self.scenario, tag);
@@ -425,8 +416,6 @@ impl SimState {
         let nr = self.scenario.regions.len();
 
         self.economy.push(econ);
-        self.tech.push(tech);
-        self.special_proj.push(SpecialProjectsState::default());
         self.sticky_prod.push(sticky);
         self.designer.push(designer);
         self.command.push(cmd);
@@ -591,8 +580,6 @@ impl SimState {
         self.country_slot.fill(u16::MAX);
         self.slot_to_tag.clear();
         self.economy.clear();
-        self.tech.clear();
-        self.special_proj.clear();
         self.sticky_prod.clear();
         self.designer.clear();
         self.command.clear();
@@ -782,10 +769,28 @@ impl SimState {
                 }
             }
         }
+        let mut ctrl_changes: Vec<(usize, TagId, TagId)> = Vec::new();
         for (si, &rep) in self.state_rep_prov.iter().enumerate() {
             if si < self.script.states.len() && (rep as usize) < self.controllers.len() {
-                self.script.states[si].controller = self.controllers[rep as usize];
+                let old_ctrl = self.script.states[si].controller;
+                let new_ctrl = self.controllers[rep as usize];
+                if old_ctrl != new_ctrl {
+                    self.script.states[si].controller = new_ctrl;
+                    if old_ctrl != TAG_NONE && new_ctrl != TAG_NONE {
+                        ctrl_changes.push((si, old_ctrl, new_ctrl));
+                    }
+                }
             }
+        }
+        for (si, old_ctrl, new_ctrl) in ctrl_changes {
+            me_script::vm::fire_on_action_state(
+                &self.script_db,
+                &mut self.script,
+                "on_state_control_changed",
+                new_ctrl,
+                old_ctrl,
+                si as me_script::ir::StateIdx,
+            );
         }
     }
 
@@ -804,9 +809,6 @@ impl SimState {
                     let si = state_idx as usize;
                     if si < self.state_provs.len() && new_owner != TAG_NONE {
                         self.ensure_country_slot(new_owner);
-                        for &pid in &self.state_provs[si] {
-                            self.controllers[pid as usize] = new_owner;
-                        }
                         any_map_change = true;
                     }
                 }
@@ -1079,6 +1081,18 @@ impl SimState {
                     if let Some(lp) = self.scenario.provinces.iter().find(|p| p.mod_prov_id == prov_id).map(|p| p.local_id as usize) {
                         let nv = (self.prov_vp[lp] as f32 + value).round().clamp(0.0, 200.0) as u16;
                         self.prov_vp[lp] = nv;
+                    }
+                }
+                SimBridgeOp::TechCompleted { tag, prod_line } => {
+                    if let Some(s) = self.tag_slot(tag) {
+                        let ti = tag as usize;
+                        if ti < self.script.countries.len() && (prod_line as usize) < grand_systems::NUM_PROD_LINES {
+                            let c = &self.script.countries[ti];
+                            let ret = grand_systems::prod_eff_retention(c);
+                            let eff_b = grand_systems::prod_eff_base(c);
+                            self.economy[s].line_eff[prod_line as usize] =
+                                (self.economy[s].line_eff[prod_line as usize] * ret).max(eff_b);
+                        }
                     }
                 }
             }
@@ -1431,10 +1445,7 @@ impl SimState {
                     self.set_policy_mode(m);
                 }
                 PlayerCommand::SelectResearch { country, tech_id } => {
-                    if let Some(s) = self.tag_slot(country) {
-                        let slots = self.script.countries[country as usize].research_slots;
-                        self.tech[s].try_start_tech(tech_id as u8, slots);
-                    }
+                    me_script::vm::try_select_tech(&self.script_db, &mut self.script, country, tech_id);
                 }
                 PlayerCommand::SetMacroPolicy { country, build_weights, prod_weights, recruit_weights } => {
                     if let Some(s) = self.tag_slot(country) {
@@ -1452,22 +1463,22 @@ impl SimState {
                 PlayerCommand::TransferStickyMils { country, from_line, to_line, delta_mils } => {
                     if let Some(s) = self.tag_slot(country) {
                         let c = &self.script.countries[country as usize];
-                        let eb = self.tech[s].prod_eff_base(c);
-                        let ec = self.tech[s].prod_eff_cap(c);
+                        let eb = grand_systems::prod_eff_base(c);
+                        let ec = grand_systems::prod_eff_cap(c);
                         self.sticky_prod[s].transfer_mils(from_line, to_line, delta_mils, eb, ec);
                     }
                 }
                 PlayerCommand::UpgradeOrOpenStickyLine { country, line_idx, equip_type } => {
                     if let Some(s) = self.tag_slot(country) {
-                        let tier = self.latest_tech_tier_for_equip(s, equip_type);
+                        let tier = self.latest_tech_tier_for_equip(country, equip_type);
                         let c = &self.script.countries[country as usize];
-                        self.sticky_prod[s].upgrade_or_open_line(line_idx, equip_type, tier, &self.tech[s], c);
+                        self.sticky_prod[s].upgrade_or_open_line(line_idx, equip_type, tier, c);
                     }
                 }
                 PlayerCommand::MutateDivisionTemplate { country, slot, op_kind, param_id } => {
                     if let Some(s) = self.tag_slot(country) {
                         let c = &mut self.script.countries[country as usize];
-                        self.designer[s].try_mutate(&self.tech[s], c, slot, op_kind, param_id);
+                        self.designer[s].try_mutate(&self.script_db, c, slot, op_kind, param_id);
                     }
                 }
                 PlayerCommand::ActivateCommandAbility { country, army_id, ability_id } => {
@@ -1482,7 +1493,7 @@ impl SimState {
                     if let Some(s) = self.tag_slot(country) {
                         let c = &mut self.script.countries[country as usize];
                         if self.equip_designer[s].apply_tank_design(
-                            &self.tech[s], c, chassis_slot, gun_id, turret_id, armor_type,
+                            &self.script_db, c, chassis_slot, gun_id, turret_id, armor_type,
                             engine_type, armor_clicks, engine_clicks, special_mask, mio_slot,
                         ) {
                             let eq_clone = self.equip_designer[s].clone();
@@ -1496,7 +1507,7 @@ impl SimState {
                     if let Some(s) = self.tag_slot(country) {
                         let c = &mut self.script.countries[country as usize];
                         self.equip_designer[s].apply_plane_design(
-                            &self.tech[s], c, frame_slot, weapon_id, engine_tier, defense_mod, range_mod, mio_slot,
+                            &self.script_db, c, frame_slot, weapon_id, engine_tier, defense_mod, range_mod, mio_slot,
                         );
                     }
                 }
@@ -1542,10 +1553,7 @@ impl SimState {
                     self.naval.queue_amphibious_invasion(country, target_sea_zone, target_port_prov, num_divs);
                 }
                 PlayerCommand::StartSpecialProject { country, project_id } => {
-                    if let Some(s) = self.tag_slot(country) {
-                        let cur_year = TechResearchState::current_year_float(&self.scenario.start_date, self.hour);
-                        self.special_proj[s].try_start(project_id as u8, cur_year);
-                    }
+                    me_script::vm::try_start_special_project(&self.script_db, &mut self.script, country, project_id as u16);
                 }
                 PlayerCommand::SendVolunteers { from, to, .. } => {
                     diplomacy::try_send_volunteers(self, from, to);
@@ -1559,16 +1567,17 @@ impl SimState {
         }
     }
 
-    pub fn latest_tech_tier_for_equip(&self, slot: usize, equip_type: u8) -> u8 {
-        let t = &self.tech[slot];
+    pub fn latest_tech_tier_for_equip(&self, country: CountryId, equip_type: u8) -> u8 {
+        let Some(c) = self.script.countries.get(country as usize) else { return 0 };
+        let db = &self.script_db;
         match equip_type as usize {
-            designer::EQ_INF => if t.has_tech(26) { 2 } else if t.has_tech(25) { 1 } else { 0 },
-            designer::EQ_ART => if t.has_tech(30) { 2 } else if t.has_tech(29) { 1 } else { 0 },
-            designer::EQ_AT => if t.has_tech(32) { 1 } else { 0 },
-            designer::EQ_AA => if t.has_tech(34) { 1 } else { 0 },
-            designer::EQ_MTANK | designer::EQ_HTANK => if t.has_tech(37) { 2 } else if t.has_tech(36) { 1 } else { 0 },
-            designer::EQ_FIGHTER => if t.has_tech(38) { 1 } else { 0 },
-            designer::EQ_CAS => if t.has_tech(39) { 1 } else { 0 },
+            designer::EQ_INF => if c.has_tech_name(db, "advanced_infantry_weapons") { 2 } else if c.has_tech_name(db, "improved_infantry_weapons") { 1 } else { 0 },
+            designer::EQ_ART => if c.has_tech_name(db, "artillery4") { 2 } else if c.has_tech_name(db, "artillery1") { 1 } else { 0 },
+            designer::EQ_AT => if c.has_tech_name(db, "antitank2") { 1 } else { 0 },
+            designer::EQ_AA => if c.has_tech_name(db, "antiair2") { 1 } else { 0 },
+            designer::EQ_MTANK | designer::EQ_HTANK => if c.has_tech_name(db, "advanced_medium_tank_chassis") { 2 } else if c.has_tech_name(db, "improved_medium_tank_chassis") { 1 } else { 0 },
+            designer::EQ_FIGHTER => if c.has_tech_name(db, "improved_small_airframe") { 1 } else { 0 },
+            designer::EQ_CAS => if c.has_tech_name(db, "improved_medium_airframe") { 1 } else { 0 },
             _ => 0,
         }
     }
@@ -1704,7 +1713,7 @@ impl SimState {
         let mut cached_tank_rel = vec![0.80f32; n_slots_now];
         for s in 0..n_slots_now {
             let tid = self.slot_to_tag[s];
-            let gm = self.tech[s].derived_combat_mods(&self.script.countries[tid as usize]);
+            let gm = grand_systems::derived_combat_mods(&self.script.countries[tid as usize]);
             cached_org_spd[s] = (gm.org_recovery_mult, gm.max_org_mult, gm.speed_mult);
             if is_new_day {
                 cached_tank_rel[s] = self.equip_designer[s].avg_tank_reliability();
@@ -1961,7 +1970,20 @@ impl SimState {
 
                 let is_rep = self.state_rep_prov.get(si).copied() == Some(dst);
                 if is_rep && si < self.script.states.len() {
-                    self.script.states[si].controller = new_ctrl;
+                    let old_ctrl = self.script.states[si].controller;
+                    if old_ctrl != new_ctrl {
+                        self.script.states[si].controller = new_ctrl;
+                        if old_ctrl != TAG_NONE && new_ctrl != TAG_NONE {
+                            me_script::vm::fire_on_action_state(
+                                &self.script_db,
+                                &mut self.script,
+                                "on_state_control_changed",
+                                new_ctrl,
+                                old_ctrl,
+                                si as me_script::ir::StateIdx,
+                            );
+                        }
+                    }
                 }
                 self.buildings.on_province_captured(&scenario, dst as usize, is_rep);
 
@@ -2041,7 +2063,7 @@ impl SimState {
             let Some(us) = self.tag_slot(u.country) else { continue };
             let t = &self.designer[us].templates[u.template_id as usize];
             let cb = self.command[us].unit_bonus(u.army_id, t.is_armor, corps_cap);
-            let sup_m = self.tech[us].derived_combat_mods(&self.script.countries[u.country as usize]).supply_consumption_mult;
+            let sup_m = grand_systems::derived_combat_mods(&self.script.countries[u.country as usize]).supply_consumption_mult;
             self.supply_scratch.prov_demand[u.prov as usize] += t.supply_use * cb.supply_mult * sup_m;
         }
 
@@ -2298,20 +2320,10 @@ impl SimState {
         econ_hash = self.occupation.mix_lockstep_hash(econ_hash);
         econ_hash = self.naval.mix_lockstep_hash(econ_hash);
         for s in 0..self.slot_to_tag.len() {
-            econ_hash = self.tech[s].mix_lockstep_hash(econ_hash);
-            econ_hash = self.special_proj[s].mix_lockstep_hash(econ_hash);
             econ_hash = self.command[s].mix_lockstep_hash(econ_hash);
             econ_hash = self.equip_designer[s].mix_lockstep_hash(econ_hash);
         }
-        econ_hash ^= (self.script.day as u64) | (((self.script.world_tension * 1000.0) as u64) << 32);
-        econ_hash = econ_hash.wrapping_mul(PRIME);
-        for &tid in &self.script.active_tags {
-            let c = &self.script.countries[tid as usize];
-            econ_hash ^= (tid as u64)
-                | ((c.completed_focuses.len() as u64) << 16)
-                | (((c.pp * 10.0) as i64 as u64) << 32);
-            econ_hash = econ_hash.wrapping_mul(PRIME);
-        }
+        econ_hash = self.script.mix_lockstep_hash(econ_hash);
         let state_hash = control_hash
             .wrapping_mul(PRIME)
             ^ unit_hash.wrapping_mul(PRIME)
