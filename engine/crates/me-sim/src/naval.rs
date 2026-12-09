@@ -4,6 +4,7 @@
 
 use me_core::*;
 use me_script::world::ScriptWorld;
+use serde::{Deserialize, Serialize};
 use std::collections::BTreeMap;
 
 pub const NUM_SHIP_HULLS: usize = 5; // 0=DD, 1=CL, 2=BB/CA, 3=CV, 4=SS
@@ -17,7 +18,7 @@ pub const HOI4_SCREEN_RATIO_REQUIRED: f32 = 4.0;
 pub const HOI4_INVASION_DOMINANCE_REQ: f32 = 0.50;
 
 /// MtG Ship Variant design (`DD=0, CL=1, BB/CA=2, CV=3, SS=4`), grounded in `00_ship_modules.txt`.
-#[derive(Debug, Clone, Copy)]
+#[derive(Debug, Clone, Copy, Serialize, Deserialize)]
 pub struct ShipVariant {
     pub hull_slot: u8,
     pub battery_id: u8,
@@ -94,7 +95,7 @@ impl ShipVariant {
 }
 
 /// Active amphibious naval invasion plan (HOI4 + Magna Europa `2` plans / `10` divs cap).
-#[derive(Debug, Clone, Copy)]
+#[derive(Debug, Clone, Copy, Serialize, Deserialize)]
 pub struct AmphibiousPlan {
     pub active: bool,
     pub country: CountryId,
@@ -132,7 +133,7 @@ pub struct ExecutedLanding {
 }
 
 /// Compact per-naval-nation state allocated only for tags that have fleets/dockyards/naval orders (~25-35 tags).
-#[derive(Debug, Clone)]
+#[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct NationNavalState {
     pub tag: TagId,
     /// `[DD, CL, BB/CA, CV, SS]`
@@ -184,7 +185,7 @@ impl NationNavalState {
 }
 
 /// Complete Native Naval Engine across ALL real `map/strategicregions/` sea zones & per-tag fleets!
-#[derive(Debug, Clone)]
+#[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct NavalState {
     pub enabled: bool,
     pub num_sea_zones: usize,

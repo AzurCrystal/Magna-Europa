@@ -1,10 +1,11 @@
 use crate::SimState;
 use me_core::*;
+use serde::{Deserialize, Serialize};
 
 /// Spatial Operational Directive issued by Layer 2 (Theater Chief of Staff).
 /// Supports BOTH `16x24` (`384` cells) and `24x36` (`864` cells) with optional
 /// role-specialized Schwerpunkt maps (`armor_map` for Panzers, `spec_map` for Mountaineers/Marines)!
-#[derive(Debug, Clone)]
+#[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct TheaterDirective {
     pub grid_h: usize,
     pub grid_w: usize,

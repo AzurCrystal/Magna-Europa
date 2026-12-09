@@ -40,16 +40,80 @@ use me_script::ir::CompiledScriptDb;
 use me_script::world::{HistoricalPolicyMode, ScriptWorld, SimBridgeOp};
 use naval::NavalState;
 use occupation::OccupationState;
-use rand::rngs::SmallRng;
-use rand::SeedableRng;
+use rand::{RngCore, SeedableRng};
+use serde::{Deserialize, Serialize};
 use std::collections::{HashMap, VecDeque};
 use std::sync::Arc;
 use supply::{recompute_supply, SupplyScratch};
 
+/// Deterministic serializable Xoshiro256++ RNG (100% bit-for-bit identical to `rand 0.8.8::rngs::SmallRng`
+/// on 64-bit targets via `SeedableRng::from_seed`, with native `Serialize`/`Deserialize` for Organic Snapshot Pool!).
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct SimRng {
+    s: [u64; 4],
+}
+
+impl SeedableRng for SimRng {
+    type Seed = [u8; 32];
+
+    #[inline]
+    fn from_seed(seed: [u8; 32]) -> Self {
+        let mut s = [0u64; 4];
+        for (i, chunk) in seed.chunks_exact(8).enumerate() {
+            s[i] = u64::from_le_bytes([
+                chunk[0], chunk[1], chunk[2], chunk[3],
+                chunk[4], chunk[5], chunk[6], chunk[7],
+            ]);
+        }
+        if s == [0, 0, 0, 0] {
+            s[0] = 1;
+        }
+        Self { s }
+    }
+}
+
+impl RngCore for SimRng {
+    #[inline]
+    fn next_u32(&mut self) -> u32 {
+        (self.next_u64() >> 32) as u32
+    }
+
+    #[inline]
+    fn next_u64(&mut self) -> u64 {
+        let res = self.s[0]
+            .wrapping_add(self.s[3])
+            .rotate_left(23)
+            .wrapping_add(self.s[0]);
+        let t = self.s[1] << 17;
+        self.s[2] ^= self.s[0];
+        self.s[3] ^= self.s[1];
+        self.s[1] ^= self.s[2];
+        self.s[0] ^= self.s[3];
+        self.s[2] ^= t;
+        self.s[3] = self.s[3].rotate_left(45);
+        res
+    }
+
+    fn fill_bytes(&mut self, dest: &mut [u8]) {
+        let _ = self.try_fill_bytes(dest);
+    }
+
+    fn try_fill_bytes(&mut self, dest: &mut [u8]) -> Result<(), rand::Error> {
+        let mut i = 0;
+        while i < dest.len() {
+            let v = self.next_u64().to_le_bytes();
+            let take = (dest.len() - i).min(8);
+            dest[i..i + take].copy_from_slice(&v[..take]);
+            i += take;
+        }
+        Ok(())
+    }
+}
+
 pub const PROV_FEAT_DIM: usize = 18;
 pub const UNIT_FEAT_DIM: usize = 14;
 
-#[derive(Debug, Clone)]
+#[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct Division {
     pub id: u16,
     pub country: CountryId,
@@ -73,7 +137,7 @@ pub struct Division {
     pub used_battleplan: bool,
 }
 
-#[derive(Debug, Clone)]
+#[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct ActiveCombat {
     pub defender_prov: u16,
     pub attacker_country: CountryId,
@@ -179,7 +243,7 @@ pub struct SimState {
     prev_tag_capitulated: Vec<bool>,
 
     // Deterministic RNG & Reusable Scratch Buffers
-    pub rng: SmallRng,
+    pub rng: SimRng,
     supply_scratch: SupplyScratch,
     pub(crate) combat_scratch: CombatScratch,
     pub(crate) bot_bfs_cache: HashMap<u16, bot::BotBfsCache>,
@@ -353,7 +417,7 @@ impl SimState {
             prev_tag_enc_kills: vec![0; nt],
             prev_tag_enc_lost: vec![0; nt],
             prev_tag_capitulated: vec![false; nt],
-            rng: SmallRng::seed_from_u64(seed),
+            rng: SimRng::seed_from_u64(seed),
             supply_scratch: SupplyScratch::new(n),
             combat_scratch: CombatScratch::new(n, scenario.initial_units.len() + 256),
             bot_bfs_cache: HashMap::new(),
@@ -374,18 +438,37 @@ impl SimState {
     pub fn set_rl_tags(&mut self, tags: Vec<TagId>) {
         self.rl_tags = tags.clone();
         self.script.rl_tags = tags.into_iter().collect();
+        if self.script.day == 0 && self.policy_mode != HistoricalPolicyMode::StrictHistorical {
+            for &tid in &self.rl_tags {
+                if let Some(c) = self.script.countries.get_mut(tid as usize) {
+                    c.active_focus = None;
+                }
+            }
+        }
         self.rebuild_coalitions();
     }
 
     pub fn set_policy_mode(&mut self, mode: HistoricalPolicyMode) {
         self.policy_mode = mode;
         self.script.mode = mode;
+        if self.script.day == 0 && self.policy_mode != HistoricalPolicyMode::StrictHistorical {
+            for &tid in &self.rl_tags {
+                if let Some(c) = self.script.countries.get_mut(tid as usize) {
+                    c.active_focus = None;
+                }
+            }
+        }
     }
 
     #[inline]
     pub fn tag_slot(&self, tag: TagId) -> Option<usize> {
         let s = self.country_slot.get(tag as usize).copied().unwrap_or(u16::MAX);
         if s == u16::MAX { None } else { Some(s as usize) }
+    }
+
+    #[inline]
+    pub fn is_unit_in_combat(&self, uid: usize) -> bool {
+        self.combat_scratch.unit_in_combat.get(uid).copied().unwrap_or(0) != 0
     }
 
     /// Lazily allocate a dense active slot for `tag` (~63-75 total, zero waste for ~500 dormant tags!).
@@ -538,7 +621,7 @@ impl SimState {
     }
 
     fn init_runtime_state(&mut self, seed: u64, domain_randomize: bool) {
-        self.rng = SmallRng::seed_from_u64(seed);
+        self.rng = SimRng::seed_from_u64(seed);
         self.hour = 0;
         self.done = false;
         self.winner = None;
@@ -573,8 +656,15 @@ impl SimState {
             *r = RegionState::default();
         }
 
-        // Sync RL tags into `ScriptWorld`
+        // Sync RL tags into `ScriptWorld` and leave RL tags' Day-0 focus slot open in RL modes (Mode 1 / Mode 2)
         self.script.rl_tags = self.rl_tags.iter().copied().collect();
+        if self.policy_mode != HistoricalPolicyMode::StrictHistorical {
+            for &tid in &self.rl_tags {
+                if let Some(c) = self.script.countries.get_mut(tid as usize) {
+                    c.active_focus = None;
+                }
+            }
+        }
 
         // Clear dense active country slots & allocate for all active 1936 tags (~63 tags)
         self.country_slot.fill(u16::MAX);
@@ -2651,4 +2741,180 @@ impl SimState {
             air_regions,
         }
     }
+
+    /// Capture a 100% bit-exact serializable snapshot of the complete simulation state
+    /// (both physical map/units/combats/economy/buildings/naval/fog/RNG and Clausewitz `ScriptWorld`)
+    /// for the M5 Organic Snapshot Pool!
+    pub fn capture_snapshot(&self) -> Vec<u8> {
+        let snap = SimSnapshot {
+            script: self.script.clone(),
+            policy_mode: self.policy_mode,
+            rl_tags: self.rl_tags.clone(),
+            hour: self.hour,
+            done: self.done,
+            winner: self.winner,
+            controllers: self.controllers.clone(),
+            prov_supply_cap: self.prov_supply_cap.clone(),
+            prov_supply_ratio: self.prov_supply_ratio.clone(),
+            prov_encircled: self.prov_encircled.clone(),
+            hub_motorization: self.hub_motorization.clone(),
+            hub_cooldown_days: self.hub_cooldown_days.clone(),
+            supply_dirty: self.supply_dirty,
+            units: self.units.clone(),
+            combats: self.combats.clone(),
+            air_wings: self.air_wings.clone(),
+            regions: self.regions.clone(),
+            buildings: self.buildings.clone(),
+            occupation: self.occupation.clone(),
+            naval: self.naval.clone(),
+            country_slot: self.country_slot.clone(),
+            slot_to_tag: self.slot_to_tag.clone(),
+            economy: self.economy.clone(),
+            sticky_prod: self.sticky_prod.clone(),
+            designer: self.designer.clone(),
+            command: self.command.clone(),
+            equip_designer: self.equip_designer.clone(),
+            air_region_priority: self.air_region_priority.clone(),
+            theater_directive: self.theater_directive.clone(),
+            micro_budget: self.micro_budget.clone(),
+            doctrine_mode: self.doctrine_mode.clone(),
+            tag_coalition_vec: self.tag_coalition_vec.clone(),
+            tag_fog_slot: self.tag_fog_slot.clone(),
+            fog_groups: self.fog_groups.clone(),
+            fog_coalition_ids: self.fog_coalition_ids.clone(),
+            dr_speed_mult: self.dr_speed_mult,
+            dr_combat_mult: self.dr_combat_mult,
+            dr_supply_mult: self.dr_supply_mult,
+            nation_casualties: self.nation_casualties.clone(),
+            nation_casualties_inflicted: self.nation_casualties_inflicted.clone(),
+            nation_enc_kills: self.nation_enc_kills.clone(),
+            nation_enc_lost: self.nation_enc_lost.clone(),
+            tag_initial_vp: self.tag_initial_vp.clone(),
+            prev_tag_vp: self.prev_tag_vp.clone(),
+            prev_tag_cas_taken: self.prev_tag_cas_taken.clone(),
+            prev_tag_cas_inflicted: self.prev_tag_cas_inflicted.clone(),
+            prev_tag_enc_kills: self.prev_tag_enc_kills.clone(),
+            prev_tag_enc_lost: self.prev_tag_enc_lost.clone(),
+            prev_tag_capitulated: self.prev_tag_capitulated.clone(),
+            rng: self.rng.clone(),
+        };
+        bincode::serialize(&snap).expect("SimSnapshot bincode serialization must succeed")
+    }
+
+    /// Restore a bit-exact `SimSnapshot` captured earlier by `capture_snapshot`, preserving 0-desync lockstep!
+    pub fn restore_snapshot(&mut self, bytes: &[u8]) -> Result<(), String> {
+        let snap: SimSnapshot =
+            bincode::deserialize(bytes).map_err(|e| format!("Failed deserializing SimSnapshot: {}", e))?;
+        self.script = snap.script;
+        self.policy_mode = snap.policy_mode;
+        self.rl_tags = snap.rl_tags;
+        self.hour = snap.hour;
+        self.done = snap.done;
+        self.winner = snap.winner;
+        self.controllers = snap.controllers;
+        self.prov_supply_cap = snap.prov_supply_cap;
+        self.prov_supply_ratio = snap.prov_supply_ratio;
+        self.prov_encircled = snap.prov_encircled;
+        self.hub_motorization = snap.hub_motorization;
+        self.hub_cooldown_days = snap.hub_cooldown_days;
+        self.supply_dirty = snap.supply_dirty;
+        self.units = snap.units;
+        self.combats = snap.combats;
+        self.air_wings = snap.air_wings;
+        self.regions = snap.regions;
+        self.buildings = snap.buildings;
+        self.occupation = snap.occupation;
+        self.naval = snap.naval;
+        self.country_slot = snap.country_slot;
+        self.slot_to_tag = snap.slot_to_tag;
+        self.economy = snap.economy;
+        self.sticky_prod = snap.sticky_prod;
+        self.designer = snap.designer;
+        self.command = snap.command;
+        self.equip_designer = snap.equip_designer;
+        self.air_region_priority = snap.air_region_priority;
+        self.theater_directive = snap.theater_directive;
+        self.micro_budget = snap.micro_budget;
+        self.doctrine_mode = snap.doctrine_mode;
+        self.tag_coalition_vec = snap.tag_coalition_vec;
+        self.tag_fog_slot = snap.tag_fog_slot;
+        self.fog_groups = snap.fog_groups;
+        self.fog_coalition_ids = snap.fog_coalition_ids;
+        self.dr_speed_mult = snap.dr_speed_mult;
+        self.dr_combat_mult = snap.dr_combat_mult;
+        self.dr_supply_mult = snap.dr_supply_mult;
+        self.nation_casualties = snap.nation_casualties;
+        self.nation_casualties_inflicted = snap.nation_casualties_inflicted;
+        self.nation_enc_kills = snap.nation_enc_kills;
+        self.nation_enc_lost = snap.nation_enc_lost;
+        self.tag_initial_vp = snap.tag_initial_vp;
+        self.prev_tag_vp = snap.prev_tag_vp;
+        self.prev_tag_cas_taken = snap.prev_tag_cas_taken;
+        self.prev_tag_cas_inflicted = snap.prev_tag_cas_inflicted;
+        self.prev_tag_enc_kills = snap.prev_tag_enc_kills;
+        self.prev_tag_enc_lost = snap.prev_tag_enc_lost;
+        self.prev_tag_capitulated = snap.prev_tag_capitulated;
+        self.rng = snap.rng;
+
+        // Reconstruct scratch combat & bot caches cleanly from restored ground truth!
+        self.bot_bfs_cache.clear();
+        let n = self.scenario.provinces.len();
+        self.combat_scratch = CombatScratch::new(n, self.units.len().max(256));
+        self.combat_scratch.mark_active_combats(&self.combats, &self.units, &self.script);
+        Ok(())
+    }
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+struct SimSnapshot {
+    script: ScriptWorld,
+    policy_mode: HistoricalPolicyMode,
+    rl_tags: Vec<TagId>,
+    hour: u32,
+    done: bool,
+    winner: Option<TagId>,
+    controllers: Vec<CountryId>,
+    prov_supply_cap: Vec<f32>,
+    prov_supply_ratio: Vec<f32>,
+    prov_encircled: Vec<bool>,
+    hub_motorization: Vec<u8>,
+    hub_cooldown_days: Vec<u8>,
+    supply_dirty: bool,
+    units: Vec<Division>,
+    combats: Vec<ActiveCombat>,
+    air_wings: Vec<AirWing>,
+    regions: Vec<RegionState>,
+    buildings: MapBuildingsState,
+    occupation: OccupationState,
+    naval: NavalState,
+    country_slot: Vec<u16>,
+    slot_to_tag: Vec<TagId>,
+    economy: Vec<EconomyState>,
+    sticky_prod: Vec<StickyProductionState>,
+    designer: Vec<DivisionDesignerState>,
+    command: Vec<CommandChainState>,
+    equip_designer: Vec<EquipmentDesignerState>,
+    air_region_priority: Vec<Vec<f32>>,
+    theater_directive: Vec<TheaterDirective>,
+    micro_budget: Vec<f32>,
+    doctrine_mode: Vec<u8>,
+    tag_coalition_vec: Vec<u16>,
+    tag_fog_slot: Vec<u16>,
+    fog_groups: Vec<FogTracker>,
+    fog_coalition_ids: Vec<u16>,
+    dr_speed_mult: f32,
+    dr_combat_mult: f32,
+    dr_supply_mult: f32,
+    nation_casualties: Vec<u32>,
+    nation_casualties_inflicted: Vec<u32>,
+    nation_enc_kills: Vec<u16>,
+    nation_enc_lost: Vec<u16>,
+    tag_initial_vp: Vec<f32>,
+    prev_tag_vp: Vec<f32>,
+    prev_tag_cas_taken: Vec<u32>,
+    prev_tag_cas_inflicted: Vec<u32>,
+    prev_tag_enc_kills: Vec<u16>,
+    prev_tag_enc_lost: Vec<u16>,
+    prev_tag_capitulated: Vec<bool>,
+    rng: SimRng,
 }

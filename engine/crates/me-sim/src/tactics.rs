@@ -1,5 +1,4 @@
 use me_core::*;
-use rand::rngs::SmallRng;
 use rand::Rng;
 
 #[derive(Debug, Clone, Copy)]
@@ -55,12 +54,12 @@ pub const TACTICS: [TacticDef; 15] = [
 
 /// Pick 12-hour attacker & defender tactics using HOI4's recon/initiative counter advantage
 /// (`RECON_SKILL_IMPACT = 5`, `INITIATIVE_PICK_COUNTER_ADVANTAGE_FACTOR = 0.35`).
-pub fn roll_combat_tactics(
+pub fn roll_combat_tactics<R: Rng + ?Sized>(
     att_has_armor: bool,
     att_recon: f32,
     def_recon: f32,
     terrain: TerrainType,
-    rng: &mut SmallRng,
+    rng: &mut R,
 ) -> (u8, u8) {
     let att_pool: [u8; 7] = [
         TACTIC_BASIC_ATTACK,
@@ -82,7 +81,7 @@ pub fn roll_combat_tactics(
         TACTIC_URBAN_DEFENSE,
     ];
 
-    let pick_att = |rng: &mut SmallRng, preferred_counter: Option<u8>| -> u8 {
+    let pick_att = |rng: &mut R, preferred_counter: Option<u8>| -> u8 {
         let mut weights = [0.0f32; 7];
         let mut sum = 0.0f32;
         for (i, &tid) in att_pool.iter().enumerate() {
@@ -110,7 +109,7 @@ pub fn roll_combat_tactics(
         TACTIC_BASIC_ATTACK
     };
 
-    let pick_def = |rng: &mut SmallRng, preferred_counter: Option<u8>| -> u8 {
+    let pick_def = |rng: &mut R, preferred_counter: Option<u8>| -> u8 {
         let mut weights = [0.0f32; 8];
         let mut sum = 0.0f32;
         for (i, &tid) in def_pool.iter().enumerate() {

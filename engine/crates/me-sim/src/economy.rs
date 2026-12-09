@@ -10,11 +10,12 @@ use crate::grand_systems::{self, NUM_BUILD_TYPES, NUM_PROD_LINES, NUM_RECRUIT_TY
 use crate::{Division, SimState};
 use me_core::*;
 use me_script::world::{CountryRuntime, ScriptWorld};
+use serde::{Deserialize, Serialize};
 
 pub const MACRO_FEAT_DIM: usize = 128;
 pub const MACRO_FEAT_DIM_V5: usize = 160;
 
-#[derive(Debug, Clone)]
+#[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct EconomyState {
     pub base_civ: u32,
     pub base_mil: u32,

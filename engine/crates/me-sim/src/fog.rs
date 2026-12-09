@@ -1,12 +1,12 @@
 use me_core::*;
-use rand::rngs::SmallRng;
 use rand::Rng;
+use serde::{Deserialize, Serialize};
 
 /// HOI4 v1.20.1 (`NIntel`) compliant 4-Channel Intelligence Ledger (`Civilian / Army / Air / Navy`),
 /// Spy Agency Network & Cipher Decryption, Dynamic Radar Coverage (ME `100..1000 px`),
 /// and zero-leak Fog of War spatial belief memory.
 /// Optimized for zero hourly allocations and O(1) radar updates even on 21,000-province Full Europe!
-#[derive(Debug, Clone)]
+#[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct FogTracker {
     pub country: CountryId,
     /// Dynamic 4-channel HOI4 `NIntel` ledger over the opponent (`0.05..=1.0`).
@@ -328,7 +328,7 @@ impl FogTracker {
 
     /// Update strict Fog of War across `dt_hours` for a dynamic coalition (`own_tag_mask[tid] == true` for self & allies!).
     #[allow(clippy::too_many_arguments)]
-    pub fn update_dt_coalition(
+    pub fn update_dt_coalition<R: Rng + ?Sized>(
         &mut self,
         scenario: &TheaterScenario,
         controllers: &[CountryId],
@@ -337,7 +337,7 @@ impl FogTracker {
         active_combat_provs: &[u16],
         enemy_power: &[f32],
         enemy_armor: &[f32],
-        rng: &mut SmallRng,
+        rng: &mut R,
         dt_hours: u16,
     ) {
         let dt = dt_hours.max(1);

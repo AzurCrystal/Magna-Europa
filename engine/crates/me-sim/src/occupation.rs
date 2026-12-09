@@ -11,6 +11,7 @@ use crate::buildings::MapBuildingsState;
 use crate::designer::{StickyProductionState, EQ_INF, EQ_LTANK};
 use me_core::*;
 use me_script::world::ScriptWorld;
+use serde::{Deserialize, Serialize};
 
 pub const NUM_OCCUPATION_LAWS: usize = 8;
 
@@ -74,7 +75,7 @@ pub const OCCUPATION_LAWS: [OccupationLawDef; NUM_OCCUPATION_LAWS] = [
     },
 ];
 
-#[derive(Debug, Clone)]
+#[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct OccupationState {
     pub resistance: Vec<f32>, // 0..=100 per state_local_id
     pub compliance: Vec<f32>, // 0..=100 per state_local_id

@@ -10,13 +10,14 @@ use crate::designer::{
 };
 use me_script::world::CountryRuntime;
 use me_script::CompiledScriptDb;
+use serde::{Deserialize, Serialize};
 
 pub const NUM_TANK_SLOTS: usize = 5; // 0=Lt, 1=Med, 2=Hvy, 3=TD, 4=SPG
 pub const NUM_PLANE_SLOTS: usize = 4; // 0=Fighter, 1=CAS, 2=TacBomber, 3=StratBomber
 pub const NUM_MIO_SLOTS: usize = 8; // 0=ArmorFast/Med, 1=ArmorHvy, 2=Infantry, 3=Artillery, 4=Motorized, 5=Fighter, 6=CAS, 7=HeavyAir
 
 /// NSB Tank Variant designed via real module slots (`00_tank_modules.txt`).
-#[derive(Debug, Clone, Copy)]
+#[derive(Debug, Clone, Copy, Serialize, Deserialize)]
 pub struct TankVariant {
     pub chassis_tier: u8, // 0=1936, 1=1938-40, 2=1941-43
     pub gun_id: u8,       // 0=Auto, 1=Small, 2=CloseSup, 3=Med, 4=MedHowitzer, 5=HighVel, 6=Heavy
@@ -168,7 +169,7 @@ impl TankVariant {
 }
 
 /// BBA Plane Variant designed via real module slots (`00_plane_modules.txt`, strict `thrust >= weight`!).
-#[derive(Debug, Clone, Copy)]
+#[derive(Debug, Clone, Copy, Serialize, Deserialize)]
 pub struct PlaneVariant {
     pub airframe_tier: u8, // 0=1936 Basic, 1=1940 Improved, 2=1944 Advanced
     /// 0=4xLMG, 1=4xHMG, 2=2xCannon1, 3=2xCannon2, 4=BombLocks, 5=HeavyBombLocks, 6=TankBuster, 7=MedBombBay
@@ -305,9 +306,14 @@ impl PlaneVariant {
     }
 }
 
+fn default_mio_name() -> &'static str {
+    ""
+}
+
 /// One active MIO (Military Industrial Organization) slot backed by Magna Europa's 41 MIO files.
-#[derive(Debug, Clone, Copy)]
+#[derive(Debug, Clone, Copy, Serialize, Deserialize)]
 pub struct MioSlotState {
+    #[serde(skip, default = "default_mio_name")]
     pub name: &'static str,
     pub size: u8,         // MIO level 1..=10
     pub funds: f32,       // Accumulates from assigned MIL production & research
@@ -395,7 +401,7 @@ impl MioSlotState {
 }
 
 /// Complete per-country M2 Equipment Designer (NSB Tank + BBA Plane) & 41-File MIO Bank.
-#[derive(Debug, Clone)]
+#[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct EquipmentDesignerState {
     pub tanks: [TankVariant; NUM_TANK_SLOTS],
     pub planes: [PlaneVariant; NUM_PLANE_SLOTS],

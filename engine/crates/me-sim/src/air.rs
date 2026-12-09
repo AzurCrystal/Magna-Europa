@@ -5,10 +5,11 @@ use crate::designer::{EQ_TRAIN, EQ_TRUCK};
 use crate::SimState;
 use me_core::*;
 use rand::Rng;
+use serde::{Deserialize, Serialize};
 use std::collections::BTreeMap;
 
 /// Active air wing instance inside `SimState`.
-#[derive(Debug, Clone)]
+#[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct AirWing {
     pub id: u16,
     pub country: CountryId,
@@ -28,7 +29,7 @@ pub struct AirWing {
     pub efficiency: f32,
 }
 
-#[derive(Debug, Clone, Copy, Default)]
+#[derive(Debug, Clone, Copy, Default, Serialize, Deserialize)]
 pub struct RegionSideAir {
     pub coalition_id: u16,
     pub air_sup: f32,           // 0.0..=1.0
@@ -39,7 +40,7 @@ pub struct RegionSideAir {
 }
 
 /// Per-strategic-region dynamic air & weather state (works for ANY dynamic set of warring coalitions!).
-#[derive(Debug, Clone, Default)]
+#[derive(Debug, Clone, Default, Serialize, Deserialize)]
 pub struct RegionState {
     pub sides: Vec<RegionSideAir>,
     /// 0=Clear, 1=LightRain, 2=HeavyRain, 3=Mud

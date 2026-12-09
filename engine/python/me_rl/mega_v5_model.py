@@ -1,29 +1,21 @@
 """
-Magna Europa: Reforged — `MEGA v5` True 3-Faction, 8 Core Major-Nation CTDE Architecture (~22M params).
+Magna Europa: Reforged — `MEGA v5` Native Clausewitz-IR Multi-Tag CTDE Architecture.
 
-Single-model Centralized Training with Decentralized Execution (CTDE) across ALL 8 WWII nation entities:
-  - Axis (Faction 0):      `0=GER`, `1=ITA`, `2=AXM` (ROM/HUN/BUL/FIN/SLO)
-  - Allies (Faction 1):    `3=ENG`, `4=FRA`, `5=ALM` (POL/CZE/HOL/BEL/NOR/DEN/YUG/GRE/ALB), `6=USA`
-  - Comintern (Faction 2): `7=SOV` (USSR + Baltics + Tannu Tuva/Mongolia)
-
-Key V5 breakthroughs over V4.5:
-1. **3-Faction Shared Spatial U-Net + 8-Nation Conditioning (2.67x faster than naive 8x U-Net)**:
-   - Layer 1 runs the true `96x128 + 48x64` Dual-Scale Spatial U-Net ONCE per faction (`3*B`, matching HOI4's
-     shared coalition battlefield vision) and routes every division through its own nation's embedding,
-     Layer 2 `24x36` directive map, and `ctx_3` (`micro_budget, fuel, eq`), outputting exact per-nation
-     log-probs `[B, 8]` for zero-interference coalition & `PFSP_TEAM_MIX` PPO updates!
-2. **1xB Global Omniscient 3-Faction Spatial Critic (`GlobalSpatialCriticV5`, 6x faster Critic CNN)**:
-   - Encodes ONE ground-truth 24-channel all-Europe map per env `[B, H, W, 24]` and projects via
-     per-nation embeddings + `ctx_4` into exact per-nation values `V(s_global, c)` (`[B, 8]`).
-3. **Layer 2 (`TheaterTransformerV5`)**:
-   - Shared 3-faction Spatial Transformer (`3*B`) + lightweight 8-Nation FiLM + `160`-dim macro conditioning,
-     generating dedicated `24x36 x 4` Schwerpunkt maps, air priorities, and Army CP abilities for ALL 8 nations.
-4. **Layer 3 (`TemporalMacroTransformerV5`, `d_model=384`, `Fm=160`)**:
-   - Ingests `160`-dim V5 dashboard (`128` own+primary fog + `16` Legal Allied Public Ledger + `16` 2nd-Opponent Fog Ledger).
-   - Dual Peace/War experts switched PER-NATION (`SOV` stays on Peace expert until Barbarossa; `USA` until Dec 1941!).
-   - Dual **8-Nation + 3-Faction FiLM** adapters, **3-Faction dedicated Naval Heads** (`Axis / Allies / Comintern`),
-     and an explicit **Convoy-Gated Lend-Lease Head (`0..12`)** with 9-slot anti-spam cooldowns!
-   - **5-Group Independent PPO Log-Probs** (`econ / sys / mil / strat / lend_lease`) + **8-Nation Omniscient L3 Critic**!
+Single-model Centralized Training with Decentralized Execution (CTDE) operating directly on real
+HOI4 Country Tags (`TagId`, default 6 Majors: `GER, ITA, ENG, FRA, USA, SOV`, extensible to any tag subset)
+with **ZERO hardcoded focus / decision / idea / tech / doctrine / event slot tables**:
+  - **Layer 3 (`TemporalMacroTransformerV5`, `d_model=384`, `Fm=160`)**:
+    - 6 Dynamic **Cross-Attention Pointer Heads** (`focus_ptr`, `decision_ptr`, `idea_ptr`, `tech_ptr`,
+      `doctrine_ptr`, `event_ptr`) scoring arbitrary `[M, K, 32]` compiled Clausewitz IR candidate sets
+      plus a learnable `NoOp` token (`0 = NoOp`, `1..=K = candidate`).
+    - Dual Peace/War experts switched per-tag (`cur[:, 84] >= 0.5`), dual per-tag + 3-coalition FiLM,
+      3-coalition dedicated Naval Heads, Lend-Lease Head, 5-Group PPO Log-Probs, and Omniscient L3 Critic.
+  - **Layer 2 (`TheaterTransformerV5`)**:
+    - Shared 3-coalition Spatial Transformer (`3*B`) + per-tag FiLM + `160`-dim macro conditioning,
+      generating dedicated `24x36 x 4` Schwerpunkt maps, air region weights, and Army CP abilities.
+  - **Layer 1 (`MegaV5TacticalGNNNet`)**:
+    - Dual-Scale `96x128 + 48x64` Tensor-Core FPN (`3*B`) + Sparse 2-Hop Ego-GNN + per-tag conditioning,
+      with Global `1xB` Omniscient Spatial Critic (`GlobalSpatialCriticV5`).
 """
 
 from __future__ import annotations
@@ -40,9 +32,108 @@ from me_rl.mega_v45_model import _sample_factorized_cd
 # Disable PyTorch Distribution.validate_args globally (eliminates hidden `cudaStreamSynchronize` stalls!)
 torch.distributions.Distribution.set_default_validate_args(False)
 
-NUM_NATIONS_V5 = 8
+NUM_NATIONS_V5 = 6
 NUM_FACTIONS_V5 = 3
+DEFAULT_NAT_COALITION_6 = (0, 0, 1, 1, 1, 2)
 NATION_FACTION_8 = (0, 0, 0, 1, 1, 1, 1, 2)
+IR_CAND_FEAT_DIM = 32
+POINTER_HEADS = ("focus", "decision", "idea", "tech", "doctrine", "event")
+
+
+def default_nat_to_fac(num_nations: int) -> tuple[int, ...]:
+    """Default RL-tag index -> 3-coalition slot `(0=Axis, 1=Allies, 2=Comintern)` mapping."""
+    if num_nations == 6:
+        return DEFAULT_NAT_COALITION_6
+    if num_nations == 8:
+        return NATION_FACTION_8
+    if num_nations <= NUM_FACTIONS_V5:
+        return tuple(range(num_nations))
+    return tuple(i % NUM_FACTIONS_V5 for i in range(num_nations))
+
+
+class CrossAttentionPointerHead(nn.Module):
+    """
+    Dynamic Clausewitz IR Cross-Attention Pointer Head:
+      - Queries `[M, d_model]` country hidden state against dynamic `[M, K, feat_dim]` IR candidate features
+        plus a learnable `NoOp` token at index `0` (`logits: [M, 1 + K]`).
+      - Automatically masks illegal / padded slots (`cand_mask == 0`) to `-1e9`.
+      - When `cand_mask.sum(-1) == 0`, forces `action = 0` (NoOp) with `log_prob = 0.0` and `entropy = 0.0`!
+    """
+
+    def __init__(
+        self,
+        d_model: int,
+        feat_dim: int = IR_CAND_FEAT_DIM,
+        d_proj: int = 128,
+        noop_bias_init: float = 0.0,
+    ) -> None:
+        super().__init__()
+        self.d_model = d_model
+        self.feat_dim = feat_dim
+        self.d_proj = d_proj
+        self.scale = 1.0 / math.sqrt(d_proj)
+        self.q_proj = nn.Linear(d_model, d_proj)
+        self.k_proj = nn.Sequential(
+            nn.Linear(feat_dim, d_proj),
+            nn.LayerNorm(d_proj),
+            nn.SiLU(inplace=True),
+            nn.Linear(d_proj, d_proj),
+        )
+        self.noop_key = nn.Parameter(torch.randn(1, 1, d_proj) * 0.02)
+        self.noop_bias = nn.Parameter(torch.tensor(float(noop_bias_init)))
+
+    def forward(
+        self,
+        h: torch.Tensor,
+        cand_feats: torch.Tensor,
+        cand_mask: torch.Tensor,
+    ) -> torch.Tensor:
+        """Returns `[M, 1 + K]` float32 logits (`0 = NoOp`, `1..=K = candidate slot`)."""
+        m = h.shape[0]
+        q = self.q_proj(h).float().unsqueeze(1)                           # [M, 1, D]
+        k_cand = self.k_proj(cand_feats.to(h.dtype)).float()              # [M, K, D]
+        k_noop = self.noop_key.float().expand(m, 1, -1)                   # [M, 1, D]
+        cand_logits = (q * k_cand).sum(dim=-1) * self.scale               # [M, K]
+        noop_logit = (q * k_noop).sum(dim=-1) * self.scale + self.noop_bias.float()  # [M, 1]
+        cand_logits = cand_logits.masked_fill(cand_mask == 0, -1e9)
+        return torch.cat([noop_logit, cand_logits], dim=-1)               # [M, 1 + K]
+
+    @staticmethod
+    def sample(
+        logits: torch.Tensor,
+        cand_mask: torch.Tensor,
+        deterministic: bool = False,
+    ) -> tuple[torch.Tensor, torch.Tensor, torch.Tensor]:
+        """Returns `(action [M] int64, log_prob [M] f32, entropy [M] f32)`."""
+        has_cand = cand_mask.sum(dim=-1) > 0
+        logits_f = logits.float()
+        log_p = F.log_softmax(logits_f, dim=-1)
+        probs = log_p.exp()
+        if deterministic:
+            act = logits_f.argmax(dim=-1)
+        else:
+            u = torch.rand_like(logits_f).clamp_(1e-6, 1.0 - 1e-6)
+            act = (logits_f - torch.log(-torch.log(u))).argmax(dim=-1)
+        act = torch.where(has_cand, act, torch.zeros_like(act))
+        lp = log_p.gather(-1, act.unsqueeze(-1)).squeeze(-1) * has_cand.float()
+        ent = -(probs * log_p.clamp_min(-30.0)).sum(dim=-1) * has_cand.float()
+        return act, lp, ent
+
+    @staticmethod
+    def eval_lp_ent(
+        logits: torch.Tensor,
+        cand_mask: torch.Tensor,
+        actions: torch.Tensor,
+    ) -> tuple[torch.Tensor, torch.Tensor]:
+        """Returns `(log_prob [M] f32, entropy [M] f32)` for PPO updates."""
+        has_cand = (cand_mask.sum(dim=-1) > 0).float()
+        logits_f = logits.float()
+        log_p = F.log_softmax(logits_f, dim=-1)
+        probs = log_p.exp()
+        act_l = actions.long().clamp(0, logits_f.shape[-1] - 1)
+        lp = log_p.gather(-1, act_l.unsqueeze(-1)).squeeze(-1) * has_cand
+        ent = -(probs * log_p.clamp_min(-30.0)).sum(dim=-1) * has_cand
+        return lp, ent
 
 
 class TCResBlock(nn.Module):
@@ -157,7 +248,7 @@ class GlobalSpatialCriticV5(nn.Module):
         )
         self.nation_emb = nn.Embedding(num_nations, 16)
         self.faction_emb = nn.Embedding(NUM_FACTIONS_V5, 8)
-        self.register_buffer("nat_to_fac", torch.tensor(NATION_FACTION_8[:num_nations], dtype=torch.long))
+        self.register_buffer("nat_to_fac", torch.tensor(default_nat_to_fac(num_nations), dtype=torch.long))
         self.head = nn.Sequential(
             nn.Linear(192 * 2 + 16 + 8 + extra_dim, 256),
             nn.LayerNorm(256),
@@ -230,7 +321,7 @@ class GlobalSpatialCriticV5(nn.Module):
 
 
 # =================================================================================================
-# Layer 3: Temporal Macro Transformer V5 (8-Nation + 3-Faction FiLM, 3-Fac Naval, Lend-Lease, 8N Critic)
+# Layer 3: Temporal Macro Transformer V5 (6 Dynamic Clausewitz IR Pointer Heads + Dual Peace/War)
 # =================================================================================================
 
 class TemporalMacroBranchV5(nn.Module):
@@ -241,15 +332,15 @@ class TemporalMacroBranchV5(nn.Module):
         n_layers: int = 3,
         nhead: int = 8,
         max_hist: int = 16,
-        num_focuses: int = 32,
-        num_techs: int = 40,
-        num_decisions: int = 20,
+        ir_feat_dim: int = IR_CAND_FEAT_DIM,
+        ptr_dim: int = 128,
         num_exp_lines: int = 10,
         num_nations: int = NUM_NATIONS_V5,
     ) -> None:
         super().__init__()
         self.max_hist = max_hist
         self.num_nations = num_nations
+        self.ir_feat_dim = ir_feat_dim
         self.in_proj = nn.Sequential(
             nn.Linear(macro_dim, d_model),
             nn.LayerNorm(d_model),
@@ -259,7 +350,7 @@ class TemporalMacroBranchV5(nn.Module):
         self.blocks = nn.ModuleList([TransformerBlock(d_model, nhead, d_model * 3) for _ in range(n_layers)])
         self.out_norm = nn.LayerNorm(d_model)
 
-        # Dual 8-Nation + 3-Faction FiLM Adapters (eliminates cross-nation & cross-faction gradient tug-of-war!)
+        # Dual Per-Tag + 3-Coalition FiLM Adapters (zero cross-tag gradient tug-of-war!)
         self.nation_gamma = nn.Embedding(num_nations, d_model)
         self.nation_beta = nn.Embedding(num_nations, d_model)
         self.faction_gamma = nn.Embedding(NUM_FACTIONS_V5, d_model)
@@ -274,41 +365,42 @@ class TemporalMacroBranchV5(nn.Module):
         nn.init.zeros_(self.cd_proj.weight)
         nn.init.zeros_(self.cd_proj.bias)
 
-        # Continuous Macro Control (`build[6] + prod[8] + recruit[3]`) + per-nation residual!
+        # Continuous Macro Control (`build[6] + prod[8] + recruit[3]`) + per-tag residual!
         self.cont_mu = nn.Linear(d_model, 17)
         self.cont_mu_nation = nn.Embedding(num_nations, 17)
         nn.init.zeros_(self.cont_mu_nation.weight)
         self.cont_log_std = nn.Parameter(torch.full((17,), -1.40))
 
-        # Global HOI4 Systems Heads
-        self.focus_head = nn.Linear(d_model, num_focuses)
-        self.tech_head = nn.Linear(d_model, num_techs)
-        self.decision_head = nn.Linear(d_model, num_decisions)
+        # 6 Dynamic Clausewitz IR Cross-Attention Pointer Heads (ZERO hardcoded focus/decision/tech/idea tables!)
+        self.focus_ptr = CrossAttentionPointerHead(d_model, ir_feat_dim, ptr_dim, noop_bias_init=-0.50)
+        self.decision_ptr = CrossAttentionPointerHead(d_model, ir_feat_dim, ptr_dim, noop_bias_init=1.00)
+        self.idea_ptr = CrossAttentionPointerHead(d_model, ir_feat_dim, ptr_dim, noop_bias_init=0.80)
+        self.tech_ptr = CrossAttentionPointerHead(d_model, ir_feat_dim, ptr_dim, noop_bias_init=-0.50)
+        self.doctrine_ptr = CrossAttentionPointerHead(d_model, ir_feat_dim, ptr_dim, noop_bias_init=0.30)
+        self.event_ptr = CrossAttentionPointerHead(d_model, ir_feat_dim, ptr_dim, noop_bias_init=-4.00)
         self.exp_line_head = nn.Linear(d_model, num_exp_lines)
 
-        # Calibrated M1+M2+M3+V5 Factorized Binary-Gate Event Heads
+        # Calibrated Factorized Binary-Gate Tactical/Operational Macro Heads
         self.sticky_op_head = FactorizedEventHead(d_model, 20, hold_bias=1.60)
         self.design_op_head = FactorizedEventHead(d_model, 22, hold_bias=1.00)
         self.tank_op_head = FactorizedEventHead(d_model, 12, hold_bias=0.70)
         self.plane_op_head = FactorizedEventHead(d_model, 12, hold_bias=0.85)
         self.mio_op_head = FactorizedEventHead(d_model, 16, hold_bias=0.30)
         self.occ_intel_head = FactorizedEventHead(d_model, 14, hold_bias=0.60)
-        # 3-Faction Dedicated Naval Heads (Axis U-boats / Allied Escort+Overlord / Soviet Baltic+Black Sea!)
         self.naval_op_axis = FactorizedEventHead(d_model, 16, hold_bias=0.95)
         self.naval_op_allies = FactorizedEventHead(d_model, 16, hold_bias=0.95)
         self.naval_op_comintern = FactorizedEventHead(d_model, 16, hold_bias=0.95)
         self.diplo_proj_head = FactorizedEventHead(d_model, 14, hold_bias=0.40)
-        # V5 Explicit Convoy-Gated Inter-Nation Lend-Lease Head (`0=Hold`, `1..12 = eq/convoy shipment`)!
         self.lend_lease_head = FactorizedEventHead(d_model, 12, hold_bias=1.05)
 
-        self.register_buffer("nat_to_fac", torch.tensor(NATION_FACTION_8[:num_nations], dtype=torch.long))
+        self.register_buffer("nat_to_fac", torch.tensor(default_nat_to_fac(num_nations), dtype=torch.long))
 
-    def forward(
+    def encode_hidden(
         self,
         hist_obs: torch.Tensor,
         nation_id: torch.Tensor,
         op_cooldowns: torch.Tensor | None = None,
-    ):
+    ) -> tuple[torch.Tensor, torch.Tensor, torch.Tensor]:
         if hist_obs.dim() == 2:
             hist_obs = hist_obs.unsqueeze(1)
         b, t, _ = hist_obs.shape
@@ -326,11 +418,29 @@ class TemporalMacroBranchV5(nn.Module):
         if op_cooldowns is None:
             op_cooldowns = torch.ones((b, 9), dtype=h.dtype, device=h.device)
         h = h + self.cd_proj(op_cooldowns.to(h.dtype))
+        return h, nid, fac_id
 
+    def forward_pointer(
+        self,
+        hist_obs: torch.Tensor,
+        nation_id: torch.Tensor,
+        cand_feats: dict[str, torch.Tensor],
+        cand_masks: dict[str, torch.Tensor],
+        op_cooldowns: torch.Tensor | None = None,
+    ):
+        h, nid, fac_id = self.encode_hidden(hist_obs, nation_id, op_cooldowns)
         mu = self.cont_mu(h) + self.cont_mu_nation(nid)
         ls = self.cont_log_std.clamp(-2.5, -1.0)
 
-        # Route 3-Faction Dedicated Naval Head cleanly with zero gradient conflict!
+        ptr_logits = {
+            "focus": self.focus_ptr(h, cand_feats["focus"], cand_masks["focus"]),
+            "decision": self.decision_ptr(h, cand_feats["decision"], cand_masks["decision"]),
+            "idea": self.idea_ptr(h, cand_feats["idea"], cand_masks["idea"]),
+            "tech": self.tech_ptr(h, cand_feats["tech"], cand_masks["tech"]),
+            "doctrine": self.doctrine_ptr(h, cand_feats["doctrine"], cand_masks["doctrine"]),
+            "event": self.event_ptr(h, cand_feats["event"], cand_masks["event"]),
+        }
+
         ng_ax, no_ax = self.naval_op_axis(h)
         ng_al, no_al = self.naval_op_allies(h)
         ng_co, no_co = self.naval_op_comintern(h)
@@ -342,9 +452,7 @@ class TemporalMacroBranchV5(nn.Module):
         return (
             mu,
             ls,
-            self.focus_head(h),
-            self.tech_head(h),
-            self.decision_head(h),
+            ptr_logits,
             self.exp_line_head(h),
             self.sticky_op_head(h),
             self.design_op_head(h),
@@ -360,10 +468,11 @@ class TemporalMacroBranchV5(nn.Module):
 
 class TemporalMacroTransformerV5(nn.Module):
     """
-    V5 Single-Model CTDE Dual-Expert (Peace/War per-nation!) Temporal Macro Transformer:
-      - `d_model = 384`, `Fm = 160`, 8-Nation + 3-Faction FiLM, 3-Faction Naval Heads, Lend-Lease Head.
-      - **5-Group Independent PPO Log-Probs** (`econ / sys / mil / strat / lend_lease`).
-      - **8-Nation Omniscient Residual Critic** (sees all 8 nations' true live dashboards during CTDE training!).
+    V5 Native Clausewitz-IR Single-Model CTDE Dual-Expert (Peace/War per-tag!) Temporal Macro Transformer:
+      - `d_model = 384`, `Fm = 160`, Per-Tag + 3-Coalition FiLM, 6 Dynamic Cross-Attention Pointer Heads
+        (`focus / decision / idea / tech / doctrine / event`), 3-Coalition Naval Heads, Lend-Lease Head.
+      - **5-Group Independent PPO Log-Probs** (`econ / ir_pointers / mil / strat / lend_lease`).
+      - **Omniscient Multi-Tag Residual Critic** (sees all RL tags' live dashboards during CTDE training!).
     """
 
     def __init__(
@@ -373,31 +482,29 @@ class TemporalMacroTransformerV5(nn.Module):
         n_layers: int = 3,
         nhead: int = 8,
         max_hist: int = 16,
-        num_focuses: int = 32,
-        num_techs: int = 40,
-        num_decisions: int = 20,
+        ir_feat_dim: int = IR_CAND_FEAT_DIM,
+        ptr_dim: int = 128,
         num_nations: int = NUM_NATIONS_V5,
     ) -> None:
         super().__init__()
         self.macro_dim = macro_dim
         self.cont_dim = 17
         self.max_hist = max_hist
-        self.num_focuses = num_focuses
-        self.num_techs = num_techs
-        self.num_decisions = num_decisions
+        self.ir_feat_dim = ir_feat_dim
+        self.ptr_dim = ptr_dim
         self.num_exp_lines = 10
         self.num_nations = num_nations
 
         self.peace_branch = TemporalMacroBranchV5(
             macro_dim, d_model, n_layers, nhead, max_hist,
-            num_focuses, num_techs, num_decisions, self.num_exp_lines, num_nations,
+            ir_feat_dim, ptr_dim, self.num_exp_lines, num_nations,
         )
         self.war_branch = TemporalMacroBranchV5(
             macro_dim, d_model, n_layers, nhead, max_hist,
-            num_focuses, num_techs, num_decisions, self.num_exp_lines, num_nations,
+            ir_feat_dim, ptr_dim, self.num_exp_lines, num_nations,
         )
 
-        # 8-Nation Omniscient L3 Critic (CTDE training only — Actor NEVER touches `all_nations_obs`!)
+        # Omniscient Multi-Tag L3 Critic (CTDE training only — Actor NEVER touches `all_nations_obs`!)
         self.critic_nat_enc = nn.Sequential(
             nn.Linear(macro_dim, 48),
             nn.LayerNorm(48),
@@ -418,7 +525,6 @@ class TemporalMacroTransformerV5(nn.Module):
             nn.LayerNorm(512),
         )
         self.critic_out = nn.Linear(512, 1)
-        self._act_cg_cache: dict[tuple, tuple] = {}
 
     def actor_parameters(self):
         for n, p in self.named_parameters():
@@ -462,8 +568,8 @@ class TemporalMacroTransformerV5(nn.Module):
         all_nations_obs: torch.Tensor | None = None,
     ) -> torch.Tensor:
         """
-        `hist_obs`: `[M, T_hist, 160]`, `nation_id`: `[M]` (`0..7`),
-        `all_nations_obs`: `[M, 8, 160]` (full 8-nation true state for each sample's env; optional at inference!).
+        `hist_obs`: `[M, T_hist, 160]`, `nation_id`: `[M]` (`0..N_rl-1`),
+        `all_nations_obs`: `[M, N_rl, 160]` (full multi-tag state for CTDE training; optional at inference).
         """
         if hist_obs.dim() == 2:
             hist_obs = hist_obs.unsqueeze(1)
@@ -472,7 +578,7 @@ class TemporalMacroTransformerV5(nn.Module):
         if all_nations_obs is None:
             g_flat = torch.zeros((m, self.num_nations * 48), dtype=cur.dtype, device=cur.device)
         else:
-            g_enc = self.critic_nat_enc(all_nations_obs.to(cur.dtype))  # [M, 8, 48]
+            g_enc = self.critic_nat_enc(all_nations_obs.to(cur.dtype))  # [M, N_rl, 48]
             g_flat = g_enc.reshape(m, self.num_nations * 48)
         ne = self.critic_nation_emb(nation_id.long().clamp(0, self.num_nations - 1)).to(cur.dtype)
         c_in = torch.cat([cur, hist_obs.mean(dim=1), g_flat, ne], dim=-1)
@@ -480,13 +586,16 @@ class TemporalMacroTransformerV5(nn.Module):
         h = F.gelu(h + self.critic_res(h))
         return self.critic_out(h).squeeze(-1)
 
-    def forward_all(
+    def forward_pointer(
         self,
         hist_obs: torch.Tensor,
         nation_id: torch.Tensor,
+        cand_feats: dict[str, torch.Tensor],
+        cand_masks: dict[str, torch.Tensor],
         all_nations_obs: torch.Tensor | None = None,
         op_cooldowns: torch.Tensor | None = None,
     ):
+        """Dual Peace/War forward pass scoring all 6 dynamic Clausewitz IR pointer candidate sets."""
         if hist_obs.dim() == 2:
             hist_obs = hist_obs.unsqueeze(1)
         cur = hist_obs[:, -1, :]
@@ -497,32 +606,40 @@ class TemporalMacroTransformerV5(nn.Module):
         cd = op_cooldowns if op_cooldowns is not None else torch.ones((b, 9), dtype=cur.dtype, device=dev)
 
         if bool(is_war.all().item()):
-            mu, ls, fl, tl, dl, el, sop, dop, tkp, plp, miop, oip, nvp, dpp, llp = self.war_branch(hist_obs, nid, cd)
+            mu, ls, ptr_logits, el, sop, dop, tkp, plp, miop, oip, nvp, dpp, llp = self.war_branch.forward_pointer(
+                hist_obs, nid, cand_feats, cand_masks, cd
+            )
             log_std = ls.unsqueeze(0).expand(b, -1)
         elif bool((~is_war).all().item()):
-            mu, ls, fl, tl, dl, el, sop, dop, tkp, plp, miop, oip, nvp, dpp, llp = self.peace_branch(hist_obs, nid, cd)
+            mu, ls, ptr_logits, el, sop, dop, tkp, plp, miop, oip, nvp, dpp, llp = self.peace_branch.forward_pointer(
+                hist_obs, nid, cand_feats, cand_masks, cd
+            )
             log_std = ls.unsqueeze(0).expand(b, -1)
         else:
             p_idx = torch.nonzero(~is_war, as_tuple=False).squeeze(-1)
             w_idx = torch.nonzero(is_war, as_tuple=False).squeeze(-1)
-            pmu, pls, pfl, ptl, pdl, pel, psop, pdop, ptkp, pplp, pmiop, poip, pnvp, pdpp, pllp = self.peace_branch(
-                hist_obs[p_idx], nid[p_idx], cd[p_idx]
+            p_cf = {k: cand_feats[k][p_idx] for k in POINTER_HEADS}
+            p_cm = {k: cand_masks[k][p_idx] for k in POINTER_HEADS}
+            w_cf = {k: cand_feats[k][w_idx] for k in POINTER_HEADS}
+            w_cm = {k: cand_masks[k][w_idx] for k in POINTER_HEADS}
+            pmu, pls, p_ptr, pel, psop, pdop, ptkp, pplp, pmiop, poip, pnvp, pdpp, pllp = self.peace_branch.forward_pointer(
+                hist_obs[p_idx], nid[p_idx], p_cf, p_cm, cd[p_idx]
             )
-            wmu, wls, wfl, wtl, wdl, wel, wsop, wdop, wtkp, wplp, wmiop, woip, wnvp, wdpp, wllp = self.war_branch(
-                hist_obs[w_idx], nid[w_idx], cd[w_idx]
+            wmu, wls, w_ptr, wel, wsop, wdop, wtkp, wplp, wmiop, woip, wnvp, wdpp, wllp = self.war_branch.forward_pointer(
+                hist_obs[w_idx], nid[w_idx], w_cf, w_cm, cd[w_idx]
             )
             mu = torch.empty((b, 17), dtype=pmu.dtype, device=dev)
             log_std = torch.empty((b, 17), dtype=pls.dtype, device=dev)
-            fl = torch.empty((b, self.num_focuses), dtype=pfl.dtype, device=dev)
-            tl = torch.empty((b, self.num_techs), dtype=ptl.dtype, device=dev)
-            dl = torch.empty((b, self.num_decisions), dtype=pdl.dtype, device=dev)
             el = torch.empty((b, self.num_exp_lines), dtype=pel.dtype, device=dev)
             mu[p_idx] = pmu; mu[w_idx] = wmu
             log_std[p_idx] = pls.unsqueeze(0); log_std[w_idx] = wls.unsqueeze(0)
-            fl[p_idx] = pfl; fl[w_idx] = wfl
-            tl[p_idx] = ptl; tl[w_idx] = wtl
-            dl[p_idx] = pdl; dl[w_idx] = wdl
             el[p_idx] = pel; el[w_idx] = wel
+            ptr_logits = {}
+            for k in POINTER_HEADS:
+                buf = torch.empty((b, p_ptr[k].shape[-1]), dtype=p_ptr[k].dtype, device=dev)
+                buf[p_idx] = p_ptr[k]
+                buf[w_idx] = w_ptr[k]
+                ptr_logits[k] = buf
             sop = self._merge_pair(b, dev, p_idx, w_idx, psop, wsop)
             dop = self._merge_pair(b, dev, p_idx, w_idx, pdop, wdop)
             tkp = self._merge_pair(b, dev, p_idx, w_idx, ptkp, wtkp)
@@ -534,69 +651,25 @@ class TemporalMacroTransformerV5(nn.Module):
             llp = self._merge_pair(b, dev, p_idx, w_idx, pllp, wllp)
 
         val = self.critic_value(hist_obs, nid, all_nations_obs)
-        return mu, log_std, fl, tl, dl, el, sop, dop, tkp, plp, miop, oip, nvp, dpp, llp, val
-
-    def _forward_all_static(
-        self,
-        hist_obs: torch.Tensor,
-        nation_id: torch.Tensor,
-        all_nations_obs: torch.Tensor | None = None,
-        op_cooldowns: torch.Tensor | None = None,
-        branch_mode: str = "auto",
-    ):
-        """100% branchless, zero-`.item()`, CUDAGraph-safe forward (`peace` / `war` / `auto` blend)."""
-        if hist_obs.dim() == 2:
-            hist_obs = hist_obs.unsqueeze(1)
-        cur = hist_obs[:, -1, :]
-        b = cur.shape[0]
-        dev = cur.device
-        nid = nation_id.long().clamp(0, self.num_nations - 1)
-        cd = op_cooldowns if op_cooldowns is not None else torch.ones((b, 9), dtype=cur.dtype, device=dev)
-
-        if branch_mode == "peace":
-            mu, ls, fl, tl, dl, el, sop, dop, tkp, plp, miop, oip, nvp, dpp, llp = self.peace_branch(hist_obs, nid, cd)
-            log_std = ls.unsqueeze(0).expand(b, -1)
-        elif branch_mode == "war":
-            mu, ls, fl, tl, dl, el, sop, dop, tkp, plp, miop, oip, nvp, dpp, llp = self.war_branch(hist_obs, nid, cd)
-            log_std = ls.unsqueeze(0).expand(b, -1)
-        else:
-            is_war_m = (cur[:, 84] >= 0.5).unsqueeze(-1)
-            pmu, pls, pfl, ptl, pdl, pel, psop, pdop, ptkp, pplp, pmiop, poip, pnvp, pdpp, pllp = self.peace_branch(hist_obs, nid, cd)
-            wmu, wls, wfl, wtl, wdl, wel, wsop, wdop, wtkp, wplp, wmiop, woip, wnvp, wdpp, wllp = self.war_branch(hist_obs, nid, cd)
-            mu = torch.where(is_war_m, wmu, pmu)
-            log_std = torch.where(is_war_m, wls.unsqueeze(0).expand(b, -1), pls.unsqueeze(0).expand(b, -1))
-            fl = torch.where(is_war_m, wfl, pfl)
-            tl = torch.where(is_war_m, wtl, ptl)
-            dl = torch.where(is_war_m, wdl, pdl)
-            el = torch.where(is_war_m, wel, pel)
-            sop = (torch.where(is_war_m, wsop[0], psop[0]), torch.where(is_war_m, wsop[1], psop[1]))
-            dop = (torch.where(is_war_m, wdop[0], pdop[0]), torch.where(is_war_m, wdop[1], pdop[1]))
-            tkp = (torch.where(is_war_m, wtkp[0], ptkp[0]), torch.where(is_war_m, wtkp[1], ptkp[1]))
-            plp = (torch.where(is_war_m, wplp[0], pplp[0]), torch.where(is_war_m, wplp[1], pplp[1]))
-            miop = (torch.where(is_war_m, wmiop[0], pmiop[0]), torch.where(is_war_m, wmiop[1], pmiop[1]))
-            oip = (torch.where(is_war_m, woip[0], poip[0]), torch.where(is_war_m, woip[1], poip[1]))
-            nvp = (torch.where(is_war_m, wnvp[0], pnvp[0]), torch.where(is_war_m, wnvp[1], pnvp[1]))
-            dpp = (torch.where(is_war_m, wdpp[0], pdpp[0]), torch.where(is_war_m, wdpp[1], pdpp[1]))
-            llp = (torch.where(is_war_m, wllp[0], pllp[0]), torch.where(is_war_m, wllp[1], pllp[1]))
-
-        val = self.critic_value(hist_obs, nid, all_nations_obs)
-        return mu, log_std, fl, tl, dl, el, sop, dop, tkp, plp, miop, oip, nvp, dpp, llp, val
+        return mu, log_std, ptr_logits, el, sop, dop, tkp, plp, miop, oip, nvp, dpp, llp, val
 
     @torch.no_grad()
-    def _act_grouped_raw(
+    def act_pointer(
         self,
         hist_obs: torch.Tensor,
         nation_id: torch.Tensor,
-        focus_mask: torch.Tensor,
-        tech_mask: torch.Tensor,
-        decision_mask: torch.Tensor,
+        cand_feats: dict[str, torch.Tensor],
+        cand_masks: dict[str, torch.Tensor],
         all_nations_obs: torch.Tensor | None = None,
         op_cooldowns: torch.Tensor | None = None,
         deterministic: bool = False,
-        branch_mode: str = "auto",
     ):
-        mu, log_std, fl, tl, dl, el, sop, dop, tkp, plp, miop, oip, nvp, dpp, llp, val = self._forward_all_static(
-            hist_obs, nation_id, all_nations_obs, op_cooldowns, branch_mode=branch_mode
+        """
+        Sample continuous macro allocations + ALL 6 dynamic Clausewitz IR pointers (`0=NoOp, 1..=K`)
+        + tactical/operational factorized heads, returning 5-group PPO log-probs `lp_groups [M, 5]` and `val [M]`.
+        """
+        mu, log_std, ptr_logits, el, sop, dop, tkp, plp, miop, oip, nvp, dpp, llp, val = self.forward_pointer(
+            hist_obs, nation_id, cand_feats, cand_masks, all_nations_obs, op_cooldowns
         )
         cur = hist_obs[:, -1, :] if hist_obs.dim() == 3 else hist_obs
         b = cur.shape[0]
@@ -610,21 +683,19 @@ class TemporalMacroTransformerV5(nn.Module):
         lp_c = (-0.5 * (((raw_c - mu) / std) ** 2 + 2.0 * log_std + math.log(2.0 * math.pi))).mean(dim=-1) * 4.0
         weights = self.raw_to_weights(raw_c)
 
-        f_act, lp_f, _ = _masked_categorical_sample(fl, focus_mask, deterministic)
-        t_act, lp_t, _ = _masked_categorical_sample(tl, tech_mask, deterministic)
-        d_act, lp_d_raw, _ = _masked_categorical_sample(dl, decision_mask, deterministic)
-        lp_d = lp_d_raw * (decision_mask.sum(dim=-1) >= 2).float()
+        ptr_acts: dict[str, torch.Tensor] = {}
+        lp_ptr_sum = torch.zeros((b,), dtype=torch.float32, device=dev)
+        for k in POINTER_HEADS:
+            act_k, lp_k, _ = CrossAttentionPointerHead.sample(ptr_logits[k], cand_masks[k], deterministic)
+            ptr_acts[k] = act_k.to(torch.uint8)
+            lp_ptr_sum = lp_ptr_sum + lp_k
 
         all_exp = torch.ones((b, self.num_exp_lines), dtype=torch.uint8, device=dev)
         always_on = torch.ones((b,), dtype=torch.bool, device=dev)
         has_div_xp = cur[:, 51] >= 0.05
         has_tank_xp = cur[:, 51] >= 0.075
         has_air_xp = cur[:, 52] >= 0.075
-        # Exact 1:1 parity with Rust `apply_lend_lease_op`: requires active war (or US Lend-Lease Act) & not capitulated!
-        # Note: `cur[:, 114]` is a per-nation union slot (`mefo` for GER=0, `bop` for ITA=1, `paranoia` for SOV=7, `us_ll` for 2..=6).
-        world_war = (cur[:, 112] > 0.5) | (cur[:, 113] > 0.5) | (cur[:, 144] > 0.5) | (cur[:, 145] > 0.5)
-        us_ll_flag = (nation_id >= 2) & (nation_id <= 6) & (cur[:, 114] > 0.5)
-        ll_unlocked = (cur[:, 156] < 0.5) & ((cur[:, 84] > 0.5) | us_ll_flag | ((nation_id == 6) & world_war))
+        ll_unlocked = (cur[:, 156] < 0.5) & ((cur[:, 84] > 0.5) | (cur[:, 114] > 0.5))
 
         exp_act, lp_e, _ = _masked_categorical_sample(el, all_exp, deterministic)
         sop_act, lp_s = _sample_factorized_cd(sop[0], sop[1], always_on, cd[:, 0], deterministic, 1.40)
@@ -643,115 +714,36 @@ class TemporalMacroTransformerV5(nn.Module):
         lp_groups = torch.stack(
             [
                 lp_c + 0.4 * (lp_e + lp_s),                                 # Group 0: Economy & Sticky Lines
-                lp_f + lp_t + lp_d,                                         # Group 1: Focus / Tech / Laws
+                lp_ptr_sum,                                                  # Group 1: 6 Clausewitz IR Pointer Heads
                 0.4 * (lp_ds + lp_tk + lp_pl + lp_mio + lp_oi),             # Group 2: Military Design / MIO / Intel
-                0.4 * (lp_nv + lp_dp),                                      # Group 3: Naval & Major Decisions / Projects
-                0.5 * lp_ll,                                                # Group 4: Inter-Nation Lend-Lease
+                0.4 * (lp_nv + lp_dp),                                      # Group 3: Naval & Major Ops
+                0.5 * lp_ll,                                                # Group 4: Inter-Tag Lend-Lease
             ],
             dim=-1,
         )
-        return raw_c, weights, f_act, t_act, d_act, exp_act, sop_act, des_act, m2_ops, m3_ops, ll_act, lp_groups, val
+        return raw_c, weights, ptr_acts, exp_act, sop_act, des_act, m2_ops, m3_ops, ll_act, lp_groups, val
 
-    @torch.no_grad()
-    def act_grouped(
-        self,
-        hist_obs: torch.Tensor,
-        nation_id: torch.Tensor,
-        focus_mask: torch.Tensor,
-        tech_mask: torch.Tensor,
-        decision_mask: torch.Tensor,
-        all_nations_obs: torch.Tensor | None = None,
-        op_cooldowns: torch.Tensor | None = None,
-        deterministic: bool = False,
-        branch_mode: str = "auto",
-    ):
-        """Returns 5-group log-probs `lp_groups [M, 5]` (`econ / sys / mil / strat / lend_lease`) + `ll_op`!
-        Automatically replays a static `CUDAGraph` during eval/rollout (~25x faster on Windows WDDM!)."""
-        if (not self.training) and (not torch.is_grad_enabled()) and hist_obs.is_cuda and hist_obs.shape[0] >= 32:
-            ac_on = torch.is_autocast_enabled("cuda")
-            ac_dt = torch.get_autocast_dtype("cuda") if ac_on else hist_obs.dtype
-            has_all = all_nations_obs is not None
-            has_cd = op_cooldowns is not None
-            key = (
-                tuple(hist_obs.shape), hist_obs.dtype,
-                has_all, all_nations_obs.dtype if has_all else None,
-                has_cd, op_cooldowns.dtype if has_cd else None,
-                deterministic, branch_mode, ac_on, ac_dt,
-            )
-            entry = self._act_cg_cache.get(key)
-            if entry is None:
-                ho_s = hist_obs.contiguous().clone()
-                nid_s = nation_id.contiguous().clone()
-                fm_s = focus_mask.contiguous().clone()
-                tm_s = tech_mask.contiguous().clone()
-                dm_s = decision_mask.contiguous().clone()
-                ao_s = all_nations_obs.contiguous().clone() if has_all else None
-                cd_s = op_cooldowns.contiguous().clone() if has_cd else None
-                s = torch.cuda.Stream()
-                s.wait_stream(torch.cuda.current_stream())
-                with torch.cuda.stream(s), torch.amp.autocast("cuda", enabled=ac_on, dtype=ac_dt, cache_enabled=False):
-                    for _ in range(2):
-                        outs = self._act_grouped_raw(ho_s, nid_s, fm_s, tm_s, dm_s, ao_s, cd_s, deterministic, branch_mode)
-                torch.cuda.current_stream().wait_stream(s)
-                cg = torch.cuda.CUDAGraph()
-                with torch.cuda.graph(cg), torch.amp.autocast("cuda", enabled=ac_on, dtype=ac_dt, cache_enabled=False):
-                    outs = self._act_grouped_raw(ho_s, nid_s, fm_s, tm_s, dm_s, ao_s, cd_s, deterministic, branch_mode)
-                cg.replay()
-                self._act_cg_cache[key] = (ho_s, nid_s, fm_s, tm_s, dm_s, ao_s, cd_s, cg, outs)
-                return tuple(t.clone() for t in outs)
-            ho_s, nid_s, fm_s, tm_s, dm_s, ao_s, cd_s, cg, outs = entry
-            ho_s.copy_(hist_obs)
-            nid_s.copy_(nation_id)
-            fm_s.copy_(focus_mask)
-            tm_s.copy_(tech_mask)
-            dm_s.copy_(decision_mask)
-            if ao_s is not None and all_nations_obs is not None:
-                ao_s.copy_(all_nations_obs)
-            if cd_s is not None and op_cooldowns is not None:
-                cd_s.copy_(op_cooldowns)
-            cg.replay()
-            return tuple(t.clone() for t in outs)
-        return self._act_grouped_raw(
-            hist_obs, nation_id, focus_mask, tech_mask, decision_mask,
-            all_nations_obs, op_cooldowns, deterministic, branch_mode,
-        )
-
-    @torch.no_grad()
-    def prior_dist(
-        self,
-        hist_obs: torch.Tensor,
-        nation_id: torch.Tensor,
-        op_cooldowns: torch.Tensor | None = None,
-    ):
-        """Return frozen reference distribution `(mu, log_std, fl, tl, dl, el)` for strictly convex analytic prior KL."""
-        mu, log_std, fl, tl, dl, el, *_ = self.forward_all(
-            hist_obs, nation_id, all_nations_obs=None, op_cooldowns=op_cooldowns
-        )
-        return mu, log_std, fl, tl, dl, el
-
-    def evaluate_grouped(
+    def evaluate_pointer(
         self,
         hist_obs: torch.Tensor,
         nation_id: torch.Tensor,
         raw_c: torch.Tensor,
-        f_act: torch.Tensor,
-        t_act: torch.Tensor,
-        d_act: torch.Tensor,
+        ptr_acts: dict[str, torch.Tensor],
         exp_act: torch.Tensor,
         sop_act: torch.Tensor,
         des_act: torch.Tensor,
         m2_ops: torch.Tensor,
         m3_ops: torch.Tensor,
         ll_act: torch.Tensor,
-        focus_mask: torch.Tensor,
-        tech_mask: torch.Tensor,
-        decision_mask: torch.Tensor,
+        cand_feats: dict[str, torch.Tensor],
+        cand_masks: dict[str, torch.Tensor],
         all_nations_obs: torch.Tensor | None = None,
         op_cooldowns: torch.Tensor | None = None,
-        return_dist: bool = False,
+        return_ptr_logits: bool = False,
     ):
-        mu, log_std, fl, tl, dl, el, sop, dop, tkp, plp, miop, oip, nvp, dpp, llp, val = self.forward_all(
-            hist_obs, nation_id, all_nations_obs, op_cooldowns
+        """Differentiable PPO + BC evaluation across continuous weights and all 6 Clausewitz IR Pointer Heads."""
+        mu, log_std, ptr_logits, el, sop, dop, tkp, plp, miop, oip, nvp, dpp, llp, val = self.forward_pointer(
+            hist_obs, nation_id, cand_feats, cand_masks, all_nations_obs, op_cooldowns
         )
         mu = mu.float()
         log_std = log_std.float()
@@ -760,20 +752,21 @@ class TemporalMacroTransformerV5(nn.Module):
         lp_c = (-0.5 * (((raw_c.float() - mu) / std) ** 2 + 2.0 * log_std + math.log(2.0 * math.pi))).mean(dim=-1) * 4.0
         ent_c = (0.5 + 0.5 * math.log(2.0 * math.pi) + log_std).mean(dim=-1)
 
-        lp_f, ent_f = _masked_categorical_eval(fl, focus_mask, f_act, min_choices=1)
-        lp_t, ent_t = _masked_categorical_eval(tl, tech_mask, t_act, min_choices=1)
-        lp_d, ent_d = _masked_categorical_eval(dl, decision_mask, d_act, min_choices=2)
-
         b = cur.shape[0]
         dev = cur.device
+        lp_ptr_sum = torch.zeros((b,), dtype=torch.float32, device=dev)
+        ent_ptr_sum = torch.zeros((b,), dtype=torch.float32, device=dev)
+        for k in POINTER_HEADS:
+            lp_k, ent_k = CrossAttentionPointerHead.eval_lp_ent(ptr_logits[k], cand_masks[k], ptr_acts[k])
+            lp_ptr_sum = lp_ptr_sum + lp_k
+            ent_ptr_sum = ent_ptr_sum + ent_k
+
         all_exp = torch.ones((b, self.num_exp_lines), dtype=torch.uint8, device=dev)
         always_on = torch.ones((b,), dtype=torch.bool, device=dev)
         has_div_xp = cur[:, 51] >= 0.05
         has_tank_xp = cur[:, 51] >= 0.075
         has_air_xp = cur[:, 52] >= 0.075
-        world_war = (cur[:, 112] > 0.5) | (cur[:, 113] > 0.5) | (cur[:, 144] > 0.5) | (cur[:, 145] > 0.5)
-        us_ll_flag = (nation_id >= 2) & (nation_id <= 6) & (cur[:, 114] > 0.5)
-        ll_unlocked = (cur[:, 156] < 0.5) & ((cur[:, 84] > 0.5) | us_ll_flag | ((nation_id == 6) & world_war))
+        ll_unlocked = (cur[:, 156] < 0.5) & ((cur[:, 84] > 0.5) | (cur[:, 114] > 0.5))
 
         lp_e, ent_e = _masked_categorical_eval(el, all_exp, exp_act, min_choices=1)
         lp_s, ent_s = FactorizedEventHead.eval_lp_ent(sop[0], sop[1], sop_act, always_on)
@@ -789,18 +782,18 @@ class TemporalMacroTransformerV5(nn.Module):
         lp_groups = torch.stack(
             [
                 lp_c + 0.4 * (lp_e + lp_s),
-                lp_f + lp_t + lp_d,
+                lp_ptr_sum,
                 0.4 * (lp_ds + lp_tk + lp_pl + lp_mio + lp_oi),
                 0.4 * (lp_nv + lp_dp),
                 0.5 * lp_ll,
             ],
             dim=-1,
         )
-        total_ent = ent_c + ent_f + ent_t + ent_d + 0.2 * (
+        total_ent = ent_c + ent_ptr_sum + 0.2 * (
             ent_e + ent_s + ent_ds + ent_tk + ent_pl + ent_mio + ent_oi + ent_nv + ent_dp + ent_ll
         )
-        if return_dist:
-            return lp_groups, total_ent, val, (mu, log_std, fl, tl, dl, el)
+        if return_ptr_logits:
+            return lp_groups, total_ent, val, ptr_logits, (mu, log_std)
         return lp_groups, total_ent, val
 
 
@@ -855,7 +848,7 @@ class TheaterTransformerV5(nn.Module):
         nn.init.ones_(self.nation_gamma.weight)
         nn.init.zeros_(self.nation_beta.weight)
         self.macro_cond = nn.Linear(macro_dim, d_model)
-        self.register_buffer("nat_to_fac", torch.tensor(NATION_FACTION_8[:num_nations], dtype=torch.long))
+        self.register_buffer("nat_to_fac", torch.tensor(default_nat_to_fac(num_nations), dtype=torch.long))
 
         self.up_dir = nn.Sequential(
             nn.ConvTranspose2d(d_model, 96, kernel_size=2, stride=2),  # 12x18 -> 24x36 (norm-free Tensor Core!)
@@ -1700,7 +1693,12 @@ class MegaV5TacticalGNNNet(nn.Module):
 __all__ = [
     "NUM_NATIONS_V5",
     "NUM_FACTIONS_V5",
+    "DEFAULT_NAT_COALITION_6",
     "NATION_FACTION_8",
+    "IR_CAND_FEAT_DIM",
+    "POINTER_HEADS",
+    "default_nat_to_fac",
+    "CrossAttentionPointerHead",
     "TCResBlock",
     "TurboDualScaleFPN",
     "GlobalSpatialCriticV5",

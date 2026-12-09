@@ -44,12 +44,15 @@ import torch.nn.functional as F
 
 import me_sim_py
 from me_rl.mega_v5_model import (
-    NATION_FACTION_8,
+    DEFAULT_NAT_COALITION_6,
     NUM_FACTIONS_V5,
     NUM_NATIONS_V5,
+    POINTER_HEADS,
+    CrossAttentionPointerHead,
     MegaV5TacticalGNNNet,
     TemporalMacroTransformerV5,
     TheaterTransformerV5,
+    default_nat_to_fac,
 )
 from me_rl.obs_gpu import GpuObsBuilder
 from me_rl.train_mega import _masked_ce_smooth, intel_counter_teacher_weights
@@ -57,9 +60,9 @@ from me_rl.train_mega_v4 import MacroHistoryRing
 from me_rl.train_mega_v45_league import update_ema
 from me_rl.train_ppo import RunningReturnNorm
 
-NATION_NAMES = ("GER", "ITA", "AXM", "ENG", "FRA", "ALM", "USA", "SOV")
+NATION_NAMES = ("GER", "ITA", "ENG", "FRA", "USA", "SOV")
 FACTION_NAMES = ("Axis", "Allies", "Comintern")
-FACTION_NATIONS = ((0, 1, 2), (3, 4, 5, 6), (7,))
+FACTION_NATIONS = ((0, 1), (2, 3, 4), (5,))
 YIELD_EXIT_CODE = 75
 
 
@@ -167,25 +170,174 @@ def _popart_update(rn: RunningReturnNorm, returns: torch.Tensor, head_linear: nn
         if head_linear.bias is not None:
             head_linear.bias.mul_(scale).add_(shift)
 
-# Per-nation focus priorities mirroring `grand_systems.rs` (all 8 nations!)
-FOCUS_PRIO_V5: dict[int, list[int]] = {
-    0: [0, 1, 3, 4, 11, 16, 7, 8, 14, 17, 18, 5, 10, 12, 21, 22, 23, 27, 28, 29, 15, 20, 6, 24, 30, 31],
-    1: [0, 1, 2, 3, 8, 16, 17, 18, 7, 11, 13, 21, 22, 27, 28, 10, 24, 29, 20, 15],
-    2: [0, 1, 2, 3, 4, 8, 11, 12, 13, 21, 22, 23, 7, 9, 15, 16, 17, 27, 28],
-    3: [0, 1, 6, 27, 28, 29, 16, 17, 18, 3, 4, 11, 12, 13, 8, 31, 21, 22, 14, 15],
-    4: [0, 11, 12, 1, 21, 22, 4, 6, 16, 18, 25, 26, 7, 27, 28, 9, 13, 15, 10],
-    5: [0, 1, 2, 3, 4, 8, 11, 12, 13, 21, 22, 23, 7, 9, 15, 16, 17, 27, 28],
-    6: [0, 1, 2, 5, 11, 3, 4, 12, 8, 14, 13, 15, 7, 9, 21, 22, 23, 27, 28, 29, 17, 19, 20, 26],
-    7: [0, 11, 12, 13, 1, 3, 8, 5, 4, 7, 6, 9, 15, 21, 25, 26, 10, 20, 16, 18, 22, 24, 27, 28, 29, 31],
-}
+class OrganicSnapshotPool:
+    """
+    Bit-exact Organic Snapshot Pool for multi-era WWII curriculum (`1939`, `1940`, `1941+`):
+      - Stores genuine serialized `SimSnapshot` bytes captured via `env.capture_snapshot(env_idx)`
+        from live self-play trajectories (ZERO synthetic or hand-fabricated war states!).
+      - Restores bit-exact world state (`SimState` + `ScriptState` + `SimRng`) via `env.restore_snapshot(...)`.
+    """
 
-# Exact 1:1 parity with Rust `grand_systems.rs::TECH_TREE[40]` years!
-TECH_YEARS = [
-    1936, 1937, 1939, 1941, 1936, 1937, 1939, 1936, 1937, 1939,
-    1936, 1937, 1939, 1936, 1939, 1937, 1940, 1936, 1936, 1938,
-    1940, 1936, 1937, 1940, 1936, 1939, 1942, 1940, 1936, 1939,
-    1942, 1936, 1940, 1936, 1940, 1939, 1941, 1942, 1940, 1940,
-]
+    ERAS = ("1939", "1940", "1941+")
+
+    def __init__(self, max_per_era: int = 64) -> None:
+        self.max_per_era = max(1, int(max_per_era))
+        self.buckets: dict[str, list[bytes]] = {e: [] for e in self.ERAS}
+
+    @staticmethod
+    def era_for_day(day: int) -> str:
+        # Day 0 = 1936-01-01; ~1460 = 1940-01-01; ~1825 = 1941-01-01
+        if day < 1460:
+            return "1939"
+        if day < 1825:
+            return "1940"
+        return "1941+"
+
+    def add(self, era: str, snap: bytes) -> None:
+        key = era if era in self.buckets else "1941+"
+        bkt = self.buckets[key]
+        if len(bkt) >= self.max_per_era:
+            bkt.pop(0)
+        bkt.append(snap)
+
+    def capture_from_env(self, env: me_sim_py.MeVecEnv, env_idx: int, day: int) -> str:
+        era = self.era_for_day(day)
+        snap = env.capture_snapshot(env_idx)
+        self.add(era, snap)
+        return era
+
+    def sample(self, era: str | None = None) -> bytes | None:
+        if era is not None:
+            bkt = self.buckets.get(era, [])
+            return random.choice(bkt) if bkt else None
+        non_empty = [e for e in self.ERAS if self.buckets[e]]
+        if not non_empty:
+            return None
+        return random.choice(self.buckets[random.choice(non_empty)])
+
+    def restore_to_env(self, env: me_sim_py.MeVecEnv, env_idx: int, era: str | None = None) -> bool:
+        snap = self.sample(era)
+        if snap is None:
+            return False
+        env.restore_snapshot(env_idx, snap)
+        return True
+
+    def counts(self) -> dict[str, int]:
+        return {e: len(self.buckets[e]) for e in self.ERAS}
+
+
+def cands_to_nation_major(
+    cands_np: dict[str, np.ndarray],
+    device: torch.device,
+) -> tuple[dict[str, torch.Tensor], dict[str, torch.Tensor], dict[str, torch.Tensor]]:
+    """
+    Convert env-major `env.get_l3_candidates()` (`[B, N_rl, K, 32]`) -> nation-major `[N_rl * B, K, 32]`
+    tensors aligned 1:1 with `env.get_macro_obs_all()` (`[N_rl * B, 160]`).
+    Returns `(cand_feats, cand_masks, cand_teachers)` keyed by `POINTER_HEADS`.
+    """
+    cand_feats: dict[str, torch.Tensor] = {}
+    cand_masks: dict[str, torch.Tensor] = {}
+    cand_teachers: dict[str, torch.Tensor] = {}
+    for k in POINTER_HEADS:
+        f_arr = cands_np[f"{k}_feats"]                                     # [B, N_rl, K, 32]
+        m_arr = cands_np[f"{k}_mask"]                                      # [B, N_rl, K]
+        t_arr = cands_np[f"{k}_teacher"]                                   # [B, N_rl]
+        b, n_rl, k_dim, f_dim = f_arr.shape
+        cand_feats[k] = torch.from_numpy(
+            np.ascontiguousarray(f_arr.transpose(1, 0, 2, 3).reshape(n_rl * b, k_dim, f_dim))
+        ).to(device)
+        cand_masks[k] = torch.from_numpy(
+            np.ascontiguousarray(m_arr.transpose(1, 0, 2).reshape(n_rl * b, k_dim))
+        ).to(device)
+        cand_teachers[k] = torch.from_numpy(
+            np.ascontiguousarray(t_arr.transpose(1, 0).reshape(n_rl * b), dtype=np.int64)
+        ).to(device)
+    return cand_feats, cand_masks, cand_teachers
+
+
+def extract_compiled_pointer_teachers(
+    cands_np: dict[str, np.ndarray],
+    device: torch.device,
+) -> dict[str, torch.Tensor]:
+    """
+    Extract 100% compiled Clausewitz AI teacher targets (`0=NoOp, 1..=K`) from `env.get_l3_candidates()`
+    (derived directly from compiled `ai_strategy_plans`, `ai_will_do`, and `ai_chance` — ZERO hardcoded tables!).
+    """
+    teachers: dict[str, torch.Tensor] = {}
+    for k in POINTER_HEADS:
+        t_arr = cands_np[f"{k}_teacher"]                                   # [B, N_rl]
+        b, n_rl = t_arr.shape
+        teachers[k] = torch.from_numpy(
+            np.ascontiguousarray(t_arr.transpose(1, 0).reshape(n_rl * b), dtype=np.int64)
+        ).to(device)
+    return teachers
+
+
+def m5_pointer_teacher_bc_loss(
+    ptr_logits: dict[str, torch.Tensor],
+    cand_masks: dict[str, torch.Tensor],
+    cand_teachers: dict[str, torch.Tensor],
+    label_smoothing: float = 0.05,
+) -> torch.Tensor:
+    """Masked Cross-Entropy BC loss over LEGAL slots only (`0=NoOp` + `cand_mask==1`) across all 6 pointer heads."""
+    first_t = next(iter(ptr_logits.values()))
+    total = first_t.new_zeros((), dtype=torch.float32)
+    for k in POINTER_HEADS:
+        logits_k = ptr_logits[k].float()                                   # [M, 1 + K]
+        mask_k = cand_masks[k]                                             # [M, K]
+        tgt_k = cand_teachers[k].long().clamp(0, logits_k.shape[-1] - 1)   # [M]
+        has_cand = mask_k.sum(dim=-1) > 0
+        if bool(has_cand.any().item()):
+            l_sel = logits_k[has_cand]                                     # [S, 1 + K]
+            m_sel = mask_k[has_cand]                                       # [S, K]
+            t_sel = tgt_k[has_cand]                                        # [S]
+            ones_noop = torch.ones((l_sel.shape[0], 1), dtype=torch.bool, device=l_sel.device)
+            full_mask = torch.cat([ones_noop, m_sel > 0], dim=-1)          # [S, 1 + K]
+            log_p = F.log_softmax(l_sel.masked_fill(~full_mask, -1e9), dim=-1)
+            nll = -log_p.gather(-1, t_sel.unsqueeze(-1)).squeeze(-1)
+            if label_smoothing > 0.0:
+                mf = full_mask.float()
+                smooth_nll = -(log_p.masked_fill(~full_mask, 0.0) * mf).sum(dim=-1) / mf.sum(dim=-1).clamp_min(1.0)
+                loss_k = ((1.0 - label_smoothing) * nll + label_smoothing * smooth_nll).mean()
+            else:
+                loss_k = nll.mean()
+            total = total + loss_k
+    return total
+
+
+def apply_l3_pointer_from_nation_major(
+    env: me_sim_py.MeVecEnv,
+    weights_nb: np.ndarray,
+    ptr_acts_nb: dict[str, np.ndarray],
+    cands_np: dict[str, np.ndarray],
+    b: int,
+    n_rl: int,
+    skip_mask: np.ndarray | None = None,
+    only_peace: bool = False,
+) -> dict:
+    """Transpose nation-major `[N_rl * B, ...]` L3 outputs -> env-major `[B, N_rl, ...]` and apply to `MeVecEnv`."""
+    w_bn = np.ascontiguousarray(weights_nb.reshape(n_rl, b, -1).transpose(1, 0, 2), dtype=np.float32)
+    p_bn = {
+        k: np.ascontiguousarray(ptr_acts_nb[k].reshape(n_rl, b).transpose(1, 0), dtype=np.uint8)
+        for k in POINTER_HEADS
+    }
+    return env.apply_l3_pointer_actions(
+        w_bn,
+        p_bn["focus"],
+        p_bn["decision"],
+        p_bn["idea"],
+        p_bn["tech"],
+        p_bn["doctrine"],
+        p_bn["event"],
+        cands_np["focus_ids"],
+        cands_np["decision_ids"],
+        cands_np["idea_ids"],
+        cands_np["tech_ids"],
+        cands_np["doctrine_ids"],
+        cands_np["event_ids"],
+        skip_mask=skip_mask,
+        only_peace=only_peace,
+    )
 
 
 class OpCooldownTrackerV5:
@@ -614,77 +766,25 @@ def _apply_l2_nation(
     )
 
 
-def _teacher_discrete_targets_v5(
-    m_np: np.ndarray,
-    nid_np: np.ndarray,
-    fm_np: np.ndarray,
-    tm_np: np.ndarray,
-    dm_np: np.ndarray,
-) -> tuple[np.ndarray, np.ndarray, np.ndarray]:
-    """Historically grounded + Intel-Counter-Build Focus / Tech / Decision targets for ALL 8 nations."""
-    n = m_np.shape[0]
-    f_tgt = np.zeros(n, dtype=np.int64)
-    t_tgt = np.zeros(n, dtype=np.int64)
-    d_tgt = np.zeros(n, dtype=np.int64)
-    base_tech_prio = [17, 18, 0, 10, 21, 1, 11, 19, 22, 2, 12, 13, 15, 20, 23, 3]
-
-    for i in range(n):
-        c = int(nid_np[i]) % NUM_NATIONS_V5
-        yr = 1936.0 + float(m_np[i, 86]) * 8.0
-        enemy_arm = float(m_np[i, 71])
-        enemy_air = float(m_np[i, 72])
-        is_war = float(m_np[i, 84]) > 0.5
-
-        f_prio = FOCUS_PRIO_V5.get(c, FOCUS_PRIO_V5[0])
-        picked_f = 0
-        for fid in f_prio:
-            if fm_np[i, fid] == 1:
-                picked_f = fid
-                break
-        else:
-            nz = np.flatnonzero(fm_np[i])
-            if nz.size > 0:
-                picked_f = int(nz[0])
-        f_tgt[i] = picked_f
-
-        ind_branch = [4, 5, 6] if c in (0, 6) else [7, 8, 9]
-        extra = [31, 32, 33, 34, 25, 29, 35, 38, 39, 36, 26, 30, 16, 14, 27, 37] if (enemy_arm > 0.25 or enemy_air > 0.35) else [25, 29, 35, 38, 39, 31, 33, 36, 32, 34, 16, 14, 27, 26, 30, 37]
-        t_prio = base_tech_prio + ind_branch + extra
-        picked_t = 0
-        for tid in t_prio:
-            if tm_np[i, tid] == 1 and TECH_YEARS[tid] <= yr + 1.5:
-                picked_t = tid
-                break
-        else:
-            nz = np.flatnonzero(tm_np[i])
-            if nz.size > 0:
-                picked_t = int(nz[0])
-        t_tgt[i] = picked_t
-
-        # Guard trade law decisions (5=Free, 6=Export, 7=Limited, 8=Closed) against war/peace flip-flopping!
-        cur_tl = int(round(float(m_np[i, 54]) * 3.0))
-        d_prio = [17, 18, 3, 2, 1, 14, 13, 10, 9, 16, 7, 15, 4, 11] if is_war else [17, 18, 13, 15, 2, 3, 6, 14, 16, 9, 10, 1]
-        picked_d = 0
-        for did in d_prio:
-            if dm_np[i, did] == 1:
-                if did == 7 and cur_tl >= 2:
-                    continue
-                if did == 6 and cur_tl <= 1:
-                    continue
-                picked_d = did
-                break
-        d_tgt[i] = picked_d
-
-    return f_tgt, t_tgt, d_tgt
-
-
 @torch.no_grad()
-def intel_counter_teacher_weights_v5(all_m: torch.Tensor, all_nid: torch.Tensor) -> torch.Tensor:
-    """V5 8-Nation teacher weights with authentic per-nation CIV->MIL pivot years (`GER/ITA/AXM 1938.5, ENG/FRA/ALM 1938.6, USA 1940.6, SOV 1939.5`)."""
+def intel_counter_teacher_weights_v5(
+    all_m: torch.Tensor,
+    all_nid: torch.Tensor,
+    num_nations: int = NUM_NATIONS_V5,
+) -> torch.Tensor:
+    """V5 multi-tag teacher weights with authentic CIV->MIL pivot years (`GER/ITA 1938.5, ENG/FRA 1938.6, USA 1940.6, SOV 1939.5`)."""
     w = intel_counter_teacher_weights(all_m[:, :128]).clone()
     dev = all_m.device
-    cut_tbl = torch.tensor([0.31, 0.31, 0.31, 0.33, 0.33, 0.33, 0.575, 0.44], dtype=torch.float32, device=dev)
-    civ_cutoff = cut_tbl[all_nid.long().clamp(0, 7)]
+    if num_nations == 6:
+        cut_tbl = torch.tensor([0.31, 0.31, 0.33, 0.33, 0.575, 0.44], dtype=torch.float32, device=dev)
+        usa_idx = 4
+    elif num_nations == 8:
+        cut_tbl = torch.tensor([0.31, 0.31, 0.31, 0.33, 0.33, 0.33, 0.575, 0.44], dtype=torch.float32, device=dev)
+        usa_idx = 6
+    else:
+        cut_tbl = torch.full((max(1, num_nations),), 0.33, dtype=torch.float32, device=dev)
+        usa_idx = -1
+    civ_cutoff = cut_tbl[all_nid.long().clamp(0, cut_tbl.shape[0] - 1)]
     war = all_m[:, 84]
     yr_norm = all_m[:, 86]
     own_mil = all_m[:, 1]
@@ -692,7 +792,7 @@ def intel_counter_teacher_weights_v5(all_m: torch.Tensor, all_nid: torch.Tensor)
     slot_util = all_m[:, 8]
     is_civ_boom = (war < 0.5) & (yr_norm < civ_cutoff)
     is_late_peace = (war < 0.5) & (yr_norm >= civ_cutoff)
-    enemy_early_mil = (opp_mil > own_mil * 1.35) & (war < 0.5) & (yr_norm > 0.20) & (all_nid != 6)
+    enemy_early_mil = (opp_mil > own_mil * 1.35) & (war < 0.5) & (yr_norm > 0.20) & (all_nid != usa_idx)
     is_early_war = (war >= 0.5) & (yr_norm < 0.62) & (slot_util < 0.85)
 
     civ_w = torch.where(
@@ -739,53 +839,46 @@ def warmstart_l3_v5(
     device: torch.device,
     steps: int = 160,
 ) -> dict[str, torch.Tensor]:
-    """8-Nation Full-System BC Warm-Start for `TemporalMacroTransformerV5` + returns frozen prior state_dict."""
+    """Native Clausewitz-IR Multi-Tag Pointer BC Warm-Start using compiled AI plans / `ai_will_do` / `ai_chance`."""
     if steps <= 0:
         return copy.deepcopy(layer3.state_dict())
     t0 = time.perf_counter()
-    env.reset_all(0, 0)
+    env.reset_all()
     b = env.num_envs
-    nn_cnt = env.num_nations
-    obs_list, fm_list, tm_list, dm_list, nid_list = [], [], [], [], []
-    archs = [np.random.randint(0, 5, size=b, dtype=np.uint8) for _ in range(nn_cnt)]
+    nn_cnt = int(getattr(env, "num_rl_tags", env.num_nations))
     base_nid = np.repeat(np.arange(nn_cnt, dtype=np.int64), b)
 
-    n_collect = 32
+    obs_list: list[np.ndarray] = []
+    nid_list: list[np.ndarray] = []
+    cf_lists: dict[str, list[torch.Tensor]] = {k: [] for k in POINTER_HEADS}
+    cm_lists: dict[str, list[torch.Tensor]] = {k: [] for k in POINTER_HEADS}
+    ct_lists: dict[str, list[torch.Tensor]] = {k: [] for k in POINTER_HEADS}
+
+    n_collect = 24
     for _ in range(n_collect):
-        obs_list.append(env.get_macro_obs_all())
-        ms = env.get_macro_masks_all()
-        fm_list.append(ms["focus_mask"]); tm_list.append(ms["tech_mask"]); dm_list.append(ms["decision_mask"])
+        m_obs = env.get_macro_obs_all()
+        cands = env.get_l3_candidates()
+        cf_i, cm_i, ct_i = cands_to_nation_major(cands, torch.device("cpu"))
+        obs_list.append(m_obs)
         nid_list.append(base_nid)
-        for c in range(nn_cnt):
-            env.apply_macro_archetype(c, archs[c])
-        wc = env.get_war_clock()
-        if np.any(wc["war_active"] == 0):
-            env.step_peace_days(28)
-        else:
-            zeros_u = np.zeros((b, env.num_units), dtype=np.uint8)
-            zeros_f = np.zeros((b, env.num_units), dtype=np.float32)
-            bm = np.full(b, 0xFF, dtype=np.uint8)
-            ba = np.stack(archs, axis=1)
-            env.step_multi_nation(zeros_u, zeros_u, zeros_f, bm, ba, True)
+        for k in POINTER_HEADS:
+            cf_lists[k].append(cf_i[k])
+            cm_lists[k].append(cm_i[k])
+            ct_lists[k].append(ct_i[k])
+        # Execute compiled teacher pointers so the collected trajectories span realistic 1936->1939 states!
+        w_t = intel_counter_teacher_weights_v5(
+            torch.from_numpy(m_obs), torch.from_numpy(base_nid), num_nations=nn_cnt
+        ).numpy()
+        t_ptr = {k: ct_i[k].numpy().astype(np.uint8) for k in POINTER_HEADS}
+        apply_l3_pointer_from_nation_major(env, w_t, t_ptr, cands, b, nn_cnt)
+        env.step_macro_days(28)
 
-    env.reset_all(0, 0)
-    obs_list.append(env.get_macro_obs_all())
-    ms0 = env.get_macro_masks_all()
-    fm_list.append(ms0["focus_mask"]); tm_list.append(ms0["tech_mask"]); dm_list.append(ms0["decision_mask"])
-    nid_list.append(base_nid)
-
-    m_np = np.concatenate(obs_list, axis=0)
-    fm_np = np.concatenate(fm_list, axis=0)
-    tm_np = np.concatenate(tm_list, axis=0)
-    dm_np = np.concatenate(dm_list, axis=0)
-    nid_np = np.concatenate(nid_list, axis=0)
-    f_tgt_np, t_tgt_np, d_tgt_np = _teacher_discrete_targets_v5(m_np, nid_np, fm_np, tm_np, dm_np)
-
-    m_t = torch.from_numpy(m_np).to(device)
-    nid_t = torch.from_numpy(nid_np).to(device)
-    fm_t = torch.from_numpy(fm_np).to(device); tm_t = torch.from_numpy(tm_np).to(device); dm_t = torch.from_numpy(dm_np).to(device)
-    f_tgt = torch.from_numpy(f_tgt_np).to(device); t_tgt = torch.from_numpy(t_tgt_np).to(device); d_tgt = torch.from_numpy(d_tgt_np).to(device)
-    disc_pool = torch.nonzero((fm_t.sum(-1) > 0) | (tm_t.sum(-1) > 0) | (dm_t.sum(-1) >= 2), as_tuple=False).squeeze(-1)
+    env.reset_all()
+    m_t = torch.from_numpy(np.concatenate(obs_list, axis=0)).to(device)
+    nid_t = torch.from_numpy(np.concatenate(nid_list, axis=0)).to(device)
+    cf_t = {k: torch.cat(cf_lists[k], dim=0).to(device) for k in POINTER_HEADS}
+    cm_t = {k: torch.cat(cm_lists[k], dim=0).to(device) for k in POINTER_HEADS}
+    ct_t = {k: torch.cat(ct_lists[k], dim=0).to(device) for k in POINTER_HEADS}
 
     opt = torch.optim.AdamW(layer3.actor_parameters(), lr=1.1e-3, weight_decay=0.0, fused=(device.type == "cuda"))
     layer3.train()
@@ -794,56 +887,28 @@ def warmstart_l3_v5(
     map_l = torch.tensor([0, 2, 3, 4, 5, 7, 8, 9], device=device)
 
     for _ in range(steps):
-        idx = torch.randint(0, n_real, (min(384, n_real),), device=device)
-        mb_m, mb_nid = m_t[idx].clone(), nid_t[idx]
-        mb_fm, mb_tm, mb_dm = fm_t[idx], tm_t[idx], dm_t[idx]
-        mb_ft, mb_tt, mb_dt = f_tgt[idx], t_tgt[idx], d_tgt[idx]
-        if disc_pool.numel() > 0:
-            d_idx = disc_pool[torch.randint(0, disc_pool.numel(), (min(128, n_real // 2),), device=device)]
-            mb_m = torch.cat([mb_m, m_t[d_idx]], dim=0)
-            mb_nid = torch.cat([mb_nid, nid_t[d_idx]], dim=0)
-            mb_fm = torch.cat([mb_fm, fm_t[d_idx]], dim=0)
-            mb_tm = torch.cat([mb_tm, tm_t[d_idx]], dim=0)
-            mb_dm = torch.cat([mb_dm, dm_t[d_idx]], dim=0)
-            mb_ft = torch.cat([mb_ft, f_tgt[d_idx]], dim=0)
-            mb_tt = torch.cat([mb_tt, t_tgt[d_idx]], dim=0)
-            mb_dt = torch.cat([mb_dt, d_tgt[d_idx]], dim=0)
+        idx = torch.randint(0, n_real, (min(256, n_real),), device=device)
+        mb_m = m_t[idx]
+        mb_nid = nid_t[idx]
+        mb_cf = {k: cf_t[k][idx] for k in POINTER_HEADS}
+        mb_cm = {k: cm_t[k][idx] for k in POINTER_HEADS}
+        mb_ct = {k: ct_t[k][idx] for k in POINTER_HEADS}
 
-        n_s = 192
-        s_idx = torch.randint(0, n_real, (n_s,), device=device)
-        syn_m = m_t[s_idx].clone()
-        syn_nid = nid_t[s_idx]
-        syn_m[:, 84] = (torch.rand(n_s, device=device) > 0.50).float()
-        syn_m[:, 86] = torch.where(syn_m[:, 84] > 0.5, 0.45 + 0.45 * torch.rand(n_s, device=device), 0.45 * torch.rand(n_s, device=device))
-
-        all_m = torch.cat([mb_m, syn_m], dim=0)
-        all_nid = torch.cat([mb_nid, syn_nid], dim=0)
-        w_tgt = intel_counter_teacher_weights_v5(all_m, all_nid)
-        hist_in = all_m.unsqueeze(1).expand(-1, 4, -1)
-        mu, _, fl, tl, dl, el, *_ = layer3.forward_all(hist_in, all_nid)
+        w_tgt = intel_counter_teacher_weights_v5(mb_m, mb_nid, num_nations=nn_cnt)
+        hist_in = mb_m.unsqueeze(1).expand(-1, 4, -1)
+        mu, _, ptr_logits, el, *_ = layer3.forward_pointer(hist_in, mb_nid, mb_cf, mb_cm)
 
         loss_w = F.mse_loss(layer3.raw_to_weights(mu), w_tgt)
         dom_p = w_tgt[:, 6:14].argmax(dim=-1)
         exp_ce = F.cross_entropy(el, map_l[dom_p], label_smoothing=0.10)
+        loss_ptr = m5_pointer_teacher_bc_loss(ptr_logits, mb_cm, mb_ct, label_smoothing=0.05)
 
-        nr = mb_m.shape[0]
-        loss_d = torch.zeros((), device=device)
-        has_f = mb_fm.sum(-1) > 0
-        if has_f.any():
-            loss_d = loss_d + _masked_ce_smooth(fl[:nr][has_f], mb_fm[has_f], mb_ft[has_f], eps=0.12)
-        has_t = mb_tm.sum(-1) > 0
-        if has_t.any():
-            loss_d = loss_d + _masked_ce_smooth(tl[:nr][has_t], mb_tm[has_t], mb_tt[has_t], eps=0.12)
-        has_d = mb_dm.sum(-1) >= 2
-        if has_d.any():
-            loss_d = loss_d + _masked_ce_smooth(dl[:nr][has_d], mb_dm[has_d], mb_dt[has_d], eps=0.12)
-
-        loss = loss_w * 8.0 + loss_d * 0.25 + exp_ce * 0.15
+        loss = loss_w * 8.0 + loss_ptr * 0.35 + exp_ce * 0.15
         opt.zero_grad(set_to_none=True); loss.backward()
         nn.utils.clip_grad_norm_(layer3.actor_parameters(), 1.0); opt.step()
-        last_mse = float(loss_w.item()); last_ce = float(loss_d.item())
+        last_mse = float(loss_w.item()); last_ce = float(loss_ptr.item())
 
-    print(f"[L3 v5 8-Nation Temporal BC] Done in {time.perf_counter()-t0:.2f}s (w_mse={last_mse:.5f}, disc_ce={last_ce:.3f})", flush=True)
+    print(f"[L3 v5 Pointer BC] Done in {time.perf_counter()-t0:.2f}s (w_mse={last_mse:.5f}, ptr_ce={last_ce:.3f})", flush=True)
     return copy.deepcopy(layer3.state_dict())
 
 
@@ -871,7 +936,7 @@ def warmstart_l2_v5(
         env.step_peace_days(28)
 
     ag_list, mob_list, tgt_list = [], [], []
-    nat_to_fac = torch.tensor(NATION_FACTION_8[:nn_cnt], dtype=torch.long, device=device)
+    nat_to_fac = torch.tensor(default_nat_to_fac(nn_cnt), dtype=torch.long, device=device)
     zeros_u = np.zeros((b, env.num_units), dtype=np.uint8)
     zeros_f = np.zeros((b, env.num_units), dtype=np.float32)
     bm_all = np.full(b, 0xFF, dtype=np.uint8)
@@ -1097,25 +1162,20 @@ def prepare_pool_b_barbarossa(
             hist_ring.buf[not_pb_t] = h_prev[not_pb_t]
             hist_ring.initialized[not_pb_t] = hi_prev[not_pb_t]
         cd_cur = cd_ring.get()
-        ms = env.get_macro_masks_all()
-        fm_all = torch.from_numpy(ms["focus_mask"]).to(device)
-        tm_all = torch.from_numpy(ms["tech_mask"]).to(device)
-        dm_all = torch.from_numpy(ms["decision_mask"]).to(device)
+        cands = env.get_l3_candidates()
+        cf_all, cm_all, _ = cands_to_nation_major(cands, device)
         with torch.amp.autocast(device_type=device.type, dtype=torch.bfloat16, enabled=(device.type == "cuda" and torch.cuda.is_bf16_supported())):
-            _, wm, fa, ta, da, exa, soa, dsa, m2a, m3a, lla, _, _ = l3_mod.act_grouped(
-                h_all, nid_all, fm_all, tm_all, dm_all, op_cooldowns=cd_cur
+            _, wm, ptr_a, exa, soa, dsa, m2a, m3a, lla, _, _ = l3_mod.act_pointer(
+                h_all, nid_all, cf_all, cm_all, op_cooldowns=cd_cur
             )
         cd_ring.step_after_ops(soa, dsa, m2a, m3a, lla)
         if np.any(not_pb):
             cd_ring.buf[not_pb_t] = cd_prev[not_pb_t]
-        w_np = wm.float().cpu().numpy(); fa_np = fa.cpu().numpy(); ta_np = ta.cpu().numpy(); da_np = da.cpu().numpy()
-        ex_np = exa.cpu().numpy(); so_np = soa.cpu().numpy(); ds_np = dsa.cpu().numpy()
-        m2_np = m2a.cpu().numpy(); m3_np = m3a.cpu().numpy(); ll_np = lla.cpu().numpy()
-        # Isolate non-peace envs (Pool A / Pool C already at war) via Rust `only_peace=True` & `env_indices`!
-        da_np[not_pb_all] = 0; so_np[not_pb_all] = 0; ds_np[not_pb_all] = 0
-        m2_np[not_pb_all] = 0; m3_np[not_pb_all] = 0; ll_np[not_pb_all] = 0
-        _apply_l3_all(env, w_np, fa_np, ta_np, da_np, ex_np, so_np, ds_np, m2_np, m3_np, ll_np, skip_mask=0, only_peace=True)
-        env.step_peace_days(peace_tick_days, env_indices=list(range(pool_b_start, pool_b_end)))
+        w_np = wm.float().cpu().numpy()
+        ptr_np = {k: ptr_a[k].cpu().numpy() for k in POINTER_HEADS}
+        skip_pb = not_pb.astype(np.uint8)
+        apply_l3_pointer_from_nation_major(env, w_np, ptr_np, cands, b, nn_cnt, skip_mask=skip_pb, only_peace=True)
+        env.step_macro_days(peace_tick_days)
 
     indices = list(range(pool_b_start, pool_b_end))
     ff = env.fast_forward_war_days(indices, days=660, target_hour=target_hour, use_battleplan=True)
@@ -1182,33 +1242,19 @@ def eval_v5_comprehensive(
             break
         m_all = torch.from_numpy(eval_env.get_macro_obs_all()).to(device)
         h_all = hist_ring.push_and_get(m_all)
-        ms = eval_env.get_macro_masks_all()
-        _, wm, fa, ta, da, exa, soa, dsa, m2a, m3a, lla, _, _ = layer3.act_grouped(
-            h_all, nid_all,
-            torch.from_numpy(ms["focus_mask"]).to(device),
-            torch.from_numpy(ms["tech_mask"]).to(device),
-            torch.from_numpy(ms["decision_mask"]).to(device),
-            op_cooldowns=cd_ring.get(),
-            deterministic=True,
+        cands = eval_env.get_l3_candidates()
+        cf_all, cm_all, _ = cands_to_nation_major(cands, device)
+        _, wm, ptr_a, exa, soa, dsa, m2a, m3a, lla, _, _ = layer3.act_pointer(
+            h_all, nid_all, cf_all, cm_all, op_cooldowns=cd_ring.get(), deterministic=True
         )
         cd_ring.step_after_ops(soa, dsa, m2a, m3a, lla)
         yr = 1936.0 + float(m_all[:b, 86].mean().item()) * 8.0
         k_yr = "36" if yr < 1937.0 else ("37" if yr < 1938.0 else ("38" if yr < 1939.0 else "39"))
         yr_civ[k_yr].append(float(wm[:b, 0].mean().item()) * 100.0)
-
-        w_np = wm.cpu().numpy(); fa_np = fa.cpu().numpy(); ta_np = ta.cpu().numpy(); da_np = da.cpu().numpy()
-        ex_np = exa.cpu().numpy(); so_np = soa.cpu().numpy(); ds_np = dsa.cpu().numpy()
-        m2_np = m2a.cpu().numpy(); m3_np = m3a.cpu().numpy(); ll_np = lla.cpu().numpy()
-        for c in range(nn_cnt):
-            if (bot_mask_val & (1 << c)) != 0:
-                eval_env.apply_macro_archetype(c, np.ascontiguousarray(bot_arch_np[:, c]))
-            else:
-                sl = slice(c * b, (c + 1) * b)
-                _apply_l3_nation(
-                    eval_env, c, w_np[sl], fa_np[sl], ta_np[sl], da_np[sl],
-                    ex_np[sl], so_np[sl], ds_np[sl], m2_np[sl], m3_np[sl], ll_np[sl],
-                )
-        eval_env.step_peace_days(14)
+        apply_l3_pointer_from_nation_major(
+            eval_env, wm.cpu().numpy(), {k: ptr_a[k].cpu().numpy() for k in POINTER_HEADS}, cands, b, nn_cnt, only_peace=True
+        )
+        eval_env.step_macro_days(14)
 
     if fast_forward_barbarossa:
         eval_env.fast_forward_war_days(list(range(b)), days=660, target_hour=47232, use_battleplan=True)
@@ -1229,26 +1275,15 @@ def eval_v5_comprehensive(
         if s % macro_every == 0:
             m_all = torch.from_numpy(eval_env.get_macro_obs_all()).to(device)
             h_all = hist_ring.push_and_get(m_all)
-            ms = eval_env.get_macro_masks_all()
-            _, wm, fa, ta, da, exa, soa, dsa, m2a, m3a, lla, _, _ = layer3.act_grouped(
-                h_all, nid_all,
-                torch.from_numpy(ms["focus_mask"]).to(device),
-                torch.from_numpy(ms["tech_mask"]).to(device),
-                torch.from_numpy(ms["decision_mask"]).to(device),
-                op_cooldowns=cd_ring.get(),
-                deterministic=True,
+            cands = eval_env.get_l3_candidates()
+            cf_all, cm_all, _ = cands_to_nation_major(cands, device)
+            _, wm, ptr_a, exa, soa, dsa, m2a, m3a, lla, _, _ = layer3.act_pointer(
+                h_all, nid_all, cf_all, cm_all, op_cooldowns=cd_ring.get(), deterministic=True
             )
             cd_ring.step_after_ops(soa, dsa, m2a, m3a, lla)
-            w_np = wm.cpu().numpy(); fa_np = fa.cpu().numpy(); ta_np = ta.cpu().numpy(); da_np = da.cpu().numpy()
-            ex_np = exa.cpu().numpy(); so_np = soa.cpu().numpy(); ds_np = dsa.cpu().numpy()
-            m2_np = m2a.cpu().numpy(); m3_np = m3a.cpu().numpy(); ll_np = lla.cpu().numpy()
-            for c in range(nn_cnt):
-                if (bot_mask_val & (1 << c)) == 0:
-                    sl = slice(c * b, (c + 1) * b)
-                    _apply_l3_nation(
-                        eval_env, c, w_np[sl], fa_np[sl], ta_np[sl], da_np[sl],
-                        ex_np[sl], so_np[sl], ds_np[sl], m2_np[sl], m3_np[sl], ll_np[sl],
-                    )
+            apply_l3_pointer_from_nation_major(
+                eval_env, wm.cpu().numpy(), {k: ptr_a[k].cpu().numpy() for k in POINTER_HEADS}, cands, b, nn_cnt
+            )
 
         ob = obs_b.build_v5_8nation(eval_env.get_compact_state_v5())
         mob_bn = torch.from_numpy(eval_env.get_macro_obs_all()).to(device).view(nn_cnt, b, -1).transpose(0, 1)
@@ -1938,7 +1973,10 @@ def main() -> None:
     b2_mask = torch.empty((T_op, B, N_nat), dtype=torch.float32, device=device)
 
     def _new_l3_buf() -> dict[str, list]:
-        return {k: [] for k in ("hobs", "allobs", "cd", "rc", "fa", "ta", "da", "exa", "soa", "dsa", "m2a", "m3a", "lla", "fm", "tm", "dm", "lpg", "val", "rew", "term", "trunc", "actm", "iswar", "stepped")}
+        keys = ["hobs", "allobs", "cd", "rc", "exa", "soa", "dsa", "m2a", "m3a", "lla", "lpg", "val", "rew", "term", "trunc", "actm", "iswar", "stepped"]
+        for k in POINTER_HEADS:
+            keys.extend([f"pa_{k}", f"cf_{k}", f"cm_{k}"])
+        return {k: [] for k in keys}
 
     l3_buf_main = _new_l3_buf()
     l3_buf_exp = _new_l3_buf()
@@ -2011,29 +2049,25 @@ def main() -> None:
         t_nid = torch.arange(N_nat, device=device).view(1, N_nat, 1).expand(t_len, N_nat, B)[valid]
         t_cd = torch.stack(buf["cd"], dim=0)[valid]
         t_rc = torch.stack(buf["rc"], dim=0)[valid]
-        t_fa = torch.stack(buf["fa"], dim=0)[valid]
-        t_ta = torch.stack(buf["ta"], dim=0)[valid]
-        t_da = torch.stack(buf["da"], dim=0)[valid]
+        t_pa = {k: torch.stack(buf[f"pa_{k}"], dim=0)[valid] for k in POINTER_HEADS}
+        t_cf = {k: torch.stack(buf[f"cf_{k}"], dim=0)[valid] for k in POINTER_HEADS}
+        t_cm = {k: torch.stack(buf[f"cm_{k}"], dim=0)[valid] for k in POINTER_HEADS}
         t_exa = torch.stack(buf["exa"], dim=0)[valid]
         t_soa = torch.stack(buf["soa"], dim=0)[valid]
         t_dsa = torch.stack(buf["dsa"], dim=0)[valid]
         t_m2a = torch.stack(buf["m2a"], dim=0)[valid]
         t_m3a = torch.stack(buf["m3a"], dim=0)[valid]
         t_lla = torch.stack(buf["lla"], dim=0)[valid]
-        t_fm = torch.stack(buf["fm"], dim=0)[valid]
-        t_tm = torch.stack(buf["tm"], dim=0)[valid]
-        t_dm = torch.stack(buf["dm"], dim=0)[valid]
         t_olpg = torch.stack(buf["lpg"], dim=0)[valid]     # [M, 5]
         t_adv = adv_n[valid]
         t_ret = ret_n[valid]
 
-        def _masked_cat_kl(logits: torch.Tensor, logits0: torch.Tensor, mask: torch.Tensor, min_choices: int = 1) -> torch.Tensor:
-            valid_m = mask.sum(dim=-1) >= min_choices
+        def _ptr_kl(logits: torch.Tensor, logits0: torch.Tensor, mask: torch.Tensor) -> torch.Tensor:
+            valid_m = mask.sum(dim=-1) > 0
             if not bool(valid_m.any().item()):
                 return logits.new_zeros((), dtype=torch.float32)
-            m_b = mask[valid_m] > 0
-            lp = F.log_softmax(logits[valid_m].float().masked_fill(~m_b, -1e9), dim=-1)
-            lp0 = F.log_softmax(logits0[valid_m].float().masked_fill(~m_b, -1e9), dim=-1)
+            lp = F.log_softmax(logits[valid_m].float(), dim=-1)
+            lp0 = F.log_softmax(logits0[valid_m].float(), dim=-1)
             return (lp.exp() * (lp - lp0).clamp(-20.0, 20.0)).sum(dim=-1).mean()
 
         m_tot = t_h.shape[0]
@@ -2044,17 +2078,19 @@ def main() -> None:
             perm = torch.randperm(m_tot, device=device)
             for s in range(0, m_tot, mb_sz):
                 mb = perm[s : s + mb_sz]
-                nlpg, ent, vp, (mu_mb, ls_mb, fl_mb, tl_mb, dl_mb, el_mb) = mod_l3.evaluate_grouped(
-                    t_h[mb], t_nid[mb], t_rc[mb], t_fa[mb], t_ta[mb], t_da[mb],
+                mb_pa = {k: t_pa[k][mb] for k in POINTER_HEADS}
+                mb_cf = {k: t_cf[k][mb] for k in POINTER_HEADS}
+                mb_cm = {k: t_cm[k][mb] for k in POINTER_HEADS}
+                nlpg, ent, vp, ptr_mb, (mu_mb, ls_mb) = mod_l3.evaluate_pointer(
+                    t_h[mb], t_nid[mb], t_rc[mb], mb_pa,
                     t_exa[mb], t_soa[mb], t_dsa[mb], t_m2a[mb], t_m3a[mb], t_lla[mb],
-                    t_fm[mb], t_tm[mb], t_dm[mb], all_nations_obs=t_all[mb], op_cooldowns=t_cd[mb],
-                    return_dist=True,
+                    mb_cf, mb_cm, all_nations_obs=t_all[mb], op_cooldowns=t_cd[mb],
+                    return_ptr_logits=True,
                 )
                 vf = 0.5 * F.smooth_l1_loss(vp.float(), t_ret[mb], beta=2.0)
                 c_opt.zero_grad(set_to_none=True)
                 if train_actor:
                     p_opt.zero_grad(set_to_none=True); w_opt.zero_grad(set_to_none=True)
-                    # 5-Group Independent PPO Clip (`econ / sys / mil / strat / lend_lease`)!
                     lr_g = (nlpg.float() - t_olpg[mb]).clamp(-5.0, 5.0)
                     rat_g = lr_g.exp()
                     kl_g = ((rat_g - 1.0) - lr_g).mean(dim=0)
@@ -2063,12 +2099,11 @@ def main() -> None:
                         continue
                     adv_col = t_adv[mb].unsqueeze(-1)
                     pg = -torch.min(adv_col * rat_g, adv_col * rat_g.clamp(0.85, 1.15)).mean()
-                    # Tiny shift-invariance centering L2 keeps softmax `mu` well-conditioned without fighting real allocations!
                     mu_reg = 2e-4 * mu_mb.float().pow(2).mean()
                     loss = pg - 0.008 * ent.float().mean() + vf + mu_reg
                     if kl_prior_w > 1e-5:
-                        mu0, ls0, fl0, tl0, dl0, el0 = prior_l3.prior_dist(t_h[mb], t_nid[mb], op_cooldowns=t_cd[mb])
-                        # Strictly convex analytic Gaussian KL (unique global min at `mu == mu0`, ZERO mirror inversion!)
+                        with torch.no_grad():
+                            mu0, ls0, ptr0, *_ = prior_l3.forward_pointer(t_h[mb], t_nid[mb], mb_cf, mb_cm, op_cooldowns=t_cd[mb])
                         std_mb = ls_mb.float().exp()
                         std0 = ls0.float().exp().clamp_min(1e-3)
                         kl_cont = (
@@ -2076,12 +2111,8 @@ def main() -> None:
                             + (std_mb.pow(2) + (mu_mb.float() - mu0.float()).pow(2)) / (2.0 * std0.pow(2))
                             - 0.5
                         ).mean()
-                        kl_f = _masked_cat_kl(fl_mb, fl0, t_fm[mb], min_choices=1)
-                        kl_t = _masked_cat_kl(tl_mb, tl0, t_tm[mb], min_choices=1)
-                        kl_d = _masked_cat_kl(dl_mb, dl0, t_dm[mb], min_choices=2)
-                        all_e = torch.ones((mb.shape[0], mod_l3.num_exp_lines), dtype=torch.uint8, device=device)
-                        kl_e = _masked_cat_kl(el_mb, el0, all_e, min_choices=1)
-                        loss = loss + kl_prior_w * (kl_cont + 0.25 * (kl_f + kl_t + kl_d + 0.5 * kl_e))
+                        kl_ptr = sum(_ptr_kl(ptr_mb[k], ptr0[k], mb_cm[k]) for k in POINTER_HEADS)
+                        loss = loss + kl_prior_w * (kl_cont + 0.25 * kl_ptr)
                     loss.backward()
                     nn.utils.clip_grad_norm_(mod_l3.actor_parameters(), 0.5)
                     nn.utils.clip_grad_norm_(mod_l3.critic_parameters(), 0.5)
@@ -2160,7 +2191,8 @@ def main() -> None:
             trn_l2 = exp_l2 if is_exp else layer2
             trn_l3 = exp_l3 if is_exp else layer3
             use_nn_opp = any(opp_n)
-            opp_factions = tuple(sorted({NATION_FACTION_8[c] for c in range(N_nat) if opp_n[c]})) if use_nn_opp else ()
+            n2f_cur = default_nat_to_fac(N_nat)
+            opp_factions = tuple(sorted({n2f_cur[c] for c in range(N_nat) if opp_n[c]})) if use_nn_opp else ()
             if active_snap is not None:
                 opp_l1.load_state_dict(active_snap.l1); opp_l2.load_state_dict(active_snap.l2); opp_l3.load_state_dict(active_snap.l3)
             elif mode == "EXP_HARD":
@@ -2207,52 +2239,42 @@ def main() -> None:
                     hist_ring.buf[war_all_t] = h_prev[war_all_t]
                     hist_ring.initialized[war_all_t] = hi_prev[war_all_t]
                 cd_cur = cd_ring.get()
-                ms = env.get_macro_masks_all()
-                fm_all = torch.from_numpy(ms["focus_mask"]).to(device)
-                tm_all = torch.from_numpy(ms["tech_mask"]).to(device)
-                dm_all = torch.from_numpy(ms["decision_mask"]).to(device)
-                act_bn = torch.from_numpy(ms["active_mask"]).to(device)       # [B, N]
+                cands = env.get_l3_candidates()
+                cf_all, cm_all, _ = cands_to_nation_major(cands, device)
+                act_bn = torch.ones((B, N_nat), dtype=torch.uint8, device=device)
 
-                p_bmode = "auto" if np.any(war_env_np) else "peace"
                 with torch.no_grad(), torch.amp.autocast(device_type=device.type, dtype=torch.bfloat16, enabled=use_bf16):
-                    rc, wm, fa, ta, da, exa, soa, dsa, m2a, m3a, lla, lpg, v3 = trn_l3.act_grouped(
-                        h_all, nid_all, fm_all, tm_all, dm_all, all_nations_obs=all_exp, op_cooldowns=cd_cur, branch_mode=p_bmode
+                    rc, wm, ptr_a, exa, soa, dsa, m2a, m3a, lla, lpg, v3 = trn_l3.act_pointer(
+                        h_all, nid_all, cf_all, cm_all, all_nations_obs=all_exp, op_cooldowns=cd_cur
                     )
-                w_np = wm.float().cpu().numpy(); fa_np = fa.cpu().numpy(); ta_np = ta.cpu().numpy(); da_np = da.cpu().numpy()
-                ex_np = exa.cpu().numpy(); so_np = soa.cpu().numpy(); ds_np = dsa.cpu().numpy()
-                m2_np = m2a.cpu().numpy(); m3_np = m3a.cpu().numpy(); ll_np = lla.cpu().numpy()
+                w_np = wm.float().cpu().numpy()
+                ptr_np = {k: ptr_a[k].cpu().numpy() for k in POINTER_HEADS}
                 soa_eff, dsa_eff, m2_eff, m3_eff, lla_eff = soa.clone(), dsa.clone(), m2a.clone(), m3a.clone(), lla.clone()
 
                 if use_nn_opp:
                     opp_rows = opp_n_t.repeat_interleave(B)
+                    opp_cf = {k: cf_all[k][opp_rows] for k in POINTER_HEADS}
+                    opp_cm = {k: cm_all[k][opp_rows] for k in POINTER_HEADS}
                     with torch.no_grad(), torch.amp.autocast(device_type=device.type, dtype=torch.bfloat16, enabled=use_bf16):
-                        _, owm, ofa, ota, oda, oex, oso, ods, om2, om3, oll, _, _ = opp_l3.act_grouped(
-                            h_all[opp_rows], nid_all[opp_rows], fm_all[opp_rows], tm_all[opp_rows], dm_all[opp_rows],
-                            op_cooldowns=cd_cur[opp_rows],
+                        _, owm, optr, oex, oso, ods, om2, om3, oll, _, _ = opp_l3.act_pointer(
+                            h_all[opp_rows], nid_all[opp_rows], opp_cf, opp_cm, op_cooldowns=cd_cur[opp_rows]
                         )
                     om_np = opp_rows.cpu().numpy()
-                    w_np[om_np] = owm.float().cpu().numpy(); fa_np[om_np] = ofa.cpu().numpy(); ta_np[om_np] = ota.cpu().numpy()
-                    da_np[om_np] = oda.cpu().numpy(); ex_np[om_np] = oex.cpu().numpy(); so_np[om_np] = oso.cpu().numpy()
-                    ds_np[om_np] = ods.cpu().numpy(); m2_np[om_np] = om2.cpu().numpy(); m3_np[om_np] = om3.cpu().numpy()
-                    ll_np[om_np] = oll.cpu().numpy()
+                    w_np[om_np] = owm.float().cpu().numpy()
+                    for k in POINTER_HEADS:
+                        ptr_np[k][om_np] = optr[k].cpu().numpy()
                     soa_eff[opp_rows] = oso; dsa_eff[opp_rows] = ods; m2_eff[opp_rows] = om2
                     m3_eff[opp_rows] = om3; lla_eff[opp_rows] = oll
-                # Isolate already-at-war envs (e.g. Pool B) from event/PP/Lend-Lease triggers & cooldown steps during peace ticks!
                 war_env_np = wc == 1
                 war_all_np = np.tile(war_env_np, N_nat)
-                da_np[war_all_np] = 0; so_np[war_all_np] = 0; ds_np[war_all_np] = 0
-                m2_np[war_all_np] = 0; m3_np[war_all_np] = 0; ll_np[war_all_np] = 0
                 cd_prev = cd_ring.buf.clone()
                 cd_ring.step_after_ops(soa_eff, dsa_eff, m2_eff, m3_eff, lla_eff)
                 if np.any(war_env_np):
                     war_all_t = torch.from_numpy(war_all_np).to(device)
                     cd_ring.buf[war_all_t] = cd_prev[war_all_t]
 
-                _apply_l3_all(env, w_np, fa_np, ta_np, da_np, ex_np, so_np, ds_np, m2_np, m3_np, ll_np, skip_mask=bot_mask_val, only_peace=True)
-                for c in range(N_nat):
-                    if bot_n[c]:
-                        env.apply_macro_archetype(c, np.ascontiguousarray(bot_arch_np[:, c]), only_peace=True)
-                env.step_peace_days(args.peace_tick_days)
+                apply_l3_pointer_from_nation_major(env, w_np, ptr_np, cands, B, N_nat, only_peace=True)
+                env.step_macro_days(args.peace_tick_days)
                 total_sim_hours += int(np.sum(wc == 0)) * args.peace_tick_days * 24
 
                 p_mask = torch.from_numpy((wc == 0).astype(np.float32)).to(device)  # [B]
@@ -2260,13 +2282,14 @@ def main() -> None:
                 l3_buf["hobs"].append(h_all.view(N_nat, B, layer3.max_hist, Fm))
                 l3_buf["allobs"].append(all_bn)
                 l3_buf["cd"].append(cd_cur.view(N_nat, B, 9))
-                l3_buf["rc"].append(rc.view(N_nat, B, 17)); l3_buf["fa"].append(fa.view(N_nat, B))
-                l3_buf["ta"].append(ta.view(N_nat, B)); l3_buf["da"].append(da.view(N_nat, B))
+                l3_buf["rc"].append(rc.view(N_nat, B, 17))
+                for k in POINTER_HEADS:
+                    l3_buf[f"pa_{k}"].append(ptr_a[k].view(N_nat, B))
+                    l3_buf[f"cf_{k}"].append(cf_all[k].view(N_nat, B, *cf_all[k].shape[1:]))
+                    l3_buf[f"cm_{k}"].append(cm_all[k].view(N_nat, B, *cm_all[k].shape[1:]))
                 l3_buf["exa"].append(exa.view(N_nat, B)); l3_buf["soa"].append(soa.view(N_nat, B))
                 l3_buf["dsa"].append(dsa.view(N_nat, B)); l3_buf["m2a"].append(m2a.view(N_nat, B, 4))
                 l3_buf["m3a"].append(m3a.view(N_nat, B, 2)); l3_buf["lla"].append(lla.view(N_nat, B))
-                l3_buf["fm"].append(fm_all.view(N_nat, B, Nf)); l3_buf["tm"].append(tm_all.view(N_nat, B, Nt))
-                l3_buf["dm"].append(dm_all.view(N_nat, B, Nd))
                 l3_buf["lpg"].append(lpg.view(N_nat, B, 5)); l3_buf["val"].append(v3.view(N_nat, B))
                 l3_buf["rew"].append(torch.zeros((N_nat, B), dtype=torch.float32, device=device))  # Strict 0.0 peace reward!
                 l3_buf["term"].append(torch.zeros((N_nat, B), dtype=torch.float32, device=device))
@@ -2282,57 +2305,55 @@ def main() -> None:
                 all_exp = all_bn.unsqueeze(0).expand(N_nat, B, N_nat, Fm).reshape(N_nat * B, N_nat, Fm)
                 h_all = hist_ring.push_and_get(m_all)
                 cd_cur = cd_ring.get()
-                ms = env.get_macro_masks_all()
-                fm_all = torch.from_numpy(ms["focus_mask"]).to(device)
-                tm_all = torch.from_numpy(ms["tech_mask"]).to(device)
-                dm_all = torch.from_numpy(ms["decision_mask"]).to(device)
-                act_bn = torch.from_numpy(ms["active_mask"]).to(device)
-                war_bn = torch.from_numpy(ms["at_war_mask"]).to(device)
+                cands = env.get_l3_candidates()
+                cf_all, cm_all, _ = cands_to_nation_major(cands, device)
+                act_bn = torch.ones((B, N_nat), dtype=torch.uint8, device=device)
+                war_bn = (all_bn[:, :, 84] >= 0.5).to(torch.uint8)
 
                 with torch.no_grad(), torch.amp.autocast(device_type=device.type, dtype=torch.bfloat16, enabled=use_bf16):
-                    rc, wm, fa, ta, da, exa, soa, dsa, m2a, m3a, lla, lpg, v3 = trn_l3.act_grouped(
-                        h_all, nid_all, fm_all, tm_all, dm_all, all_nations_obs=all_exp, op_cooldowns=cd_cur, branch_mode="auto"
+                    rc, wm, ptr_a, exa, soa, dsa, m2a, m3a, lla, lpg, v3 = trn_l3.act_pointer(
+                        h_all, nid_all, cf_all, cm_all, all_nations_obs=all_exp, op_cooldowns=cd_cur
                     )
-                w_np = wm.float().cpu().numpy(); fa_np = fa.cpu().numpy(); ta_np = ta.cpu().numpy(); da_np = da.cpu().numpy()
-                ex_np = exa.cpu().numpy(); so_np = soa.cpu().numpy(); ds_np = dsa.cpu().numpy()
-                m2_np = m2a.cpu().numpy(); m3_np = m3a.cpu().numpy(); ll_np = lla.cpu().numpy()
+                w_np = wm.float().cpu().numpy()
+                ptr_np = {k: ptr_a[k].cpu().numpy() for k in POINTER_HEADS}
                 soa_eff, dsa_eff, m2_eff, m3_eff, lla_eff = soa.clone(), dsa.clone(), m2a.clone(), m3a.clone(), lla.clone()
 
                 if use_nn_opp:
                     opp_rows = opp_n_t.repeat_interleave(B)
+                    opp_cf = {k: cf_all[k][opp_rows] for k in POINTER_HEADS}
+                    opp_cm = {k: cm_all[k][opp_rows] for k in POINTER_HEADS}
                     with torch.no_grad(), torch.amp.autocast(device_type=device.type, dtype=torch.bfloat16, enabled=use_bf16):
-                        _, owm, ofa, ota, oda, oex, oso, ods, om2, om3, oll, _, _ = opp_l3.act_grouped(
-                            h_all[opp_rows], nid_all[opp_rows], fm_all[opp_rows], tm_all[opp_rows], dm_all[opp_rows],
-                            op_cooldowns=cd_cur[opp_rows],
+                        _, owm, optr, oex, oso, ods, om2, om3, oll, _, _ = opp_l3.act_pointer(
+                            h_all[opp_rows], nid_all[opp_rows], opp_cf, opp_cm, op_cooldowns=cd_cur[opp_rows]
                         )
                     om_np = opp_rows.cpu().numpy()
-                    w_np[om_np] = owm.float().cpu().numpy(); fa_np[om_np] = ofa.cpu().numpy(); ta_np[om_np] = ota.cpu().numpy()
-                    da_np[om_np] = oda.cpu().numpy(); ex_np[om_np] = oex.cpu().numpy(); so_np[om_np] = oso.cpu().numpy()
-                    ds_np[om_np] = ods.cpu().numpy(); m2_np[om_np] = om2.cpu().numpy(); m3_np[om_np] = om3.cpu().numpy()
-                    ll_np[om_np] = oll.cpu().numpy()
+                    w_np[om_np] = owm.float().cpu().numpy()
+                    for k in POINTER_HEADS:
+                        ptr_np[k][om_np] = optr[k].cpu().numpy()
                     soa_eff[opp_rows] = oso; dsa_eff[opp_rows] = ods; m2_eff[opp_rows] = om2
                     m3_eff[opp_rows] = om3; lla_eff[opp_rows] = oll
                 cd_ring.step_after_ops(soa_eff, dsa_eff, m2_eff, m3_eff, lla_eff)
 
-                _apply_l3_all(env, w_np, fa_np, ta_np, da_np, ex_np, so_np, ds_np, m2_np, m3_np, ll_np, skip_mask=bot_mask_val)
+                apply_l3_pointer_from_nation_major(env, w_np, ptr_np, cands, B, N_nat)
 
                 act_m_w = act_bn.transpose(0, 1).float() * train_n_t.float().unsqueeze(1)
                 l3_buf["hobs"].append(h_all.view(N_nat, B, layer3.max_hist, Fm))
                 l3_buf["allobs"].append(all_bn)
                 l3_buf["cd"].append(cd_cur.view(N_nat, B, 9))
-                l3_buf["rc"].append(rc.view(N_nat, B, 17)); l3_buf["fa"].append(fa.view(N_nat, B))
-                l3_buf["ta"].append(ta.view(N_nat, B)); l3_buf["da"].append(da.view(N_nat, B))
+                l3_buf["rc"].append(rc.view(N_nat, B, 17))
+                for k in POINTER_HEADS:
+                    l3_buf[f"pa_{k}"].append(ptr_a[k].view(N_nat, B))
+                    l3_buf[f"cf_{k}"].append(cf_all[k].view(N_nat, B, *cf_all[k].shape[1:]))
+                    l3_buf[f"cm_{k}"].append(cm_all[k].view(N_nat, B, *cm_all[k].shape[1:]))
                 l3_buf["exa"].append(exa.view(N_nat, B)); l3_buf["soa"].append(soa.view(N_nat, B))
                 l3_buf["dsa"].append(dsa.view(N_nat, B)); l3_buf["m2a"].append(m2a.view(N_nat, B, 4))
                 l3_buf["m3a"].append(m3a.view(N_nat, B, 2)); l3_buf["lla"].append(lla.view(N_nat, B))
-                l3_buf["fm"].append(fm_all.view(N_nat, B, Nf)); l3_buf["tm"].append(tm_all.view(N_nat, B, Nt))
-                l3_buf["dm"].append(dm_all.view(N_nat, B, Nd))
                 l3_buf["lpg"].append(lpg.view(N_nat, B, 5)); l3_buf["val"].append(v3.view(N_nat, B))
                 l3_buf["rew"].append(torch.zeros((N_nat, B), dtype=torch.float32, device=device))
                 l3_buf["term"].append(torch.zeros((N_nat, B), dtype=torch.float32, device=device))
                 l3_buf["trunc"].append(torch.zeros((N_nat, B), dtype=torch.float32, device=device))
                 l3_buf["actm"].append(act_m_w)
-                # Per-nation war flag: SOV stays `False` (`gamma=1.0`) until Barbarossa; USA until Dec 1941!
+                # Per-tag war flag: SOV stays `False` (`gamma=1.0`) until Barbarossa; USA until Dec 1941!
                 l3_buf["iswar"].append(war_bn.transpose(0, 1) > 0)
                 l3_buf["stepped"].append(torch.ones((N_nat, B), dtype=torch.bool, device=device))
                 if is_exp:

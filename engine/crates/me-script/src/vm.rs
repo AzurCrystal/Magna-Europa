@@ -5837,47 +5837,176 @@ fn ai_check_wargoals(db: &CompiledScriptDb, world: &mut ScriptWorld, tag: TagId)
     }
 }
 
-/// Extract dynamic legal candidate sets + compiler-synthesized IR semantic features `[K, 32]` for M5 Pointer RL!
+/// Extract dynamic legal Focus candidates + `[K, 32]` IR features + compiled AI-plan/ai_will_do teacher hint for M5 Pointer RL!
+pub fn extract_legal_focus_candidates_with_hint(
+    db: &CompiledScriptDb,
+    world: &mut ScriptWorld,
+    tag: TagId,
+    max_k: usize,
+) -> (Vec<FocusId>, Vec<[f32; 32]>, Option<usize>) {
+    let ti = tag as usize;
+    if ti >= world.countries.len() || world.countries[ti].active_focus.is_some() {
+        return (Vec::new(), Vec::new(), None);
+    }
+    let tree_id = world.countries[ti].focus_tree_id;
+    let fids = db.focus_trees[tree_id as usize].focus_ids.clone();
+
+    let plan_foci: Vec<SymId> = if world.is_historical() {
+        world.countries[ti]
+            .ai_plan_id
+            .map(|pid| db.ai_plans[pid as usize].ai_national_focuses.clone())
+            .unwrap_or_default()
+    } else {
+        Vec::new()
+    };
+    let plan_factors: Vec<(SymId, f32)> = if world.is_historical() {
+        world.countries[ti]
+            .ai_plan_id
+            .map(|pid| db.ai_plans[pid as usize].focus_factors.clone())
+            .unwrap_or_default()
+    } else {
+        Vec::new()
+    };
+
+    // Determine exact compiled teacher focus (matching `ai_pick_focus` priority with ZERO hardcoded tables!)
+    let mut teacher_fid: Option<FocusId> = None;
+    let mut ctx = ExecCtx::for_country(tag, format!("focus_cand:{}", db.tag_name(tag)));
+    if world.is_historical() {
+        for &fsym in &plan_foci {
+            if world.countries[ti].completed_focuses.contains(&fsym) {
+                continue;
+            }
+            if let Some(&fid) = db.focus_sym_to_id.get(&fsym) {
+                let fdef = &db.focuses[fid as usize];
+                if fdef.tree_id == tree_id && is_focus_selectable(db, world, tag, fid) {
+                    let is_bypass = !fdef.bypass.is_empty() && eval_triggers(db, world, &mut ctx, &fdef.bypass);
+                    let ok = is_bypass
+                        || if !fdef.historical_ai.is_empty() {
+                            eval_triggers(db, world, &mut ctx, &fdef.historical_ai)
+                        } else {
+                            eval_weight(db, world, &mut ctx, &fdef.ai_will_do) > 0.0
+                        };
+                    if ok {
+                        teacher_fid = Some(fid);
+                        break;
+                    }
+                }
+            }
+        }
+    }
+
+    let mut scored: Vec<(f32, FocusId)> = Vec::new();
+    let mut best_fallback: Option<(f32, FocusId)> = None;
+    for fid in fids {
+        if !is_focus_selectable(db, world, tag, fid) {
+            continue;
+        }
+        let fdef = &db.focuses[fid as usize];
+        let mut w = eval_weight(db, world, &mut ctx, &fdef.ai_will_do).max(0.0);
+        if world.is_historical() {
+            for &(psym, pf) in &plan_factors {
+                if psym == fdef.sym {
+                    w *= pf;
+                }
+            }
+        }
+        let is_teacher = teacher_fid == Some(fid);
+        let plan_bonus = plan_foci
+            .iter()
+            .position(|&s| s == fdef.sym)
+            .map_or(0.0, |pos| 1000.0 - (pos as f32).min(900.0));
+        let rank = if is_teacher {
+            10_000.0 + w
+        } else {
+            plan_bonus + w
+        };
+        scored.push((rank, fid));
+        let blocked = world.is_historical() && world.countries[ti].mode1_blocked_focuses.contains(&fdef.sym);
+        if !blocked && w > 0.0 && best_fallback.map_or(true, |(bw, _)| w > bw) {
+            best_fallback = Some((w, fid));
+        }
+    }
+    if teacher_fid.is_none() {
+        teacher_fid = best_fallback.map(|(_, fid)| fid);
+    }
+    scored.sort_by(|a, b| b.0.total_cmp(&a.0).then_with(|| a.1.cmp(&b.1)));
+    scored.truncate(max_k);
+    let mut ids = Vec::with_capacity(scored.len());
+    let mut feats = Vec::with_capacity(scored.len());
+    let mut teacher_idx = None;
+    for (idx, (_, fid)) in scored.into_iter().enumerate() {
+        if teacher_fid == Some(fid) {
+            teacher_idx = Some(idx);
+        }
+        ids.push(fid);
+        feats.push(db.focuses[fid as usize].ir_feat);
+    }
+    (ids, feats, teacher_idx)
+}
+
 pub fn extract_legal_focus_candidates(
     db: &CompiledScriptDb,
     world: &mut ScriptWorld,
     tag: TagId,
     max_k: usize,
 ) -> (Vec<FocusId>, Vec<[f32; 32]>) {
-    let mut ids = Vec::new();
-    let mut feats = Vec::new();
-    let ti = tag as usize;
-    if ti >= world.countries.len() || world.countries[ti].active_focus.is_some() {
-        return (ids, feats);
-    }
-    let tree_id = world.countries[ti].focus_tree_id;
-    let fids = db.focus_trees[tree_id as usize].focus_ids.clone();
-    for fid in fids {
-        if is_focus_selectable(db, world, tag, fid) {
-            ids.push(fid);
-            feats.push(db.focuses[fid as usize].ir_feat);
-            if ids.len() >= max_k {
-                break;
-            }
-        }
-    }
+    let (ids, feats, _) = extract_legal_focus_candidates_with_hint(db, world, tag, max_k);
     (ids, feats)
 }
 
-pub fn extract_legal_decision_candidates(
+/// Select and activate a legal non-mission Clausewitz Decision spending its real PP cost!
+pub fn try_select_decision(
+    db: &CompiledScriptDb,
+    world: &mut ScriptWorld,
+    tag: TagId,
+    did: DecisionId,
+) -> bool {
+    let ti = tag as usize;
+    if ti >= world.countries.len() || (did as usize) >= db.decisions.len() {
+        return false;
+    }
+    let d = &db.decisions[did as usize];
+    if d.is_mission || d.cost_pp > world.countries[ti].pp {
+        return false;
+    }
+    if d.fire_only_once && world.countries[ti].fired_once_decisions.contains(&did) {
+        return false;
+    }
+    if world.countries[ti].active_decisions.iter().any(|x| x.dec_id == did)
+        || world.countries[ti].decision_cooldowns.contains_key(&did)
+    {
+        return false;
+    }
+    let cat = &db.decision_cats[d.cat_id as usize];
+    let mut ctx = ExecCtx::for_country(tag, format!("sel_dec:{}", d.name));
+    if (!cat.allowed.is_empty() && !eval_triggers(db, world, &mut ctx, &cat.allowed))
+        || (!cat.visible.is_empty() && !eval_triggers(db, world, &mut ctx, &cat.visible))
+        || (!d.allowed.is_empty() && !eval_triggers(db, world, &mut ctx, &d.allowed))
+        || (!d.visible.is_empty() && !eval_triggers(db, world, &mut ctx, &d.visible))
+        || (!d.available.is_empty() && !eval_triggers(db, world, &mut ctx, &d.available))
+    {
+        return false;
+    }
+    world.countries[ti].pp -= d.cost_pp;
+    if d.fire_only_once {
+        world.countries[ti].fired_once_decisions.insert(did);
+    }
+    activate_decision_or_mission(db, world, tag, did, false, None)
+}
+
+pub fn extract_legal_decision_candidates_with_hint(
     db: &CompiledScriptDb,
     world: &mut ScriptWorld,
     tag: TagId,
     max_k: usize,
-) -> (Vec<DecisionId>, Vec<[f32; 32]>) {
-    let mut ids = Vec::new();
-    let mut feats = Vec::new();
+) -> (Vec<DecisionId>, Vec<[f32; 32]>, Option<usize>) {
     let ti = tag as usize;
     if ti >= world.countries.len() {
-        return (ids, feats);
+        return (Vec::new(), Vec::new(), None);
     }
     let pp = world.countries[ti].pp;
     let mut ctx = ExecCtx::for_country(tag, format!("dec_cand:{}", db.tag_name(tag)));
+    let mut scored: Vec<(f32, DecisionId)> = Vec::new();
     for d in &db.decisions {
         if d.is_mission || d.cost_pp > pp {
             continue;
@@ -5900,13 +6029,29 @@ pub fn extract_legal_decision_candidates(
             && (d.visible.is_empty() || eval_triggers(db, world, &mut ctx, &d.visible))
             && (d.available.is_empty() || eval_triggers(db, world, &mut ctx, &d.available))
         {
-            ids.push(d.id);
-            feats.push(d.ir_feat);
-            if ids.len() >= max_k {
-                break;
-            }
+            let w = eval_weight(db, world, &mut ctx, &d.ai_will_do).max(0.0);
+            scored.push((w, d.id));
         }
     }
+    scored.sort_by(|a, b| b.0.total_cmp(&a.0).then_with(|| a.1.cmp(&b.1)));
+    scored.truncate(max_k);
+    let teacher = if scored.first().map_or(false, |&(w, _)| w > 0.0) { Some(0) } else { None };
+    let mut ids = Vec::with_capacity(scored.len());
+    let mut feats = Vec::with_capacity(scored.len());
+    for (_, did) in scored {
+        ids.push(did);
+        feats.push(db.decisions[did as usize].ir_feat);
+    }
+    (ids, feats, teacher)
+}
+
+pub fn extract_legal_decision_candidates(
+    db: &CompiledScriptDb,
+    world: &mut ScriptWorld,
+    tag: TagId,
+    max_k: usize,
+) -> (Vec<DecisionId>, Vec<[f32; 32]>) {
+    let (ids, feats, _) = extract_legal_decision_candidates_with_hint(db, world, tag, max_k);
     (ids, feats)
 }
 
@@ -5971,21 +6116,20 @@ pub fn answer_rl_event(
     false
 }
 
-/// Extract dynamic legal Law / Advisor / Idea candidates + `[K, 32]` IR features for M5 Pointer RL!
-pub fn extract_legal_idea_candidates(
+/// Extract dynamic legal Law / Advisor / Idea candidates + `[K, 32]` IR features + teacher hint for M5 Pointer RL!
+pub fn extract_legal_idea_candidates_with_hint(
     db: &CompiledScriptDb,
     world: &mut ScriptWorld,
     tag: TagId,
     max_k: usize,
-) -> (Vec<IdeaId>, Vec<[f32; 32]>) {
-    let mut ids = Vec::new();
-    let mut feats = Vec::new();
+) -> (Vec<IdeaId>, Vec<[f32; 32]>, Option<usize>) {
     let ti = tag as usize;
     if ti >= world.countries.len() {
-        return (ids, feats);
+        return (Vec::new(), Vec::new(), None);
     }
     let pp = world.countries[ti].pp;
     let mut ctx = ExecCtx::for_country(tag, format!("idea_cand:{}", db.tag_name(tag)));
+    let mut scored: Vec<(f32, IdeaId)> = Vec::new();
     for idef in &db.ideas {
         if idef.slot == IdeaSlot::CountrySpirit || idef.slot == IdeaSlot::Hidden || idef.cost_pp > pp {
             continue;
@@ -5997,14 +6141,96 @@ pub fn extract_legal_idea_candidates(
             && (idef.visible.is_empty() || eval_triggers(db, world, &mut ctx, &idef.visible))
             && (idef.available.is_empty() || eval_triggers(db, world, &mut ctx, &idef.available))
         {
-            ids.push(idef.id);
-            feats.push(idef.ir_feat);
-            if ids.len() >= max_k {
-                break;
-            }
+            let w = eval_weight(db, world, &mut ctx, &idef.ai_will_do).max(0.0);
+            scored.push((w, idef.id));
         }
     }
+    scored.sort_by(|a, b| b.0.total_cmp(&a.0).then_with(|| a.1.cmp(&b.1)));
+    scored.truncate(max_k);
+    let teacher = if scored.first().map_or(false, |&(w, _)| w > 0.0) { Some(0) } else { None };
+    let mut ids = Vec::with_capacity(scored.len());
+    let mut feats = Vec::with_capacity(scored.len());
+    for (_, iid) in scored {
+        ids.push(iid);
+        feats.push(db.ideas[iid as usize].ir_feat);
+    }
+    (ids, feats, teacher)
+}
+
+pub fn extract_legal_idea_candidates(
+    db: &CompiledScriptDb,
+    world: &mut ScriptWorld,
+    tag: TagId,
+    max_k: usize,
+) -> (Vec<IdeaId>, Vec<[f32; 32]>) {
+    let (ids, feats, _) = extract_legal_idea_candidates_with_hint(db, world, tag, max_k);
     (ids, feats)
+}
+
+/// Extract the oldest pending Mode 2 interactive event for `tag` as `[K, 32]` option IR features + `ai_chance` teacher hint!
+pub fn extract_pending_rl_event_candidates(
+    db: &CompiledScriptDb,
+    world: &mut ScriptWorld,
+    tag: TagId,
+    max_k: usize,
+) -> (Option<EventId>, Vec<[f32; 32]>, Option<usize>) {
+    let Some(req) = world.pending_rl_events.iter().find(|e| e.target_tag == tag).cloned() else {
+        return (None, Vec::new(), None);
+    };
+    let Some(ev) = db.events.get(req.event_id as usize) else {
+        return (None, Vec::new(), None);
+    };
+    let mut ctx = ExecCtx::for_country_from(tag, req.from_tag, format!("rl_ev_cand:{}", ev.name));
+    let mut feats = Vec::new();
+    let mut weights = Vec::new();
+    for (slot_i, &oi) in req.legal_options.iter().take(max_k).enumerate() {
+        let mut f = [0.0f32; 32];
+        let mut w = 1.0f32;
+        if let Some(opt) = ev.options.get(oi as usize) {
+            w = eval_weight(db, world, &mut ctx, &opt.ai_chance).max(0.0);
+            f[0] = (slot_i as f32 + 1.0) / (max_k.max(1) as f32);
+            f[1] = (w / (w + 10.0)).clamp(0.0, 1.0);
+            fn scan_effs(nodes: &[EffectNode], f: &mut [f32; 32]) {
+                for n in nodes {
+                    match n {
+                        EffectNode::AddPp(x) => f[2] = (f[2] + *x / 150.0).clamp(-2.0, 2.0),
+                        EffectNode::AddStability(x) => f[3] = (f[3] + *x * 4.0).clamp(-2.0, 2.0),
+                        EffectNode::AddWarSupport(x) => f[4] = (f[4] + *x * 4.0).clamp(-2.0, 2.0),
+                        EffectNode::AddThreat(x) => f[5] = (f[5] + *x / 20.0).clamp(-2.0, 2.0),
+                        EffectNode::DeclareWarOn { .. } | EffectNode::CreateWargoal { .. } => f[6] = 1.0,
+                        EffectNode::AddToFaction(_) | EffectNode::CreateFaction { .. } | EffectNode::LeaveFaction => f[7] = 1.0,
+                        EffectNode::TransferState(_) | EffectNode::TransferStateTo(_) | EffectNode::AnnexCountry { .. } => f[8] = 1.0,
+                        EffectNode::AddIdeas(_) | EffectNode::AddTimedIdea { .. } | EffectNode::SwapIdeas { .. } => f[9] = (f[9] + 0.5).min(2.0),
+                        EffectNode::AddManpower(x) => f[10] = (f[10] + *x / 100_000.0).clamp(-2.0, 2.0),
+                        EffectNode::AddEquipmentToStockpile { .. } => f[11] = (f[11] + 0.5).min(2.0),
+                        EffectNode::AddBuilding { .. } => f[12] = (f[12] + 0.5).min(2.0),
+                        EffectNode::FireEvent { .. } => f[13] = (f[13] + 0.5).min(2.0),
+                        EffectNode::SetPolitics { .. } | EffectNode::AddPopularity { .. } => f[14] = 1.0,
+                        EffectNode::Puppet { .. } | EffectNode::Release { .. } => f[15] = 1.0,
+                        EffectNode::AddTechBonus { .. } => f[16] = 1.0,
+                        EffectNode::AddArmyXp(_) | EffectNode::AddAirXp(_) | EffectNode::AddNavyXp(_) => f[17] = 1.0,
+                        EffectNode::WhitePeace(_) => f[18] = 1.0,
+                        EffectNode::If { then_body, else_body, .. } => {
+                            scan_effs(then_body, f);
+                            scan_effs(else_body, f);
+                        }
+                        EffectNode::Scope(_, b) | EffectNode::Iterate { body: b, .. } => scan_effs(b, f),
+                        _ => f[19] = (f[19] + 0.1).min(2.0),
+                    }
+                }
+            }
+            scan_effs(&opt.effects, &mut f);
+            f[31] = 1.0; // active option marker
+        }
+        feats.push(f);
+        weights.push(w);
+    }
+    let teacher = weights
+        .iter()
+        .enumerate()
+        .max_by(|a, b| a.1.total_cmp(b.1))
+        .map(|(i, _)| i);
+    (Some(req.event_id), feats, teacher)
 }
 
 // =================================================================================================

@@ -404,7 +404,18 @@ if _HAS_TRITON:
 
 
 class GpuObsBuilder(nn.Module):
+    DEFAULT_NAT_COALITION_6 = (0, 0, 1, 1, 1, 2)
     NATION_FACTION_8 = (0, 0, 0, 1, 1, 1, 1, 2)
+
+    @classmethod
+    def _default_nat_to_fac(cls, num_nations: int) -> tuple[int, ...]:
+        if num_nations == 6:
+            return cls.DEFAULT_NAT_COALITION_6
+        if num_nations == 8:
+            return cls.NATION_FACTION_8
+        if num_nations <= 3:
+            return tuple(range(num_nations))
+        return tuple(i % 3 for i in range(num_nations))
 
     def __init__(
         self,
@@ -417,6 +428,8 @@ class GpuObsBuilder(nn.Module):
         device: torch.device | str = "cuda",
         is_8nation: bool | None = None,
         actor_out_ch: int = 19,
+        num_nations: int | None = None,
+        nat_to_fac: tuple[int, ...] | None = None,
     ) -> None:
         super().__init__()
         self.max_days_hours = float(max_days * 24)
@@ -476,22 +489,30 @@ class GpuObsBuilder(nn.Module):
         prov_act_mask[:, 1:] = (nb_table >= 0).to(torch.uint8)
         self.register_buffer("prov_act_mask", prov_act_mask)
 
-        # Active-unit compaction maps (legacy 2-side `U_total -> U_side` AND V5 3-faction `U_total -> U_fac`!)
+        # Active-unit compaction maps (legacy 2-side `U_total -> U_side` AND native multi-tag 3-coalition `U_total -> U_fac`!)
         if unit_countries is not None and len(unit_countries) > 0:
             uc = np.asarray(unit_countries, dtype=np.uint8)
             u_tot = int(uc.shape[0])
-            inferred_8n = bool(uc.max() >= 3) if is_8nation is None else bool(is_8nation)
+            valid_uc = uc[uc < 255]
+            max_uc = int(valid_uc.max()) if len(valid_uc) > 0 else 0
+            if num_nations is not None:
+                n_nat = int(num_nations)
+                inferred_multi = n_nat > 3
+            elif is_8nation is not None:
+                inferred_multi = bool(is_8nation)
+                n_nat = 8 if inferred_multi else (3 if max_uc == 2 else 2)
+            else:
+                inferred_multi = max_uc >= 3
+                n_nat = 6 if (3 <= max_uc <= 5) else (8 if max_uc >= 6 else (3 if max_uc == 2 else 2))
             idx0 = np.where(uc == 0)[0]
             idx1 = np.where(uc == 1)[0]
             u_side = max(len(idx0), len(idx1), 1)
             self.compact_units = True
 
             lut_np = np.full(256, 255, dtype=np.uint8)
-            if inferred_8n:
-                for ni, fi in enumerate(self.NATION_FACTION_8):
-                    lut_np[ni] = fi
-            else:
-                lut_np[0], lut_np[1], lut_np[2] = 0, 1, 2
+            n2f = tuple(nat_to_fac) if nat_to_fac is not None else self._default_nat_to_fac(n_nat)
+            for ni, fi in enumerate(n2f):
+                lut_np[ni] = fi
             uc_fac = lut_np[uc]
             fidx0 = np.where(uc_fac == 0)[0]
             fidx1 = np.where(uc_fac == 1)[0]
@@ -499,7 +520,15 @@ class GpuObsBuilder(nn.Module):
             u_fac = max(len(fidx0), len(fidx1), len(fidx2), 1)
         else:
             u_tot = 0
-            inferred_8n = bool(is_8nation) if is_8nation is not None else False
+            if num_nations is not None:
+                n_nat = int(num_nations)
+                inferred_multi = n_nat > 3
+            elif is_8nation is not None:
+                inferred_multi = bool(is_8nation)
+                n_nat = 8 if inferred_multi else 2
+            else:
+                inferred_multi = True
+                n_nat = 6
             idx0 = np.array([], dtype=np.int64)
             idx1 = np.array([], dtype=np.int64)
             u_side = 0
@@ -507,14 +536,12 @@ class GpuObsBuilder(nn.Module):
             u_fac = 1
             self.compact_units = False
             lut_np = np.full(256, 255, dtype=np.uint8)
-            if inferred_8n:
-                for ni, fi in enumerate(self.NATION_FACTION_8):
-                    lut_np[ni] = fi
-            else:
-                lut_np[0], lut_np[1], lut_np[2] = 0, 1, 2
+            n2f = tuple(nat_to_fac) if nat_to_fac is not None else self._default_nat_to_fac(n_nat)
+            for ni, fi in enumerate(n2f):
+                lut_np[ni] = fi
 
-        self.is_8nation = inferred_8n
-        self.num_nations = 8 if inferred_8n else (3 if len(fidx2) > 0 else 2)
+        self.is_8nation = inferred_multi
+        self.num_nations = n_nat
         self.num_units_total = u_tot
         self.u_side = u_side
         self.u_fac = u_fac
@@ -584,6 +611,7 @@ class GpuObsBuilder(nn.Module):
         n = env.num_provs
         r = env.num_regions
         u = env.num_units
+        n_rl = int(getattr(env, "num_rl_tags", getattr(env, "num_nations", self.num_nations)))
         use_pin = self.prov_static.device.type == "cuda"
         def _mk(shape, dtype):
             return torch.empty(shape, dtype=dtype, pin_memory=use_pin)
@@ -597,8 +625,8 @@ class GpuObsBuilder(nn.Module):
             "belief_arm_age": _mk((b, 3, n), torch.uint8),
             "reg_air_weather": _mk((b, r, 3), torch.float32),
             "env_scalars": _mk((b, 12), torch.float32),
-            "nation_flags": _mk((b, 8), torch.uint8),
-            "doctrine_modes": _mk((b, 8), torch.uint8),
+            "nation_flags": _mk((b, n_rl), torch.uint8),
+            "doctrine_modes": _mk((b, n_rl), torch.uint8),
             "unit_provs": _mk((b, u), torch.int32),
             "unit_base": _mk((b, u, 12), torch.float32),
             "unit_meta": _mk((b, u, 4), torch.uint8),
@@ -931,7 +959,7 @@ class GpuObsBuilder(nn.Module):
         nb_hop2 = p_hop1.to(torch.bfloat16)[fb_idx, u_nb_idx]
 
         act_f = is_fac_active.float()
-        uc_clamped = uc_s.clamp(0, 7)
+        uc_clamped = uc_s.clamp(0, max(1, int(dmodes.shape[1])) - 1)
         u_doc = dmodes.repeat(3, 1).gather(1, uc_clamped)
         esc_f = torch.cat([esc[:, 1:2], esc[:, 2:3], esc[:, 3:4]], dim=0)
         unit_feats = torch.cat(
@@ -1152,7 +1180,7 @@ class GpuObsBuilder(nn.Module):
             nb_hop2 = p_hop1[b_exp, u_nb_idx]
 
             act_f = is_fac_active.float()
-            uc_clamped = uc_s.clamp(0, 7)
+            uc_clamped = uc_s.clamp(0, max(1, int(dmodes.shape[1])) - 1)
             u_doc = dmodes.gather(1, uc_clamped)
             uf = torch.cat(
                 [

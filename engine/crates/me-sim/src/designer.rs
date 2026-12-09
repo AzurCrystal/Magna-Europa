@@ -6,6 +6,7 @@ use crate::grand_systems;
 use me_script::CompiledScriptDb;
 use me_core::*;
 use me_script::world::CountryRuntime;
+use serde::{Deserialize, Serialize};
 
 /// 14 Ground/Logistics equipment categories + 3 Air categories = 17 sticky production equipment types.
 pub const NUM_GROUND_EQUIP: usize = 14;
@@ -52,7 +53,7 @@ pub const STICKY_RES_COST: [[f32; 5]; NUM_STICKY_EQUIP] = [
 ];
 
 /// Sticky HOI4 Production Line: existing MILs stay locked unless explicitly transferred or upgraded!
-#[derive(Debug, Clone, Copy)]
+#[derive(Debug, Clone, Copy, Serialize, Deserialize)]
 pub struct StickyLine {
     pub active: bool,
     pub equip_type: u8, // 0..17
@@ -78,7 +79,7 @@ impl Default for StickyLine {
 }
 
 /// Complete sticky production manager per country.
-#[derive(Debug, Clone)]
+#[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct StickyProductionState {
     pub lines: [StickyLine; MAX_PROD_LINES],
     /// Newly constructed/captured MILs are incrementally routed here (zero disturbance to other warm lines!).
@@ -479,7 +480,7 @@ pub enum TemplateRole {
 }
 
 /// Complete live mutable 5x5+5 division template with exact HOI4 synthesized stats & equipment demand!
-#[derive(Debug, Clone)]
+#[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct DynamicTemplate {
     pub active: bool,
     pub role: u8,
@@ -834,7 +835,7 @@ impl DynamicTemplate {
 }
 
 /// Dynamic template bank (`MAX_CUSTOM_TEMPLATES = 8` editable templates per country).
-#[derive(Debug, Clone)]
+#[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct DivisionDesignerState {
     pub templates: Vec<DynamicTemplate>,
     pub mutations_applied: u16,
@@ -971,7 +972,7 @@ impl DivisionDesignerState {
 }
 
 /// Real per-division equipment & manpower inventory (`0.0..=1.0` fill per category)!
-#[derive(Debug, Clone, Copy)]
+#[derive(Debug, Clone, Copy, Serialize, Deserialize)]
 pub struct DivisionEquipState {
     pub manpower_ratio: f32,
     pub equip_fill: [f32; NUM_GROUND_EQUIP],

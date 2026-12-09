@@ -10,6 +10,7 @@ use crate::battleplan::TheaterDirective;
 use crate::grand_systems;
 use me_core::*;
 use me_script::world::ScriptWorld;
+use serde::{Deserialize, Serialize};
 
 /// Real HOI4 v1.20.1 building IC costs (`00_buildings.txt`).
 pub const IC_COST_CIV: f32 = 10_800.0;
@@ -23,7 +24,7 @@ pub const IC_COST_FORT: f32 = 500.0; // Base level-1 fort; level L costs 500 * L
 pub const IC_COST_RAILWAY: f32 = 1_700.0;
 pub const IC_COST_SUPPLY_HUB: f32 = 20_000.0;
 
-#[derive(Debug, Clone)]
+#[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct StateBuildings {
     pub civ: u8,
     pub mil: u8,
@@ -113,7 +114,7 @@ impl StateBuildings {
     }
 }
 
-#[derive(Debug, Clone, Copy)]
+#[derive(Debug, Clone, Copy, Serialize, Deserialize)]
 pub struct ProvBuildings {
     pub fort: u8, // 0..=10
     pub is_supply_hub: bool,
@@ -121,7 +122,7 @@ pub struct ProvBuildings {
 }
 
 /// One queued physical construction project bound to a real state or province.
-#[derive(Debug, Clone, Copy)]
+#[derive(Debug, Clone, Copy, Serialize, Deserialize)]
 pub struct BuildOrder {
     /// `0=CIV, 1=MIL, 2=Synth, 3=Infra, 4=Radar, 5=StaticAA, 6=Airbase, 7=Fort(prov), 8=Railway(prov), 9=SupplyHub(prov)`
     pub kind: u8,
@@ -130,7 +131,7 @@ pub struct BuildOrder {
     pub cost_ic: f32,
 }
 
-#[derive(Debug, Clone)]
+#[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct MapBuildingsState {
     pub states: Vec<StateBuildings>,
     pub provs: Vec<ProvBuildings>,

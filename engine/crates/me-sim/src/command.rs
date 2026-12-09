@@ -1,6 +1,8 @@
 //! M1 Authentic HOI4 Army & Field Marshal Command Chain (`EDO_defines.lua`: 48 / 72 cap),
 //! General 4-Stat Skills & Terrain Traits, Command Power (CP) Abilities, and Specialized Army Routing.
 
+use serde::{Deserialize, Serialize};
+
 pub const MAX_ARMIES_PER_SIDE: usize = 6;
 
 pub const ABILITY_FORCE_ATTACK: u8 = 0;
@@ -14,7 +16,7 @@ pub const TRAIT_FORTRESS_BUSTER: u8 = 1 << 2;
 pub const TRAIT_LOGISTICS_WIZARD: u8 = 1 << 3;
 pub const TRAIT_TRICKSTER: u8 = 1 << 4;
 
-#[derive(Debug, Clone, Copy)]
+#[derive(Debug, Clone, Copy, Serialize, Deserialize)]
 pub struct GeneralStats {
     pub attack: u8,
     pub defense: u8,
@@ -24,7 +26,7 @@ pub struct GeneralStats {
     pub xp: f32,
 }
 
-#[derive(Debug, Clone, Copy)]
+#[derive(Debug, Clone, Copy, Serialize, Deserialize)]
 pub struct ArmyGroup {
     pub id: u8,
     /// `0=LineInf, 1=PanzerSpearhead, 2=MountainAssault, 3=MobileReserve, 4=FortressGuard, 5=MarineRiver`
@@ -68,7 +70,7 @@ pub struct UnitCommandBonus {
     pub last_stand: bool,
 }
 
-#[derive(Debug, Clone)]
+#[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct CommandChainState {
     pub field_marshal: GeneralStats,
     pub armies: [ArmyGroup; MAX_ARMIES_PER_SIDE],
